@@ -44,7 +44,7 @@ void main() {
   gl_FragColor = vec4(uCol * a, a);
 }`;
 
-const WORDS = { chat_read: 'reading', chat_send: 'sending to', chat_status: 'checking', note: 'noting on', watch: 'watching' };
+const WORDS = { chat_read: 'reading', chat_send: 'sending to', chat_status: 'checking', watch: 'watching' };
 
 const ORIGIN = new THREE.Vector3(0, 0, 0);
 
@@ -77,7 +77,6 @@ export class Beams {
     this.root.append(el);
     const beam = { mesh, uniforms, el, at: curve.getPoint(0.5), born: time, ended: null, text: '', shown: 0 };
     if (deed.tool === 'chat_send') beam.text = String(deed.args.prompt ?? '');
-    else if (deed.tool === 'note') beam.text = String(deed.args.text ?? '');
     this.beams.set(id, beam);
   }
 
@@ -90,7 +89,7 @@ export class Beams {
     beam.el.classList.add(deed.ok ? 'ok' : 'bad');
     if (!deed.ok) beam.text = deed.error ?? deed.result ?? '';
     else if (deed.tool === 'chat_read') beam.text = deed.result ?? '';
-    if (deed.tool !== 'chat_send' && deed.tool !== 'note') beam.shown = 0;
+    if (deed.tool !== 'chat_send') beam.shown = 0;
     beam.typed = time;
   }
 

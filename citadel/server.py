@@ -120,6 +120,7 @@ class Engine:
         from citadel import chats as chat_door
         from citadel.fleet import Fleet
         from citadel.ledger import Ledger
+        from citadel.memories import Memories
         from citadel.memory import Memory
 
         self.state, self.port = state, port
@@ -131,6 +132,7 @@ class Engine:
         self.quota = Quota(self.journal, self.adapter, self.settings["model"])
         self.ledger = ledger or Ledger(self.journal, state / "ledger.json")
         self.memory = Memory(self.journal, state / "memory")
+        self.memories = Memories(self.journal, state / "memories")
         self.lanes = Lanes(state / "lanes.json", self.journal, self._memory_count)
         self.watchers: dict[str, str] = {}  # chat → the lane that watched it; shortcut: not kept across restarts, a restart sends answers to the focused lane
         self.chats = chats or chat_door
@@ -488,6 +490,28 @@ def app_make(engine: Engine) -> FastAPI:
             stop()
             engine.pages -= bool(page)
 
+    def memories_view() -> dict[str, Any]:
+        kept, broken = engine.memories.all()
+        return {"kept": [one.view() for one in kept], "broken": [{"file": file, "why": why} for file, why in broken]}
+
+    @app.get("/api/memories", dependencies=api)
+    async def memories() -> dict[str, Any]:
+        return memories_view()
+
+    @app.get("/api/memory", dependencies=api)
+    async def memory(name: str) -> dict[str, Any]:
+        found = engine.memories.get(name)
+        if not found:
+            raise HTTPException(404, f"no memory is called {name!r}")
+        return {**found.view(), "text": found.text}
+
+    @app.delete("/api/memory", dependencies=api)
+    async def memory_forget(name: str) -> dict[str, Any]:
+        if not engine.memories.get(name):  # exactly this one: forget itself takes the nearest name
+            raise HTTPException(404, f"no memory is called {name!r}")
+        engine.memories.forget(name, by="page")
+        return memories_view()
+
     @app.get("/api/state", dependencies=api)
     async def state() -> dict[str, Any]:
         return {
@@ -496,6 +520,7 @@ def app_make(engine: Engine) -> FastAPI:
             "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures()},
             "ledger": engine.ledger.state,
             "frontier": engine.memory.all(),
+            "memories": memories_view(),
             "lanes": engine.lanes.view(),
             "settings": engine.settings_view(),
             "quota": engine.quota.view(time.time()),
