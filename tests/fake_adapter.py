@@ -77,8 +77,10 @@ class Fake(Adapter):
     model = "fake-1"
     voice = "Alto"
 
-    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, on_state: Any) -> Any:
-        return Service(voice=voice, on_state=on_state)
+    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any) -> Any:
+        service = Service(voice=voice, on_state=on_state)
+        service.vocabulary = vocabulary
+        return service
 
     async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:
         if model:

@@ -201,12 +201,15 @@ def test_commands_address_a_chat_here_by_its_name_and_one_elsewhere_by_machine_a
         last={"out": "The whole answer.\nSecond line.\n"},
         read={"out": json.dumps({"engine": "cc", "entries": entries, "name": "alpha", "path": "/p/a.jsonl", "truncated": False})},
         call={"out": "sent\n"},
+        new={"out": "started fresh\n"},
     )
     assert run(chats.status("machine-one:alpha")) == status
     assert run(chats.last("machine-two:alpha")) == "The whole answer.\nSecond line."
     assert run(chats.history("machine-one:alpha", 4)) == (entries, "/p/a.jsonl")
     assert run(chats.send("machine-two:alpha", "do it now")) is None
     assert run(chats.send("machine-one:gamma:rr", "x")) is None
+    assert run(chats.new("fresh", "/w/x", "go")) == "started fresh"
+    assert run(chats.new("bare", "/w/y")) == "started fresh"
     assert pfm.calls() == [
         ["link", "self"],
         ["chat", "status", "alpha", "--json"],
@@ -214,7 +217,18 @@ def test_commands_address_a_chat_here_by_its_name_and_one_elsewhere_by_machine_a
         ["chat", "read", "alpha", "--tail", "4", "--condensed", "--json"],
         ["chat", "call", "--allow-unsigned", "machine-two:alpha", "do it now"],
         ["chat", "call", "--allow-unsigned", "gamma:rr", "x"],
+        ["chat", "new", "--name", "fresh", "--cwd", "/w/x", "go"],
+        ["chat", "new", "--name", "bare", "--cwd", "/w/y"],
     ]
+
+
+def test_a_new_chat_runs_on_its_own_deadline_longer_than_a_commands(pfm, monkeypatch):
+    assert chats.NEW_TIMEOUT > 30 + 2 * 15  # pfm chat new waits 30 s for the screen to draw, then 15 s per step
+    monkeypatch.setattr(chats, "NEW_TIMEOUT", 0.3)
+    pfm(new={"sleep": 5})
+    with pytest.raises(chats.ChatError) as failed:
+        run(chats.new("fresh", "/w/x"))
+    assert str(failed.value) == "pfm chat new timed out after 0.3 s"
 
 
 def test_send_raises_with_the_layers_words_when_it_refuses(pfm):

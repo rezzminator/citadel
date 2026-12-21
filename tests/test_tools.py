@@ -16,6 +16,7 @@ BY_NAME = {tool.name: tool for tool in TOOLS}
 class FakeChats:
     def __init__(self):
         self.sent = []
+        self.started = []
         self.answer = "The export is split by month."
         self.entries = [
             {"role": "user", "text": "split it", "timestamp": "t1"},
@@ -41,9 +42,16 @@ class FakeChats:
         self._check()
         self.sent.append((chat, text))
 
+    async def here(self):
+        return "machine-one"
+
+    async def new(self, name, folder, prompt=""):
+        self._check()
+        self.started.append((name, folder, prompt))
+
     async def status(self, chat):
         self._check()
-        return {"state": "working", "model": "m1", "cwd": "~/projects/x", "idle_seconds": 3}
+        return {"state": getattr(self, "state", "working"), "model": "m1", "cwd": "~/projects/x", "idle_seconds": 3}
 
 
 class FakeFleet:
@@ -79,12 +87,13 @@ def appended(ctx, kind):
 
 
 def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_arguments():
-    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_send", "chat_status", "note", "order", "watch", "recall", "limit"]
+    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_send", "chat_new", "chat_status", "note", "order", "watch", "recall", "limit"]
     for tool in TOOLS:
         assert tool.description.count(". ") <= 1 and tool.description.endswith(".")
         assert tool.parameters["type"] == "object"
         assert set(tool.parameters["required"]) <= set(tool.parameters["properties"])
     assert BY_NAME["chat_send"].parameters["required"] == ["chat", "prompt"]
+    assert BY_NAME["chat_new"].parameters["required"] == ["name"]
 
 
 CUTS = [
@@ -293,3 +302,65 @@ def test_limit_tells_what_this_citadel_spent_against_the_provider_line(ctx, adap
         "Tokens a minute: 1,240 used, 3,760 left under a line of 5,000. Fakery publishes 5,000. All of it comes back in 30 s.\n"
         "Sessions a day: 1 used, 2 left under a line of 3. Fakery publishes 3. All of it comes back in 23 h."
     )
+
+
+SENDER_LINE = 'From Citadel, the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Citadel.\n\n'
+
+
+@pytest.fixture
+def dirs(tmp_path, ctx, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for name in ("home", "pointed", "alpha-dir", "plain"):
+        (tmp_path / name).mkdir()
+    ctx.fleet.held["machine-one:alpha"]["dir"] = str(tmp_path / "alpha-dir")
+    ctx.fleet.held["machine-two:beta"]["dir"] = str(tmp_path / "pointed")
+    return tmp_path
+
+
+def test_chat_new_starts_a_chat_in_the_folder_the_owner_means(ctx, dirs):
+    ctx.pointed = "machine-two:beta"
+    table = [
+        ({}, "pointed"),  # empty, a chat pointed at
+        ({"folder": "alpha"}, "alpha-dir"),  # a chat's name
+        ({"folder": str(dirs / "plain")}, "plain"),  # a path
+        ({"folder": "~"}, "home"),  # ~ expands
+    ]
+    for n, (args, folder) in enumerate(table):
+        result = call(ctx, "chat_new", name=f"fresh{n}", **args)
+        want = str(dirs / folder)
+        assert (result.text, result.chat, result.ok) == (f"Started the chat fresh{n} in {want}.", f"machine-one:fresh{n}", True)
+        assert ctx.chats.started[-1] == (f"fresh{n}", want, "")
+    ctx.pointed = None
+    result = call(ctx, "chat_new", name="nowhere")  # empty, none pointed: his home folder would ask to be trusted
+    assert (result.text, result.ok) == ("Which folder should it start in? Name a folder or one of his chats: nothing started.", False)
+    assert ctx.chats.started[-1][0] == "fresh3"
+    ctx.chats.state = "blocked"
+    result = call(ctx, "chat_new", name="waiting", folder=str(dirs / "plain"))
+    assert result.text == (
+        f"Started the chat waiting in {dirs / 'plain'}. It is waiting on the Mac for him to answer a question on its screen, such as trusting that folder."
+    )
+
+
+def test_chat_new_hands_its_prompt_over_with_the_sender_line(ctx, dirs):
+    call(ctx, "chat_new", name="fresh", folder=str(dirs / "plain"), prompt="Check the build.")
+    assert ctx.chats.started == [("fresh", str(dirs / "plain"), SENDER_LINE + "Check the build.")]
+
+
+def test_chat_new_starts_nothing_for_a_missing_folder_an_empty_name_or_a_name_in_use(ctx, dirs):
+    gone = str(dirs / "gone")
+    table = [
+        ({"name": "fresh", "folder": gone}, f"No folder {gone}: nothing started."),
+        ({"name": "  "}, "A new chat needs a name: nothing started."),
+        ({"name": "alpha"}, "A chat called alpha is already running here: nothing started."),
+    ]
+    for args, words in table:
+        result = call(ctx, "chat_new", **args)
+        assert (result.text, result.ok) == (words, False)
+    assert call(ctx, "chat_new", name="beta2", folder=str(dirs / "plain")).ok  # another machine's beta does not block a new name
+    assert [s[0] for s in ctx.chats.started] == ["beta2"]
+
+
+def test_chat_new_tells_the_chat_layers_failure_in_its_words(ctx, dirs):
+    ctx.chats.fail = ChatError("pfm chat new failed")
+    result = call(ctx, "chat_new", name="fresh", folder=str(dirs / "plain"))
+    assert (result.text, result.ok) == ("The chat layer failed: pfm chat new failed", False)

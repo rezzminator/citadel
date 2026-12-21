@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
+from loguru import logger
+
 from citadel import chats as chat_door
 from citadel.ledger import ago, history_on
 
@@ -156,6 +158,46 @@ async def chat_send(ctx: Ctx, chat: str = "", prompt: str = "", tell_me: bool = 
     return Result(f"Sent to {_name(chat_id)}.", chat=chat_id)
 
 
+async def _folder(ctx: Ctx, folder: str) -> str | Result:
+    """The folder a new chat starts in, or a failed Result saying why none."""
+    spoken = folder.strip()
+    if not spoken:
+        row = ctx.fleet.rows().get(ctx.point() or "") or {}
+        if not row.get("dir"):  # his home folder asks a fresh chat to trust it, so it is never the guess
+            return _failed("Which folder should it start in? Name a folder or one of his chats: nothing started.")
+        spoken = row["dir"]
+    elif not spoken.startswith(("/", "~")):
+        try:
+            spoken = ctx.fleet.rows()[await resolve(ctx, spoken)].get("dir") or spoken
+        except chat_door.NoSuchChat:  # no chat of that name: it is a path
+            pass
+    path = os.path.expanduser(spoken)
+    return path if os.path.isdir(path) else _failed(f"No folder {path}: nothing started.")
+
+
+@_safe
+async def chat_new(ctx: Ctx, name: str = "", folder: str = "", prompt: str = "") -> Result:
+    name = name.strip()
+    if not name:
+        return _failed("A new chat needs a name: nothing started.")
+    await ctx.fleet.refresh()
+    here = await ctx.chats.here()
+    if any(r["machine"] == here and r["name"] == name for r in ctx.fleet.rows().values()):
+        return _failed(f"A chat called {name} is already running here: nothing started.")
+    path = await _folder(ctx, folder)
+    if isinstance(path, Result):
+        return path
+    await ctx.chats.new(name, path, f"{SENDER}\n\n{prompt}" if prompt else "")
+    chat_id = f"{here}:{name}"
+    try:
+        blocked = (await ctx.chats.status(chat_id)).get("state") == "blocked"
+    except Exception as err:  # the start stands; only the follow-up look failed
+        logger.warning(f"chat_new: status of {chat_id} after its start could not be read: {err}")
+        blocked = False
+    waits = " It is waiting on the Mac for him to answer a question on its screen, such as trusting that folder." if blocked else ""
+    return Result(f"Started the chat {name} in {path}.{waits}", chat=chat_id)
+
+
 @_safe
 async def chat_status(ctx: Ctx, chat: str = "") -> Result:
     chat_id = await resolve(ctx, chat)
@@ -281,6 +323,19 @@ TOOLS = [
             ("chat", "prompt"),
         ),
         chat_send,
+    ),
+    Tool(
+        "chat_new",
+        "Starts a new Claude chat on this Mac. Use it when the owner asks to open, start or create a new chat or session; folder is a path or a chat's name (default: the pointed chat's folder), prompt its first instruction.",
+        _schema(
+            {
+                "name": {"type": "string", "description": "the new chat's name"},
+                "folder": {"type": "string", "description": "a path, or the name of a chat whose folder to use"},
+                "prompt": {"type": "string"},
+            },
+            ("name",),
+        ),
+        chat_new,
     ),
     Tool(
         "chat_status",

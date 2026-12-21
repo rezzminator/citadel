@@ -285,7 +285,7 @@ def test_an_open_call_takes_another_voice_now_and_another_model_from_the_next_ca
 
     engine = SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path))
     call = Call(engine, "audio")
-    call.llm = adapter_fake.service(key="k", model="fake-1", voice="Alto", instruction="", tools=None, trigger=None, on_state=None)
+    call.llm = adapter_fake.service(key="k", model="fake-1", voice="Alto", instruction="", tools=None, trigger=None, vocabulary=[], on_state=None)
     with pytest.raises(NextCall) as told:
         asyncio.run(call.apply("fake-2", "Bass"))
     assert (str(told.value), call.model, call.voice, call.llm.voice) == ("fake-2 answers from the next call", "fake-1", "Bass", "Bass")
@@ -297,3 +297,46 @@ def test_calls_opened_within_one_second_have_their_own_ids(monkeypatch):
     monkeypatch.setattr(voice.time, "strftime", lambda fmt, *args: "20261221-120000")
     monkeypatch.setattr(voice, "_ids", {})
     assert [voice._call_id() for _ in range(3)] == ["c-20261221-120000", "c-20261221-120000-2", "c-20261221-120000-3"]
+
+
+def _call(adapter, rows, journal):
+    from types import SimpleNamespace
+
+    from citadel.voice import Call
+
+    fleet = SimpleNamespace(rows=lambda: rows)
+    engine = SimpleNamespace(adapter=adapter, settings={"model": "fake-1", "voice": "Alto"}, fleet=fleet, journal=journal)
+    return Call(engine, "text")
+
+
+FLEET = {
+    "m1:a": {"name": "alpha", "machine": "mac-one"},
+    "m2:b": {"name": "beta", "machine": "mac-two"},
+    "m1:c": {"name": "alpha", "machine": "mac-one"},
+    "m1:d": {"name": "", "machine": "mac-one"},
+}
+ROLE_NAMES = ["gitter", "foreman", "lander", "speccer", "pcm", "documenter", "tracer", "reviewer"]
+
+
+def test_the_vocabulary_a_call_hands_the_adapter_is_chats_then_machines_then_roles(adapter_fake, monkeypatch, tmp_path):
+    monkeypatch.delenv("CITADEL_VOCABULARY", raising=False)
+    assert _call(adapter_fake, FLEET, Journal(tmp_path))._vocabulary() == ["alpha", "beta", "mac-one", "mac-two", *ROLE_NAMES]
+
+
+def test_the_vocabulary_is_cut_at_a_hundred_terms_and_off_when_the_env_says_zero(adapter_fake, monkeypatch, tmp_path):
+    monkeypatch.delenv("CITADEL_VOCABULARY", raising=False)
+    many = {f"m:{i}": {"name": f"chat{i}", "machine": "mac"} for i in range(150)}
+    assert _call(adapter_fake, many, Journal(tmp_path))._vocabulary() == [f"chat{i}" for i in range(100)]
+    monkeypatch.setenv("CITADEL_VOCABULARY", "0")
+    assert _call(adapter_fake, many, Journal(tmp_path))._vocabulary() == []
+
+
+def test_only_watch_note_and_order_register_in_the_background(adapter_fake, tmp_path):
+    from types import SimpleNamespace
+
+    registered = {}
+    call = _call(adapter_fake, {}, Journal(tmp_path))
+    call.llm = SimpleNamespace(register_function=lambda name, run, cancel_on_interruption: registered.update({name: cancel_on_interruption}))
+    call._handlers()
+    assert {name for name, cancel in registered.items() if not cancel} == {"watch", "note", "order"}
+    assert set(registered) == {"fleet", "chat_read", "chat_send", "chat_new", "chat_status", "note", "order", "watch", "recall", "limit"}

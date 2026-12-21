@@ -68,9 +68,9 @@ class Adapter:
     model = ""  # default model id
     voice = ""  # default voice id
 
-    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, on_state: Any) -> Any:
+    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any) -> Any:
         """A Pipecat LLM service ready for the pipeline, started with `tools` (a ToolsSchema) and
-        `instruction`, its context compressed from `trigger` tokens (None: the provider's default).
+        `instruction`, its speech recognition biased toward `vocabulary` (names to hear right; may be empty), its context compressed from `trigger` tokens (None: the provider's default).
         It calls on_state("connecting"|"ready"|"reconnecting"|"lost", detail) and carries `seeded`, an
         asyncio.Event set once it takes input. A refusal is pushed as a permanent error at once, never retried."""
         raise NotImplementedError(f"the {self.name} adapter has no service")

@@ -15,7 +15,8 @@ import wave
 from collections.abc import Callable
 from typing import Any
 
-from pipecat.services.google.gemini_live.llm import ContextWindowCompressionParams, GeminiLiveLLMService
+from google.genai.types import AudioTranscriptionConfig, EndSensitivity, StartSensitivity
+from pipecat.services.google.gemini_live.llm import ContextWindowCompressionParams, GeminiLiveLLMService, GeminiVADParams
 
 from citadel import key
 from citadel.adapter import Adapter, Limit, Model, Refusal, Voice
@@ -106,8 +107,9 @@ def wav_bytes(pcm: bytes, rate: int) -> bytes:
 class Live(GeminiLiveLLMService):
     """Gemini Live with its session state reported and a refusal final at once."""
 
-    def __init__(self, *, on_state: Callable[[str, str | None], None], refusal: Callable[[str], Any], **kwargs: Any):
+    def __init__(self, *, on_state: Callable[[str, str | None], None], refusal: Callable[[str], Any], vocabulary: list[str], **kwargs: Any):
         super().__init__(**kwargs)
+        self._vocabulary = vocabulary
         self._on_state, self._refusal = on_state, refusal
         self.seeded = asyncio.Event()
 
@@ -115,6 +117,11 @@ class Live(GeminiLiveLLMService):
         if not self._session:
             self._on_state("connecting", None)
         await super()._connect(session_resumption_handle)
+
+    async def _connection_task_handler(self, config):  # pipecat private: it hardcodes AudioTranscriptionConfig() on connect
+        if self._vocabulary:
+            config.input_audio_transcription = AudioTranscriptionConfig(custom_vocabulary=self._vocabulary)
+        await super()._connection_task_handler(config)
 
     async def _handle_session_ready(self, session):  # pipecat private
         await super()._handle_session_ready(session)
@@ -148,11 +155,17 @@ class Gemini(Adapter):
     model = "models/gemini-4-live"
     voice = "Charon"
 
-    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, on_state: Any) -> Any:
+    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any) -> Any:
         settings = GeminiLiveLLMService.Settings(
             model=model,
             voice=voice,
             context_window_compression=ContextWindowCompressionParams(enabled=True, trigger_tokens=trigger),
+            vad=GeminiVADParams(
+                start_sensitivity=StartSensitivity.START_SENSITIVITY_LOW,
+                end_sensitivity=EndSensitivity.END_SENSITIVITY_HIGH,
+                prefix_padding_ms=200,
+                silence_duration_ms=int(os.environ.get("CITADEL_SILENCE_MS", "").strip() or 600),
+            ),
         )
         thinking = os.environ.get("CITADEL_THINKING", "").strip()
         if thinking:
@@ -165,6 +178,7 @@ class Gemini(Adapter):
             inference_on_context_initialization=False,
             on_state=on_state,
             refusal=self.refusal,
+            vocabulary=vocabulary,
         )
 
     async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:

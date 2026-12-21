@@ -124,7 +124,7 @@ export class Chronicle {
         return h('div', { class: 'line memory' }, h('header', {}, h('i', {}, it.what === 'order' ? '§' : '✎'), `${did} [${it.n}]`, it.chat ? [' on ', this.name(it.chat)] : null, at), it.text ? h('p', {}, it.text) : null);
       }
       case 'anchor': {
-        const why = { start: 'the voice starts from its memory of every storyline', window: 'the oldest turns dropped out of the voice’s window, so its memory was given to it again', manual: 'memory given to the voice again, on request' }[it.reason];
+        const why = { start: 'the voice is given its starting memory', window: 'the oldest turns dropped out of the voice’s window, so its memory was given to it again', manual: 'memory given to the voice again, on request' }[it.reason];
         return h('div', { class: 'line small anchor' }, `${why} · ${count(it.chars)} characters`, at);
       }
       case 'session':

@@ -4,7 +4,7 @@
 
 A voice command center for a fleet of coding-agent chats. One realtime voice
 model (Google Gemini Live, through Pipecat) hears the owner, speaks, and itself
-lists, reads and sends to chats with its own tools. There is no second model
+lists, reads, starts and sends to chats with its own tools. There is no second model
 between the voice and the chats.
 
 A local engine journals everything it hears, says and does. A page in the
@@ -64,6 +64,8 @@ Environment variables:
 | `CITADEL_FLEET_SECONDS` | `3` | Rest between fleet listings |
 | `CITADEL_READ_CAP` | `6000` | Characters of a chat read handed to the voice |
 | `CITADEL_WINDOW_TOKENS` | Google's default | The model's compression trigger |
+| `CITADEL_SILENCE_MS` | `600` | Silence that ends his turn |
+| `CITADEL_VOCABULARY` | on | `0` sends no chat, machine or role names to bias transcription |
 | `CITADEL_TEXT_IDLE` | `120` | Seconds before an idle typed call closes |
 | `CITADEL_LOG_LEVEL` | | Log verbosity |
 
@@ -82,7 +84,9 @@ other model writes summaries. `recall` searches the journal of earlier calls.
 ## Decisions and reasons
 
 - Tools run inside the engine and are declared blocking. Declared non-blocking,
-  the model called a tool twice and answered several times.
+  the model called a tool twice and answered several times. `watch`, `note` and
+  `order` are the exception: non-blocking, their answer waits until the voice is
+  idle, so it never speaks over him.
 - A send whose arrival the chat layer cannot confirm is reported as unconfirmed,
   never as failed, so the voice does not resend blindly.
 - Every `/api` route needs the per-run page token (header `X-Citadel-Key` or
@@ -96,7 +100,7 @@ other model writes summaries. `recall` searches the journal of earlier calls.
 ## The chat layer contract
 
 Citadel calls `pfm chat ls --all --json`, `status --json`, `read --json`,
-`last`, and `call --allow-unsigned`.
+`last`, `call --allow-unsigned`, and `new --name --cwd` on this machine.
 
 Citadel depends on the chat layer; the chat layer does not depend on Citadel and
 knows nothing of it. When pfm routes its chat verbs to crosschat, Citadel gets

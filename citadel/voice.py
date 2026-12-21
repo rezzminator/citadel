@@ -69,6 +69,11 @@ def env_int(name: str, default: int | None) -> int | None:
     return int(raw) if raw else default
 
 
+VOCABULARY_MAX = 100
+ROLES = ("gitter", "foreman", "lander", "speccer", "pcm", "documenter", "tracer", "reviewer")
+BACKGROUND = frozenset({"watch", "note", "order"})  # declared non-blocking: their answer waits until the voice is idle, never spoken over him
+
+
 def quota_said(adapter: Any) -> str:
     """The words that open an error the provider gave for its limit."""
     return f"{adapter.provider}'s free limit is used up: "
@@ -359,7 +364,17 @@ class Call:
 
         for tool in tools.TOOLS:
             # Blocking: declared to keep talking while a tool runs, the model called the tool again and answered twice.
-            self.llm.register_function(tool.name, self._runner_of(tool))
+            # A BACKGROUND tool is the one exception: declared non-blocking, its result goes back scheduled WHEN_IDLE.
+            # Not SILENT (run_llm=False): it left "take a note" with no spoken answer at all in a live test.
+            self.llm.register_function(tool.name, self._runner_of(tool), cancel_on_interruption=tool.name not in BACKGROUND)
+
+    def _vocabulary(self) -> list[str]:
+        """Names the voice must hear right: live chat names, machine names, then the Professor roles; CITADEL_VOCABULARY=0 sends none."""
+        if os.environ.get("CITADEL_VOCABULARY", "").strip() == "0":
+            return []
+        rows = list(self.engine.fleet.rows().values())
+        names = [str(row.get(field, "")).strip() for field in ("name", "machine") for row in rows]
+        return list(dict.fromkeys(n for n in [*names, *ROLES] if n))[:VOCABULARY_MAX]
 
     def _runner_of(self, tool: Any) -> Callable[[Any], Any]:
         async def run(params: Any) -> None:
@@ -438,6 +453,7 @@ class Call:
             instruction=instruction(e.ledger.state["orders"]),
             tools=self._tools(),  # given at start: the session opens with them, no reconnect
             trigger=env_int("CITADEL_WINDOW_TOKENS", None),
+            vocabulary=self._vocabulary(),
             on_state=self._state,
         )
         self._handlers()

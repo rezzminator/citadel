@@ -36,3 +36,46 @@ def test_wav_bytes_reads_back_as_the_pcm_it_was_given():
 )
 def test_a_refusal_names_the_limit_google_named_and_its_wait(text, refusal):
     assert Gemini().refusal(text) == refusal
+
+
+def _settings(monkeypatch, silence=None):
+    from citadel.adapter import gemini
+
+    if silence is None:
+        monkeypatch.delenv("CITADEL_SILENCE_MS", raising=False)
+    else:
+        monkeypatch.setenv("CITADEL_SILENCE_MS", silence)
+    service = Gemini().service(key="k", model="models/gemini-4-live", voice="Charon", instruction="", tools=None, trigger=None, vocabulary=["alpha"], on_state=lambda *a: None)
+    assert isinstance(service, gemini.Live)
+    return service
+
+
+@pytest.mark.parametrize(("silence", "ms"), [(None, 600), ("900", 900), ("", 600)])
+def test_the_turn_taking_is_quick_to_end_slow_to_start_and_the_silence_is_overridable(monkeypatch, silence, ms):
+    vad = _settings(monkeypatch, silence)._settings.vad
+    assert (vad.start_sensitivity.value, vad.end_sensitivity.value, vad.prefix_padding_ms, vad.silence_duration_ms) == (
+        "START_SENSITIVITY_LOW",
+        "END_SENSITIVITY_HIGH",
+        200,
+        ms,
+    )
+
+
+@pytest.mark.parametrize(("terms", "sent"), [(["alpha", "gitter"], ["alpha", "gitter"]), ([], None)])
+def test_the_vocabulary_biases_the_input_transcription_and_none_leaves_pipecats_default(monkeypatch, terms, sent):
+    import asyncio
+
+    from google.genai.types import AudioTranscriptionConfig, LiveConnectConfig
+    from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+
+    seen = []
+
+    async def base(self, config):
+        seen.append(config.input_audio_transcription)
+
+    monkeypatch.setattr(GeminiLiveLLMService, "_connection_task_handler", base)
+    service = _settings(monkeypatch)
+    service._vocabulary = terms
+    config = LiveConnectConfig(input_audio_transcription=AudioTranscriptionConfig())
+    asyncio.run(service._connection_task_handler(config))
+    assert [t.custom_vocabulary for t in seen] == [sent]

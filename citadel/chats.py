@@ -1,6 +1,6 @@
 """The chat door: the only code that runs the chat layer (`pfm chat`, binary named by CITADEL_PFM).
 
-- list, status, last, history, send: one pfm command each; a failure raises ChatError with the layer's words.
+- list, status, last, history, send, new: one pfm command each; a failure raises ChatError with the layer's words.
 - resolve: a spoken chat name and the fleet's rows -> one chat id, or NoSuchChat naming the closest.
 - work: the transcript size of a chat on this machine.
 
@@ -20,6 +20,7 @@ from typing import Any
 
 LIST_TIMEOUT = 25
 TIMEOUT = 30
+NEW_TIMEOUT = 120  # pfm chat new waits up to 30 s for the TUI to draw, then a step per rename and prompt
 ROW_PROMPT = 200
 _THIS = {"", "this", "this chat", "this one", "here"}
 _ERROR_KEYS = ("error", "reason", "message", "why", "detail", "text")
@@ -157,6 +158,11 @@ async def send(chat_id: str, text: str) -> None:
         if any(words in str(error) for words in _UNKNOWN):
             raise Unconfirmed(str(error)) from None
         raise
+
+
+async def new(name: str, folder: str, prompt: str = "") -> str:
+    """Starts a chat called `name` on this machine in `folder`, its first prompt `prompt` when given; pfm's words."""
+    return (await _run("new", "--name", name, "--cwd", folder, *([prompt] if prompt else []), timeout=NEW_TIMEOUT)).strip()
 
 
 def work(status_object: dict[str, Any]) -> int | None:
