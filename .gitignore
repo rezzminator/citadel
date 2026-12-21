@@ -1,0 +1,7 @@
+.worktrees/
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+page/dist/
+.DS_Store
