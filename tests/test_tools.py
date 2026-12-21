@@ -72,7 +72,7 @@ class FakeFleet:
 
 
 def row(machine, name, state="idle"):
-    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": "~/projects/x", "engine": "cc", "model": "m1",
+    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": "~/projects/x", "project": "x", "engine": "cc", "model": "m1",
             "last_prompt": "Split the export.", "since": time.time() - 120, "work": None}  # fmt: skip
 
 
@@ -193,12 +193,19 @@ def test_a_listing_that_fails_is_a_failure_never_an_old_or_empty_fleet(ctx, tool
     assert (result.text, result.ok, ctx.fleet.refreshed, ctx.chats.sent) == ("The chat layer failed: pfm: no fleet", False, 1, [])
 
 
-@pytest.mark.parametrize(("history", "row"), [("1", "  alpha · working 2 min · not read yet"), ("", "  alpha · working 2 min")])
+@pytest.mark.parametrize(("history", "row"), [("1", " · not read yet"), ("", "")])
 def test_fleet_lists_after_a_fresh_listing_and_says_what_the_voice_last_said_only_with_history(ctx, monkeypatch, history, row):
     monkeypatch.setenv("CITADEL_WAKE_HISTORY", history)
+    since = time.mktime(time.strptime("2025-12-21 07:00", "%Y-%m-%d %H:%M"))
+    for held in ctx.fleet.held.values():
+        held["since"] = since
     result = call(ctx, "fleet")
     assert ctx.fleet.refreshed == 1
-    assert result.text.split("\n")[:3] == ["The fleet now (3 chats on 2 machines):", "machine-one", row]
+    assert result.text.split("\n")[:3] == [
+        "The fleet map now (3 chats in 1 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):",
+        "x",
+        f"  alpha · machine-one · working since 21 Dec{row}",
+    ]
 
 
 def test_chat_read_answers_with_the_newest_answer_and_says_when_the_chat_is_still_writing_it(ctx):
@@ -490,6 +497,26 @@ def test_chat_new_starts_a_chat_in_the_folder_the_owner_means(ctx, dirs):
     assert result.text == (
         f"Started the chat waiting in {dirs / 'plain'}. It is waiting on the Mac for him to answer a question on its screen, such as trusting that folder."
     )
+
+
+@pytest.mark.parametrize(
+    ("rows", "spoken", "folder", "said"),
+    [
+        ([("machine-one:alpha", "one/shop"), ("machine-two:beta", "two/shop")], "Shop", "one/shop", None),  # another machine's folder is not here
+        ([("machine-one:alpha", "one/shop/.worktrees/fix"), ("machine-one:beta", "one/shop")], "shop", "one/shop", None),  # a worktree is its project
+        ([("machine-one:alpha", "one/shop"), ("machine-one:beta", "two/shop")], "shop", None, "Folders {}/one/shop and {}/two/shop both hold a project called shop: name the folder. Nothing started."),
+        ([("machine-one:alpha", "one/shop"), ("machine-one:beta", "two/alpha")], "alpha", "two/alpha", None),  # a project before a chat of the same name
+    ],
+)
+def test_chat_new_takes_a_projects_name_and_asks_which_when_two_folders_hold_it(ctx, tmp_path, rows, spoken, folder, said):
+    from citadel.chats import project
+
+    for chat, path in rows:
+        (tmp_path / path).mkdir(parents=True, exist_ok=True)
+        ctx.fleet.held[chat].update(dir=str(tmp_path / path), project=project(str(tmp_path / path)))
+    result = call(ctx, "chat_new", name="fresh", folder=spoken)
+    assert [s[1] for s in ctx.chats.started] == ([str(tmp_path / folder)] if folder else []), result.text
+    assert said is None or (result.ok, result.text) == (False, said.format(tmp_path, tmp_path))
 
 
 def test_chat_new_hands_its_prompt_over_with_the_sender_line(ctx, dirs):

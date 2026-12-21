@@ -1,6 +1,8 @@
+import asyncio
 import io
 import struct
 import wave
+from types import SimpleNamespace
 
 import pytest
 
@@ -202,3 +204,20 @@ def test_another_voice_takes_a_fresh_session_seeded_from_the_context_never_the_r
 
     asyncio.run(Gemini().reconfigure(Live(), None, "Zephyr"))
     assert steps == [("settings", "Zephyr", None), ("settings", None, "be brief"), ("reconnect", None), ("calls", False)]
+
+
+@pytest.mark.parametrize(("seeded", "broken", "taken"), [(True, False, True), (True, True, False), (False, False, False)])
+def test_context_goes_into_the_open_session_without_asking_for_an_answer(seeded, broken, taken):
+    sent = []
+
+    class Session:
+        async def send_client_content(self, **content):
+            sent.append(content)
+            if broken:
+                raise ConnectionError("the socket closed")
+
+    service = SimpleNamespace(seeded=asyncio.Event(), _session=Session())
+    if seeded:
+        service.seeded.set()
+    assert asyncio.run(Gemini().inform(service, "The fleet changed.")) is taken
+    assert sent == [{"turns": {"role": "user", "parts": [{"text": "The fleet changed."}]}, "turn_complete": False}] * seeded

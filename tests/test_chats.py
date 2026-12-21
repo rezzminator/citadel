@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import stat
 
 import pytest
@@ -144,11 +145,34 @@ def test_list_reads_every_chat_of_every_machine(pfm):
     pfm(ls={"out": json.dumps(LISTING)})
     rows, failures = run(chats.list())
     assert rows == [
-        {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "working", "dir": "~/projects/x", "last_prompt": "p" * 200},
-        {"id": "machine-two:beta", "machine": "machine-two", "name": "beta", "state": "idle", "dir": None, "last_prompt": None},
+        {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "working", "dir": "~/projects/x", "project": "x", "last_prompt": "p" * 200},
+        {"id": "machine-two:beta", "machine": "machine-two", "name": "beta", "state": "idle", "dir": None, "project": None, "last_prompt": None},
     ]
     assert failures == []
     assert pfm.calls() == [["chat", "ls", "--all", "--json"]]
+
+
+@pytest.mark.parametrize(
+    ("folder", "root", "name"),
+    [
+        ("~/projects/acme/acme-hub", "~/projects/acme/acme-hub", "acme-hub"),
+        ("~/projects/x/", "~/projects/x", "x"),
+        ("~/projects/x/.worktrees/feature-a", "~/projects/x", "x"),
+        ("~/projects/x/.worktrees/feature-a/sub", "~/projects/x", "x"),
+        ("~/projects/x/.claude/worktrees/agent-1", "~/projects/x", "x"),
+        ("/srv/repo/.worktrees/a", "/srv/repo", "repo"),
+        ("~", "~", "home"),
+        ("~/", "~", "home"),
+        ("HOME", "HOME", "home"),
+        ("/", "/", "/"),
+        (None, None, None),
+        ("", None, None),
+    ],
+)
+def test_a_folder_belongs_to_the_project_of_its_repository(folder, root, name):
+    home = os.path.expanduser("~")
+    folder = home if folder == "HOME" else folder
+    assert (chats.project_root(folder), chats.project(folder)) == ((home if root == "HOME" else root), name)
 
 
 FAILURES = [

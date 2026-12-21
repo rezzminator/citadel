@@ -16,7 +16,7 @@ const shown = (state) => JSON.stringify([state.lines, [...state.rows], [...state
 
 test('the invented call folds to its chronicle, fleet and memory', () => {
   const { state } = loaded(events);
-  expect(state.seq).toBe(310);
+  expect(state.seq).toBe(312);
   expect(state.lines.length).toBe(40);
   expect(state.lines[4]).toMatchObject({ id: 'u:c-20261221-173000:1', kind: 'user', typed: false, text: 'Which chats are working right now?', final: true });
   expect(state.lines[5]).toMatchObject({ id: 'd:c-20261221-173000:1', kind: 'deed', tool: 'fleet', running: false, ok: true, seconds: 0.9 });
@@ -78,7 +78,7 @@ test('returning to now lays the engine state at its own moment and folds the new
   expect([...state.orders]).toEqual([[1, 'Answer briefly.'], [3, 'Tell him when a chat has waited on him for more than five minutes.']]);
   expect([...state.watches]).toEqual([]);
   expect([...state.unheard]).toEqual([['here:beta', 2]]);
-  expect(state.seq).toBe(310);
+  expect(state.seq).toBe(312);
 });
 
 test('every chat gets a place inside its own machine’s stretch of the wall', () => {

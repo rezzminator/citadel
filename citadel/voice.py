@@ -1,6 +1,6 @@
 """One call: the voice pipeline around the adapter's service, and its frames turned into events.
 
-- Call: one call, text or audio, on one lane at a time; say, tell, anchor, apply, move (to another lane), close;
+- Call: one call, text or audio, on one lane at a time; say, tell, anchor, map_give, apply, move (to another lane), close;
   an audio call can sleep (muted: no session, the ear alone listens) and wake as a new call on the same line.
   It compacts its lane's memory and starts the session afresh when the window passes CITADEL_COMPACT_AT.
 - Gate: drops what the voice says after it called `stop_talking`, until he speaks.
@@ -61,7 +61,7 @@ from pipecat.workers.runner import WorkerRunner
 from citadel import adapter as adapters
 from citadel import key
 from citadel.ear import Ear
-from citadel.ledger import TOLD
+from citadel.ledger import TOLD, history_on
 
 HERE = Path(__file__).parent
 NEAR = 0.9  # a window this share of the trigger or more may slide
@@ -83,6 +83,7 @@ QUIET_WAIT = 30  # seconds a compaction or a switch waits for neither side to sp
 SEED_WAIT = 30  # seconds a new session has to take input
 ANSWER_SECONDS = 8.0  # seconds after his last word before a voice that began nothing is asked again
 AWAY = "Held for him until now: "
+MAP_AGAIN = "The fleet changed. Take this in silently; it replaces every earlier map.\n"
 STOP, MUTE = "stop_talking", "mute"
 SPOKEN = (TTSStartedFrame, TTSAudioRawFrame, TTSTextFrame, TTSStoppedFrame)
 
@@ -352,6 +353,7 @@ class Call:
         self.windows: deque[int] = deque(maxlen=COMPACT_RUNS)
         self._compacting = False
         self._compact_failed = 0.0
+        self._maps: dict[str, str | None] = {}  # lane → the fleet map its session holds, None when that is unknown
         self._contexts: dict[str, list] = {}  # lane → its context when the call left it, for a resumed session's later re-seed
         self.adapter = engine.adapter
         self.model, self.voice = engine.settings["model"], engine.settings["voice"]
@@ -606,6 +608,7 @@ class Call:
             idle_timeout_secs=None,
         )
         self._unsubscribe = journal.subscribe(self._on_event)
+        self._map_held(wake)
         if wake:
             journal.append("memory.anchor", call=self.id, reason="start", chars=len(wake), window=None)
         self.runner = WorkerRunner(handle_sigint=False)
@@ -635,6 +638,7 @@ class Call:
         """A new session in place of one that could not resume: from the conversation the call holds, or, when only
         the lost session held it, from the lane's wake."""
         if self.messages.get_messages():
+            self._map_held("")
             await self.adapter.resume(self.llm, instruction(self.engine.ledger.state["orders"]), None)
         else:
             await self._reseed(await self._wake_fresh())
@@ -675,6 +679,7 @@ class Call:
             self._user_off = time.monotonic()
             if event["on"]:
                 self.gate.shut = False
+                self._spawn(self.map_give())  # as he starts: the session has it before his sentence ends
         if self.slid and not (self.running or self.voice_on or self.user_on or self.closed):
             self.slid = False
             self._spawn(self.anchor("window"))
@@ -736,6 +741,7 @@ class Call:
 
     async def _reseed(self, wake: str) -> None:
         """A new session behind the same pipeline, started from `wake` with no resumption handle."""
+        self._map_held(wake)
         self.messages.set_messages([{"role": "user", "content": wake}])
         await self.adapter.resume(self.llm, instruction(self.engine.ledger.state["orders"]), None)
         self.engine.journal.append("memory.anchor", call=self.id, reason="fresh", chars=len(wake), window=self.window)
@@ -779,6 +785,7 @@ class Call:
 
     def forget(self, lane: str) -> None:
         """Drops the conversation kept for a lane he left."""
+        self._maps.pop(lane, None)
         self._contexts.pop(lane, None)
 
     def end(self, reason: str) -> None:
@@ -838,6 +845,7 @@ class Call:
         self._touch()
         self.gate.shut = False
         self.tap.typed(text)
+        await self.map_give()
         await self.worker.queue_frames([InputTextRawFrame(text=text)])
 
     async def tell(self, text: str) -> None:
@@ -850,8 +858,31 @@ class Call:
         if self.closed:
             return
         wake = self._wake()
+        self._map_held(wake)
         await self.worker.queue_frames([LLMMessagesAppendFrame(messages=[{"role": "user", "content": wake}], run_llm=False)])
         self.engine.journal.append("memory.anchor", call=self.id, reason=reason, chars=len(wake), window=self.window)
+
+    def _map(self) -> str:
+        return self.engine.ledger.fleet_map(self.engine.fleet.rows(), history=history_on())
+
+    def _map_held(self, wake: str) -> None:
+        """Notes the map the lane's session got with `wake`; a wake that holds none, or cut it, leaves it unknown."""
+        fleet = self._map() if wake else ""
+        self._maps[self.lane] = fleet if fleet and fleet in wake else None
+
+    async def map_give(self) -> None:
+        """The fleet map into the lane's session when it differs from the one held there (CITADEL_MAP=always: each
+        time), as context the voice reads without answering."""
+        lane, fleet = self.lane, None if self.closed or self.asleep else self._map()
+        held = self._maps.get(lane)
+        if fleet is None or (fleet == held and os.environ.get("CITADEL_MAP", "").strip() != "always"):
+            return
+        self._maps[lane] = fleet  # before the wait: his next start of speech must not send it twice
+        text = TOLD + MAP_AGAIN + fleet
+        if await self.adapter.inform(self.llm, text):
+            self.engine.journal.append("memory.map", call=self.id, chars=len(text), window=self.window)
+        elif self._maps.get(lane) == fleet:
+            self._maps[lane] = held
 
     async def apply(self, model: str | None = None, voice: str | None = None) -> None:
         """Another voice on the open call; raises NextCall when the adapter cannot change it now, or for
@@ -863,6 +894,7 @@ class Call:
                 try:
                     while self._want != self.voice:
                         pick = self._want
+                        self._map_held("")  # the new session starts from the call's opening context
                         await self.adapter.reconfigure(self.llm, None, pick)
                         with contextlib.suppress(TimeoutError):  # the next swap waits for this session to take input: no two connects overlap
                             await asyncio.wait_for(self.llm.seeded.wait(), SEED_WAIT)

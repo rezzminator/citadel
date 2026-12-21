@@ -4,7 +4,7 @@
 - Ledger.observe: live only; apply, then append the events that follow (a gist, a watch ending).
 - Ledger.rebuild: the state again from the journal, through apply alone.
 - Ledger.wake: the text the voice starts from, cut to a budget from the bottom up.
-- Ledger.fleet_section, ago: the fleet as text, a duration as words.
+- Ledger.fleet_section, Ledger.fleet_map: the fleet map as lines and as text (wake, `fleet` tool, injection); ago: a duration as words.
 - history_on: whether the voice hears past calls (CITADEL_WAKE_HISTORY).
 
 State is kept in `ledger.json` (a cache of the journal: `seq` is the last event applied, so a restart
@@ -26,6 +26,9 @@ SENT_KEPT, ANSWERED_KEPT, TURNS_KEPT = 20, 10, 12
 FLEET_GIST = 140
 TOLD = "[citadel] "  # voice.md: a message starting so comes from the command center, not from him
 SENT_SHOWN = 300
+MAP_CHARS = 2500  # the map's links give way, oldest first, past this
+LINK_TEXT = 60
+LINKS_SHOWN = 3600  # the map's message lines: links last used this recently
 _NOTES_SKIPPED = {"voice.words"}  # saved when the turn ends instead: a word at a time would rewrite the file per word (a non-final user.words too)
 
 
@@ -79,6 +82,7 @@ class Ledger:
         self._lock = threading.RLock()
         self._deeds: dict[tuple[str, int], tuple[str, dict, str | None]] = {}
         self._faults: dict[str, str] = {}
+        self._links: dict[str, Any] | None = None  # the last fleet.links
         self._reads: list[str] = []  # chats a chat_read finished for since the last voice turn ended
         self.state = _empty()
         loaded = self._load()
@@ -167,6 +171,8 @@ class Ledger:
                 self._faults[event["machine"]] = event["error"]
         elif kind == "fleet.snapshot":
             self._faults = {f["machine"]: f["error"] for f in event["failures"]}
+        elif kind == "fleet.links":
+            self._links = {k: event[k] for k in ("links", "hour", "unplaced", "fault")}
 
     def _item(self, items: list[dict[str, Any]], event: dict[str, Any], is_note: bool) -> None:
         n, op = event["n"], event["op"]
@@ -235,27 +241,45 @@ class Ledger:
 
     # -- the wake ----------------------------------------------------------------------------------
 
+    def fleet_map(self, rows: Any, now: float | None = None, history: bool = True) -> str:
+        """The fleet map as the voice reads it, whole."""
+        return "\n".join(self.fleet_section(rows, now, history))
+
     def fleet_section(self, rows: Any, now: float | None = None, history: bool = True) -> list[str]:
-        """The fleet as lines: its heading, then each machine and its chats; `history` adds what the voice last said of each."""
+        """The fleet map as lines: each project, liveliest first, with its chats (machine, state, since when; dead ones
+        only named), then the messages between chats of the last hour; `history` adds what the voice last said of
+        each. Clock times, never ages: the text changes only when something happened. Links give way, oldest first,
+        past MAP_CHARS."""
         now = time.time() if now is None else now
         rows = list(rows.values() if isinstance(rows, dict) else rows)
-        by_machine: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            by_machine.setdefault(row["machine"], []).append(row)
         with self._lock:
-            faults = dict(self._faults)
-            storylines = self.state["storylines"]
-            lines = [f"The fleet now ({len(rows)} chats on {len(set(by_machine) | set(faults))} machines):"]
-            for machine in sorted(set(by_machine) | set(faults)):
-                if machine in faults:
-                    lines.append(f"{machine} (could not be listed: {faults[machine]})")
-                    continue
-                lines.append(machine)
-                for row in sorted(by_machine[machine], key=lambda r: r["name"]):
-                    gist = (storylines.get(row["id"]) or {}).get("gist")
-                    said = f'You last said: "{_short(gist["text"], FLEET_GIST)}"' if gist else "not read yet"
-                    lines.append(f"  {row['name']} · {row['state']} {ago(now - row['since'])}" + (f" · {said}" if history else ""))
-        return lines
+            faults, links, storylines = dict(self._faults), self._links, copy.deepcopy(self.state["storylines"])
+        hour = (links or {}).get("hour") or {}
+        by_project: dict[str | None, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_project.setdefault(row.get("project"), []).append(row)
+
+        def liveliness(project: str | None) -> tuple:
+            chats = by_project[project]
+            working = sum(row["state"] == "working" for row in chats)
+            alive = [row["since"] for row in chats if row["state"] != "dead"]
+            return (-hour.get(project or "", 0), -working, -max(alive, default=0.0), project is None, project or "")
+
+        machines = {row["machine"] for row in rows} | set(faults)
+        lines = [f"The fleet map now ({len(rows)} chats in {len(by_project)} projects on {len(machines)} machines; liveliest project first; a chat is name · machine · state since when):"]
+        lines += [f"{machine} could not be listed: {error}" for machine, error in sorted(faults.items())]
+        for project in sorted(by_project, key=liveliness):
+            busy = hour.get(project or "", 0)
+            lines.append((project or "(no folder)") + (f" ({busy} messages this hour)" if busy else ""))
+            chats = by_project[project]
+            for row in sorted((r for r in chats if r["state"] != "dead"), key=lambda r: (-r["since"], r["name"])):
+                gist = (storylines.get(row["id"]) or {}).get("gist")
+                said = f'You last said: "{_short(gist["text"], FLEET_GIST)}"' if gist else "not read yet"
+                lines.append(f"  {row['name']} · {row['machine']} · {row['state']} since {_when(row['since'], now)}" + (f" · {said}" if history else ""))
+            dead = sorted(row["name"] for row in chats if row["state"] == "dead")
+            if dead:
+                lines.append(f"  {len(dead)} dead: {', '.join(dead)}")
+        return lines + _link_lines(links, {row["id"]: row["name"] for row in rows}, now, MAP_CHARS - len("\n".join(lines)) - 1)
 
     def wake(
         self,
@@ -323,6 +347,31 @@ class Ledger:
                 machine, _, name = chat.partition(":")
                 found.append((latest(chat, story), f"{name} ({machine}): " + "; ".join(parts)))
         return [line for _, line in sorted(found, key=lambda f: -f[0])]
+
+
+def _when(t: float, now: float) -> str:
+    """A clock time today, a date before."""
+    return _clock(t) if time.localtime(t)[:3] == time.localtime(now)[:3] else time.strftime("%d %b", time.localtime(t))
+
+
+def _link_lines(links: dict[str, Any] | None, names: dict[str, str], now: float, room: int) -> list[str]:
+    """The messages between chats of the last LINKS_SHOWN seconds, newest first, as many as `room` characters hold."""
+    if links is None:
+        return []
+    if links["fault"]:
+        return [f"Messages between chats unknown: {links['fault']}"]
+    shown = [link for link in links["links"] if link["last"] >= now - LINKS_SHOWN]
+    if not shown:
+        return []
+    head = "Messages between chats, last hour (counts over a day):"
+    lines = []
+    for link in sorted(shown, key=lambda link: -link["last"]):
+        sender, receiver = (names.get(link[end], "Citadel" if link[end] == "citadel" else link[end]) for end in ("from", "to"))
+        did = f"started {receiver}" if link["kind"] == "spawn" else f"sent {receiver} {link['count']} message{'s' * (link['count'] != 1)}"
+        lines.append(f'  {sender} {did}, last {_clock(link["last"])}: "{_short(" ".join(link["text"].split()), LINK_TEXT)}"')
+    while lines and len(head) + sum(len(line) + 1 for line in lines) + 1 > room:
+        lines.pop()  # the oldest first
+    return [head, *lines] if lines else []
 
 
 def _render(sections: Iterable[tuple[list[str], list[str], str, int]]) -> str:

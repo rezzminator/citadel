@@ -23,6 +23,7 @@ out: list[dict] = []
 clock = T0
 turn = 0
 deed_n = 0
+fleet_rows: dict[str, dict] = {}
 
 
 class SomeAdapter(adapter.Adapter):
@@ -81,13 +82,17 @@ def wait(seconds: float) -> None:
     clock += seconds
 
 
-def row(machine: str, name: str, state: str, work: int | None, prompt: str | None, age: float, model: str | None = "some-model") -> dict:
+PROJECTS = ("storefront", "importer", "atlas", "field-notes", "queue-worker")
+
+
+def row(machine: str, name: str, project: str, state: str, work: int | None, prompt: str | None, age: float, model: str | None = "some-model") -> dict:
     return {
         "id": f"{machine}:{name}",
         "machine": machine,
         "name": name,
         "state": state,
-        "dir": f"~/projects/{name.split('-')[0]}",
+        "dir": f"~/projects/{project}",
+        "project": project,
         "engine": "cc" if model else None,
         "model": model,
         "last_prompt": prompt,
@@ -118,15 +123,30 @@ PROMPTS = ["Port the parser.", "Write the tests for the queue.", "Profile the co
 
 
 def fleet() -> list[dict]:
-    rows = [row("here", n, s, w, p, a) for n, s, w, p, a in HERE]
+    rows = [row("here", n, PROJECTS[i % 4], s, w, p, a) for i, (n, s, w, p, a) in enumerate(HERE)]
     for i, (name, state) in enumerate(THERE):
-        rows.append(row("machine-two", name, state, None, PROMPTS[i % len(PROMPTS)], rng.uniform(60, 90000), None if i % 3 else "some-model"))
+        rows.append(row("machine-two", name, PROJECTS[i % len(PROJECTS)], state, None, PROMPTS[i % len(PROMPTS)], rng.uniform(60, 90000), None if i % 3 else "some-model"))
     return rows
 
 
 def change(rows: dict[str, dict], chat: str, **fields) -> None:
     rows[chat] = {**rows[chat], **fields, "since": clock}
     put("fleet.change", chat=chat, row=rows[chat], changed=sorted(fields))
+
+
+def link(sender: str, to: str, kind: str, count: int, ago: float, text: str) -> dict:
+    return {"from": sender, "to": to, "kind": kind, "count": count, "last": int(clock - ago), "text": text}
+
+
+def links(*held: dict) -> None:
+    """One `fleet.links`: `held` newest first; each link's messages all count in the last hour when its last one does."""
+    projects = {r["id"]: r["project"] for r in fleet_rows.values()}
+    hour: dict[str, int] = {}
+    for one in held:
+        if one["last"] >= clock - 3600:
+            for project in {projects.get(one["from"]), projects[one["to"]]} - {None}:
+                hour[project] = hour.get(project, 0) + one["count"]
+    put("fleet.links", links=list(held), hour=dict(sorted(hour.items())), unplaced=1, fault=None)
 
 
 def he_says(text: str) -> None:
@@ -178,13 +198,20 @@ def usage(window: int) -> None:
 
 
 def main() -> None:
-    rows = {r["id"]: r for r in fleet()}
+    rows = fleet_rows
+    rows.update({r["id"]: r for r in fleet()})
     Quota(JOURNAL, SOME, MODEL)
     put("engine.start", version="0.1.0", pid=4242, port=4711)
     put("fleet.snapshot", chats=list(rows.values()), failures=[])
+    between = [
+        link("here:alpha", "here:gamma", "call", 3, 420, "The export is split by month: name it so in the release notes."),
+        link("here:zeta", "here:eta", "spawn", 1, 1500, "Time each query of the cart page and list the slowest five."),
+        link("machine-two:xi", "machine-two:lambda", "call", 2, 9000, "The queue tests need the parser's new error type."),
+    ]
+    links(*between)
     put("memory.order", op="add", n=1, text="Answer in one or two short sentences.")
     wait(2)
-    put("call.start", call=CALL, adapter=SOME.name, mode="audio", model=MODEL, voice="Ember", context=CONTEXT, trigger=TRIGGER)
+    put("call.start", call=CALL, lane="main", adapter=SOME.name, mode="audio", model=MODEL, voice="Ember", context=CONTEXT, trigger=TRIGGER)
     put("session.state", call=CALL, state="connecting", detail=None)
     wait(0.8)
     put("session.state", call=CALL, state="ready", detail=None)
@@ -210,6 +237,7 @@ def main() -> None:
     prompt = "Make the import parser accept both date orders: ISO year-first dates and day-first dates such as 31/01/2026. Keep the nine failed files as they are. Add a test for each order, rerun all twelve files, and report which still fail."
     deed("chat_send", {"chat": "beta", "prompt": prompt, "tell_me": True}, "here:beta", 0.5, "Sent to beta.")
     put("watch", chat="here:beta", on=True, by="voice")
+    links(link("citadel", "here:beta", "call", 1, 1, prompt[:200]), *between)
     change(rows, "here:beta", state="working", last_prompt=prompt[:200])
     it_says("Sent. I will tell you when beta answers.")
     deed("note", {"op": "add", "chat": "beta", "text": "He wants the parser to accept both date orders; the nine files stay as they are."}, "here:beta", 0.05, "Noted as [2].")
