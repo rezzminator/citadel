@@ -127,6 +127,8 @@ class Fake(Adapter):
     texts: list[tuple[str, str, dict]] = []  # every text call: (system, user, schema)
     resumes: list[tuple[str, str | None]] = []  # every session swap: (instruction, handle)
 
+    informed: list[str] = []  # every context given to the open session; a test empties it
+
     def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any, on_expired: Any, handle: str | None = None) -> Any:
         service = Service(voice=voice, on_state=on_state, on_expired=on_expired, handle=handle)
         service.vocabulary = vocabulary
@@ -144,6 +146,10 @@ class Fake(Adapter):
         service.resting = False
         self.resumes.append((instruction, handle))
         service.seeded.set()
+
+    async def inform(self, service: Any, text: str) -> bool:
+        self.informed.append(text)
+        return service.seeded.is_set()
 
     async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:
         if model:

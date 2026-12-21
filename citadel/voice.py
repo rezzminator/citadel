@@ -642,6 +642,10 @@ class Call:
     def _fatal(self, reason: str) -> None:
         self._spawn(self.close(reason))
 
+    @property
+    def owes(self) -> bool:
+        return self._owed is not None
+
     def _spawn(self, coroutine: Any) -> None:
         task = asyncio.ensure_future(coroutine)
         self._tasks.add(task)
@@ -812,7 +816,10 @@ class Call:
             await asyncio.wait_for(self.llm.seeded.wait(), SEED_WAIT)
         if self.closed or self.asleep or self.lane != lane:
             return
+        await self.engine.news.catch_up(self)
         news = self.engine.lanes.take(lane)
+        if missed := self.engine.news.back():
+            news.append(missed)
         if news:
             await self.tell(AWAY + " ".join(news))
 
@@ -840,9 +847,10 @@ class Call:
         self.tap.typed(text)
         await self.worker.queue_frames([InputTextRawFrame(text=text)])
 
-    async def tell(self, text: str) -> None:
-        """News the voice passes on at its next idle moment."""
-        self._touch()
+    async def tell(self, text: str, touch: bool = True) -> None:
+        """News the voice passes on at its next idle moment; without `touch` it does not keep a text call open."""
+        if touch:
+            self._touch()
         await self.worker.queue_frames([LLMMessagesAppendFrame(messages=[{"role": "user", "content": TOLD + text}], run_llm=True)])
 
     async def anchor(self, reason: str = "manual") -> None:

@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import citadel
-from citadel import voice
+from citadel import news, voice
+from citadel.events import EXAMPLES
 from citadel.server import Engine, app_make
 
 TOKEN = "page-token-for-tests"
@@ -33,6 +34,9 @@ class FakeFleet:
 
 class FakeLedger:
     state = {"orders": [], "notes": [], "storylines": {}, "watches": [], "last_turns": []}
+
+    def watched(self, chat):
+        return False
 
     def wake(self, rows, budget, history=True, closing=False, frontier=(), turns=None):
         return "\n".join(["The fleet is quiet.", *frontier])
@@ -126,6 +130,36 @@ def test_a_silenced_voice_says_nothing_more_and_keeps_its_news_until_he_speaks_a
     assert silenced["spoken"] == "Heard:"  # what it said before the call stands; the goodbye after it is dropped
     assert [(d["tool"], d["ok"]) for d in silenced["deeds"]] == [("stop_talking", True)]
     assert (during, spoken, told, after) == ((True, 1), "Heard: and now?", ["Held for him until now: alpha answered: the build is green"], (False, 0))
+
+
+@pytest.mark.parametrize("muted", [False, True])
+def test_what_chats_did_while_muted_or_with_no_call_is_told_as_one_line_on_his_return(engine, muted, monkeypatch, adapter_fake):
+    monkeypatch.setattr(news, "GATHER", 0.0)
+    monkeypatch.setattr(voice.Call, "tell", lambda call, text, touch=True: _told(told, text))
+    monkeypatch.setattr(adapter_fake, "informed", [])
+    told, row = [], EXAMPLES["fleet.change"]["row"]
+    headers = {"X-Citadel-Key": TOKEN}
+    with TestClient(app_make(engine)) as client:
+
+        def lands(kind, **fields):
+            async def append():
+                engine.journal.append(kind, **fields)
+                await engine.news._delivery
+
+            client.portal.call(append)
+
+        if muted:  # the open call ends with the mute
+            client.post("/api/ask", json={"text": "hello"}, headers=headers)
+            client.post("/api/mute", json={"muted": True}, headers=headers)
+        lands("chat.answered", chat="mac:alpha", head="the build is green", chars=18, seconds=3.0, watched=False)
+        lands("chat.halted", chat="mac:beta", how="waits", text="By month or by week?")
+        lands("fleet.change", chat="mac:gamma", row={**row, "machine": "mac", "name": "gamma", "state": "working"}, changed=["state"])
+        assert (told, adapter_fake.informed) == ([], [])
+        client.post("/api/mute", json={"muted": False}, headers=headers)
+        client.post("/api/ask", json={"text": "hello"}, headers=headers)
+        poll(lambda: told, "the news being told")
+    assert told == ["Held for him until now: alpha finished: the build is green; beta waits on him: By month or by week?"]
+    assert adapter_fake.informed == ["[citadel] Silent: gamma · mac · working"]
 
 
 @pytest.mark.parametrize(

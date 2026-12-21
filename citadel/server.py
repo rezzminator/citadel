@@ -121,6 +121,7 @@ class Engine:
         from citadel.fleet import Fleet
         from citadel.ledger import Ledger
         from citadel.memory import Memory
+        from citadel.news import News
 
         self.state, self.port = state, port
         self.state.mkdir(parents=True, exist_ok=True)
@@ -135,6 +136,7 @@ class Engine:
         self.watchers: dict[str, str] = {}  # chat → the lane that watched it; shortcut: not kept across restarts, a restart sends answers to the focused lane
         self.chats = chats or chat_door
         self.fleet = fleet or Fleet(self.chats, self.journal, self.ledger)
+        self.news = News(self, state / "news.json")
         mark = carry_on_take(state)
         self.token = token or mark or secrets.token_urlsafe(24)
         self.carry_on = mark is not None
@@ -191,6 +193,7 @@ class Engine:
 
     def _on_event(self, event: dict[str, Any]) -> None:
         kind = event["kind"]
+        self.news.on(event)
         if kind == "point":
             self.pointed = event["chat"]
         elif kind == "chat.renamed":

@@ -74,6 +74,9 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "fleet.change": {"chat": _S, "row": (dict, NULL), "changed": (list,)},
     "fleet.fault": {"machine": _S, "error": _SN},
     "chat.answered": {"chat": _S, "head": _S, "chars": _I, "seconds": _NN, "watched": _B},
+    "chat.halted": {"chat": _S, "how": _S, "text": _S},  # a turn that ended, or stands, without an answer; text: its question or error
+    "news": {"call": _S, "text": _S, "aloud": _B},  # changes given to the voice; aloud: to pass on
+    "news.level": {"chat": _SN, "level": _S},  # chat None: every chat
     "chat.renamed": {"chat": _S, "now": _S},  # both machine:name
     "chat.told": {"sender": _S, "text": _S},
     "error": {"where": _S, "text": _S},
@@ -91,6 +94,8 @@ CHOICES: dict[tuple[str, str], set[str]] = {
     ("memory.frontier", "section"): {"goals", "decisions", "findings", "done", "waiting", "next"},
     ("memory.frontier", "by"): {"voice", "compaction"},
     ("watch", "by"): {"voice", "page", "engine"},
+    ("chat.halted", "how"): {"waits", "quiet", "error", "died", "unread"},
+    ("news.level", "level"): {"all", "needs", "none"},
 }
 
 # id is always machine:name; state is the chat layer's own word; since is when this state was first
@@ -200,6 +205,9 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "seconds": 95.0,
         "watched": True,
     },
+    "chat.halted": {"chat": "mac:alpha", "how": "waits", "text": "By month or by week?"},
+    "news": {"call": "c-20261221-183957", "text": "News: alpha waits on him: By month or by week?", "aloud": True},
+    "news.level": {"chat": "mac:alpha", "level": "none"},
     "chat.renamed": {"chat": "mac:alpha", "now": "mac:exports"},
     "chat.told": {"sender": "alpha", "text": "The deploy needs your go."},
     "error": {"where": "fleet", "text": "The chat list could not be read: timed out."},
@@ -274,7 +282,7 @@ def text_of(event: dict[str, Any]) -> str | None:
     kind = event["kind"]
     if kind == "user.words":
         return event["text"] if event["final"] else None
-    if kind in ("user.typed", "voice.words", "voice.thought", "chat.told", "error", "memory.gist"):
+    if kind in ("user.typed", "voice.words", "voice.thought", "chat.told", "chat.halted", "news", "error", "memory.gist"):
         return event["text"]
     if kind in ("memory.order", "memory.note"):
         return event["text"]

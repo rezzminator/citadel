@@ -92,7 +92,7 @@ def appended(ctx, kind):
 
 
 def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_arguments():
-    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "note", "order", "memory", "watch", "recall", "limit"]
+    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "note", "order", "memory", "news", "watch", "recall", "limit"]
     for tool in TOOLS:
         assert tool.description.count(". ") <= 1 and tool.description.endswith(".")
         assert tool.parameters["type"] == "object"
@@ -106,6 +106,7 @@ def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_argum
     [
         ("chat_send watch", ["chat_send", "watch"]),
         ("quota left", ["limit"]),
+        ("stop telling me about a chat", ["news"]),
         ("start a new session", ["chat_new"]),
         ("which chats are running", ["fleet"]),
         ("search inside a chat", ["chat_search"]),
@@ -125,7 +126,7 @@ def test_a_tool_search_shows_how_a_tool_is_called_and_lists_every_tool_when_noth
         "  on (boolean, required)"
     )
     assert asyncio.run(tools.tool_search(ctx, words="zzz")).text == (
-        "No tool matches “zzz”. All of them: fleet, chat_read, chat_search, chat_send, chat_new, chat_rename, chat_status, note, order, memory, watch, recall, limit."
+        "No tool matches “zzz”. All of them: fleet, chat_read, chat_search, chat_send, chat_new, chat_rename, chat_status, note, order, memory, news, watch, recall, limit."
     )
 
 
@@ -203,6 +204,8 @@ def test_fleet_lists_after_a_fresh_listing_and_says_what_the_voice_last_said_onl
 
 def test_chat_read_answers_with_the_newest_answer_and_says_when_the_chat_is_still_writing_it(ctx):
     working = call(ctx, "chat_read", chat="alpha")
+    ctx.fleet.held["machine-one:alpha"]["state"] = "quiet"  # still in its turn, only without a word
+    assert call(ctx, "chat_read", chat="alpha").text == working.text
     assert (working.text, working.chat, working.ok) == (
         "STATE: this chat is working right now; below is what it has written so far in a turn still running, "
         "which may be a progress line, not a finished answer.\n\nThe export is split by month.",
@@ -284,6 +287,8 @@ FAILURES = [
     ("order", {"op": "remove", "n": 5}, "There is no order [5]."),
     ("order", {"op": "add", "text": ""}, "An order needs its words."),
     ("watch", {"chat": "nobody", "on": True}, "No chat is called “nobody”."),
+    ("news", {"level": "none", "chat": "nobody"}, "No chat is called “nobody”."),
+    ("news", {"level": "loud"}, "level is one of all, needs, none: nothing changed."),
     ("limit", {}, "No limit is tracked: the engine holds no quota."),
 ]
 
@@ -403,6 +408,13 @@ def test_watch_starts_and_stops_waiting_for_an_answer(ctx):
     assert ctx.ledger.watched("machine-one:alpha")
     assert call(ctx, "watch", chat="alpha", on=False).text == "No longer waiting on alpha."
     assert [(e["on"], e["by"]) for e in ctx.journal.read() if e["kind"] == "watch"] == [(True, "voice"), (False, "voice")]
+
+
+def test_news_sets_what_he_hears_of_one_chat_or_of_all(ctx):
+    assert call(ctx, "news", level="none", chat="alpha").text == 'alpha: nothing aloud, until he changes it; his "tell me everything" is the news tool with level all.'
+    assert call(ctx, "news", level="needs").text == 'Every chat: aloud only when it needs him, until he changes it; his "tell me everything" is the news tool with level all.'
+    assert call(ctx, "news", level="all").text == "Every chat: all its news aloud, until he changes it."
+    assert appended(ctx, "news.level") == [{"kind": "news.level", "chat": "machine-one:alpha", "level": "none"}, {"kind": "news.level", "chat": None, "level": "needs"}, {"kind": "news.level", "chat": None, "level": "all"}]
 
 
 def test_recall_renders_what_was_said_and_done_as_dated_lines(ctx, monkeypatch):

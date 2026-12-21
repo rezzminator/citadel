@@ -360,7 +360,7 @@ def test_the_vocabulary_is_cut_at_a_hundred_terms_and_off_when_the_env_says_zero
     assert _call(adapter_fake, many, Journal(tmp_path))._vocabulary() == []
 
 
-ALL = {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "note", "order", "memory", "watch", "recall", "limit"}
+ALL = {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "note", "order", "memory", "news", "watch", "recall", "limit"}
 
 
 @pytest.mark.parametrize(

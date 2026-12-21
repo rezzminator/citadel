@@ -6,7 +6,10 @@
 - journal.py  the append-only record of everything that happens; replay and recall read it
 - key.py      the API key: loaded once, redacted everywhere
 - chats.py    the chat door: the only code that runs the chat layer
-- fleet.py    the fleet watcher: listings become fleet events, a finished answer becomes chat.answered
+- fleet.py    the fleet: pfm's watcher and the listing become fleet events, a finished answer becomes chat.answered
+- watcher.py  pfm's chat watcher kept alive, its lines handed to the fleet
+- news.py     what the voice is told of the fleet: silently, aloud, or on his return; the level he chose
+- keyboard.py which chat he is typing in himself
 - ledger.py   memory: standing orders, storylines, notes, watches, and the wake a call starts from
 - tools.py    the tools the voice holds
 - lanes.py    the tabs: separate conversations, the focused one, mute, each lane's handle and waiting news
