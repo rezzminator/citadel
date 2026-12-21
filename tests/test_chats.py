@@ -133,6 +133,8 @@ LISTING = {
             "lastPrompt": "p" * 250,
         },
         {"machine": "machine-two", "name": "beta", "session": "beta", "state": "idle", "presence": "native", "dir": None},
+        # a pane with no chat in it: nothing to read or send to, so the fleet leaves it out
+        {"machine": "machine-one", "name": "", "session": "/run/herdr.sock", "state": "idle", "presence": "native", "dir": "~/projects/x"},
     ],
     "failures": [],
 }

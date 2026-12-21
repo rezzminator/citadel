@@ -1,6 +1,6 @@
 """The local HTTP server: the page, the audio connection, the events socket and /api/*.
 
-- Engine: what one running Citadel holds: journal, ledger, fleet, settings, the page token, the open call.
+- Engine: what one running Citadel holds: journal, ledger, fleet, adapter, quota, settings, the page token, the open call.
 - app_make: the FastAPI app over an Engine; every /api/* route checks the page token.
 - serve: the engine in the foreground on 127.0.0.1 (`citadel serve`), logging redacted to engine.log.
 - log_line: a log line with the key and the page token hidden.
@@ -21,18 +21,21 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 import citadel
+from citadel import adapter as adapters
 from citadel import key, voice
 from citadel.journal import Journal
+from citadel.quota import Quota
 
 PAGE = Path(__file__).parent.parent / "page"
 ASK_SECONDS = 180
 CHAT_CACHE_SECONDS = 5
+SAMPLE = "Good evening, my friend. I am {voice}, and the citadel is listening."
 NOT_BUILT = """<!doctype html><title>Citadel</title>
 <body style="font-family: sans-serif; padding: 2em">
 <h1>Citadel</h1><p>The view is not built.</p>
@@ -50,15 +53,24 @@ def engine_file(state: Path) -> Path:
 
 
 def settings_load(state: Path) -> dict[str, str]:
-    """settings.json's model and voice, else CITADEL_MODEL and CITADEL_VOICE, else the defaults."""
+    """settings.json's adapter, model and voice, else CITADEL_ADAPTER, CITADEL_MODEL and CITADEL_VOICE,
+    else the defaults; a model or voice the adapter does not offer gives way to the adapter's default.
+    Raises ValueError for an adapter that is not registered."""
     try:
         stored = json.loads((state / "settings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         stored = {}
-    return {
-        "model": stored.get("model") or os.environ.get("CITADEL_MODEL") or voice.MODEL,
-        "voice": stored.get("voice") or os.environ.get("CITADEL_VOICE") or voice.VOICE,
-    }
+    name = stored.get("adapter") or os.environ.get("CITADEL_ADAPTER") or adapters.DEFAULT
+    found = adapters.load(name)
+    model = stored.get("model") or os.environ.get("CITADEL_MODEL") or found.model
+    voice_name = stored.get("voice") or os.environ.get("CITADEL_VOICE") or found.voice
+    if not found.model_of(model):
+        logger.warning(f"{found.label} offers no model {model!r}; using {found.model}")
+        model = found.model
+    if voice_name not in {v.id for v in found.voices}:
+        logger.warning(f"{found.label} offers no voice {voice_name!r}; using {found.voice}")
+        voice_name = found.voice
+    return {"adapter": name, "model": model, "voice": voice_name}
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -66,6 +78,14 @@ def _write_private(path: Path, text: str) -> None:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as file:
         file.write(text)
+    os.replace(tmp, path)
+
+
+def _write_private_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as file:
+        file.write(data)
     os.replace(tmp, path)
 
 
@@ -78,12 +98,14 @@ class Engine:
 
         self.state, self.port = state, port
         self.state.mkdir(parents=True, exist_ok=True)
-        self.key = key.load(state)
+        self.settings = settings_load(state)
+        self.adapter = adapters.load(self.settings["adapter"])
+        self.key = key.load(state, self.adapter)
         self.journal = Journal(state / "journal")
+        self.quota = Quota(self.journal, self.adapter, self.settings["model"])
         self.ledger = ledger or Ledger(self.journal, state / "ledger.json")
         self.chats = chats or chat_door
         self.fleet = fleet or Fleet(self.chats, self.journal, self.ledger)
-        self.settings = settings_load(state)
         self.token = token or secrets.token_urlsafe(24)
         self.pointed: str | None = None
         self.call: voice.Call | None = None
@@ -91,6 +113,7 @@ class Engine:
         self._tasks: set[asyncio.Task] = set()
         self._fleet_task: asyncio.Task | None = None
         self._chat_cache: dict[str, tuple[float, dict]] = {}
+        self._samples: dict[tuple[str, str], asyncio.Lock] = {}
 
     async def start(self) -> None:
         self.journal.append("engine.start", version=citadel.__version__, pid=os.getpid(), port=self.port)
@@ -109,6 +132,7 @@ class Engine:
             with contextlib.suppress(BaseException):
                 await self._fleet_task
         self._unsubscribe()
+        self.quota.close()
         self.journal.append("engine.stop", reason=reason)
         with contextlib.suppress(FileNotFoundError):
             engine_file(self.state).unlink()
@@ -130,6 +154,8 @@ class Engine:
     def on_call_closed(self, call: voice.Call) -> None:
         if self.call is call:
             self.call = None
+            if (self.quota.adapter, self.quota.model) != (self.adapter, self.settings["model"]):
+                self.quota.use(self.adapter, self.settings["model"])  # the call kept its model; the meter now follows the settings
 
     async def text_call(self) -> voice.Call:
         """The open call, or a new text call."""
@@ -144,11 +170,49 @@ class Engine:
                 await self.call.close("replaced")
             self.call = await voice.Call.open_audio(self, connection)
 
-    async def apply(self, model: str | None, voice_name: str | None) -> None:
-        if self.call:
-            await self.call.apply(model, voice_name)
+    async def apply(self, name: str | None, model: str | None, voice_name: str | None) -> str | None:
+        """New settings, saved; on the open call at once where its adapter can, else from the next call,
+        which the returned sentence says (None when it all applied now). Another adapter loads its key first."""
+        later = None
+        if name and name != self.adapter.name:
+            found = adapters.load(name)
+            self.key = key.load(self.state, found)  # KeyMissing: nothing changed
+            self.adapter = found
+            model, voice_name = model or found.model, voice_name or found.voice
+            self.settings["adapter"] = name
+            later = f"{found.label} answers from the next call" if self.call else None
+        elif self.call and self.call.adapter is not self.adapter and (model or voice_name):
+            later = f"{self.adapter.label} answers from the next call"  # the open call runs on the adapter it opened with
+        elif self.call and (model or voice_name):
+            try:
+                await self.call.apply(model, voice_name)
+            except adapters.NextCall as told:
+                later = str(told)
+            except Exception as failed:  # the open session would not take it: the saved settings hold from the next call
+                said = key.redact(str(failed)) or type(failed).__name__
+                logger.warning(f"call {self.call.id}: the open call did not take model {model!r} voice {voice_name!r}: {said}")
+                later = f"the open call could not change ({said}); it applies from the next call"
         self.settings.update({k: v for k, v in (("model", model), ("voice", voice_name)) if v})
         _write_private(self.state / "settings.json", json.dumps(self.settings))
+        # an open call keeps spending its own model's limit until it ends
+        self.quota.use(self.adapter, self.call.model if self.call and self.call.adapter is self.adapter else self.settings["model"])
+        return later
+
+    async def sample(self, voice_name: str) -> Path:
+        """The WAV of `voice_name` speaking SAMPLE, generated once and kept for good."""
+        adapter, api_key, model = self.adapter, self.key, self.settings["model"]  # taken together: a settings change may land while the lock waits
+        path = self.state / "voices" / adapter.name / f"{voice_name}.wav"
+        async with self._samples.setdefault((adapter.name, voice_name), asyncio.Lock()):
+            if not path.exists():
+                # a sample's few tokens are not journaled, so the limit meter does not count them
+                data = await adapter.sample(key=api_key, model=model, voice=voice_name, text=SAMPLE.format(voice=voice_name))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write_private_bytes(path, data)
+        return path
+
+    def settings_view(self) -> dict[str, Any]:
+        """The settings the page shows: the adapter in use, its models and voices, the registered adapters."""
+        return {**self.adapter.settings(), "adapters": adapters.names(), **self.settings}
 
     async def chat(self, chat_id: str) -> dict[str, Any]:
         cached = self._chat_cache.get(chat_id)
@@ -168,7 +232,16 @@ class Engine:
         call = self.call
         if not call:
             return None
-        return {"call": call.id, "mode": call.mode, "model": call.model, "voice": call.voice, "window": call.window}
+        return {
+            "call": call.id,
+            "mode": call.mode,
+            "adapter": call.adapter.name,
+            "model": call.model,
+            "voice": call.voice,
+            "context": call.context,
+            "trigger": call.trigger,
+            "window": call.window,
+        }
 
 
 def app_make(engine: Engine) -> FastAPI:
@@ -264,7 +337,8 @@ def app_make(engine: Engine) -> FastAPI:
             "call": engine.call_view(),
             "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures()},
             "ledger": engine.ledger.state,
-            "settings": {**engine.settings, "models": voice.MODELS, "voices": voice.VOICES},
+            "settings": engine.settings_view(),
+            "quota": engine.quota.view(time.time()),
             "seq": engine.journal.last_seq,
         }
 
@@ -332,13 +406,38 @@ def app_make(engine: Engine) -> FastAPI:
     @app.post("/api/settings", dependencies=api)
     async def settings(request: Request) -> dict[str, Any]:
         found = await body(request)
-        model, voice_name = found.get("model"), found.get("voice")
-        if model is not None and model not in voice.MODELS:
-            raise HTTPException(400, f"model must be one of {voice.MODELS}")
-        if voice_name is not None and voice_name not in voice.VOICES:
-            raise HTTPException(400, f"voice must be one of {voice.VOICES}")
-        await engine.apply(model, voice_name)
-        return engine.settings
+        name, model, voice_name = found.get("adapter"), found.get("model"), found.get("voice")
+        if name is not None and name not in adapters.names():
+            raise HTTPException(400, f"adapter must be one of {adapters.names()}")
+        try:
+            target = adapters.load(name) if name else engine.adapter
+        except ValueError as failed:  # registered, but its entry point does not load
+            raise HTTPException(400, str(failed)) from None
+        models, voices = [m.id for m in target.models], [v.id for v in target.voices]
+        if model is not None and model not in models:
+            raise HTTPException(400, f"model must be one of {models}")
+        if voice_name is not None and voice_name not in voices:
+            raise HTTPException(400, f"voice must be one of {voices}")
+        try:
+            later = await engine.apply(name, model, voice_name)
+        except key.KeyMissing as missing:
+            raise HTTPException(400, str(missing)) from None
+        return {**engine.settings, "later": later}
+
+    @app.get("/api/voice", dependencies=api)
+    async def voice_sample(voice_name: str = Query(alias="voice")) -> FileResponse:
+        adapter = engine.adapter
+        voices = [v.id for v in adapter.voices]
+        if voice_name not in voices:
+            raise HTTPException(400, f"voice must be one of {voices}")
+        try:
+            path = await engine.sample(voice_name)
+        except NotImplementedError as error:
+            raise HTTPException(501, str(error)) from None
+        except Exception as error:
+            said = key.redact(str(error) or type(error).__name__)  # a timeout carries no message
+            raise HTTPException(502, (voice.quota_said(adapter) if adapter.refusal(said) else "") + said) from None
+        return FileResponse(path, media_type="audio/wav")
 
     @app.post("/api/hangup", dependencies=api)
     async def hangup() -> dict[str, Any]:

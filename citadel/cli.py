@@ -20,7 +20,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from citadel import adapter as adapters
 from citadel import key
+from citadel.quota import words
 from citadel.server import PAGE, engine_file, serve, settings_load, state_dir
 
 START_SECONDS = 30
@@ -90,7 +92,7 @@ def page_open(url: str) -> None:
 def up(state: Path) -> None:
     found = engine_found(state)
     if not found:
-        key.load(state)  # a missing key is said here, not in a background log
+        key.load(state, adapters.load(settings_load(state)["adapter"]))  # a missing key is said here, not in a background log
         page_build()
         child = subprocess.Popen(
             [sys.executable, "-m", "citadel.cli", "serve"],
@@ -144,7 +146,7 @@ def status(state: Path) -> None:
     found = request(state, "GET", "/api/state")
     engine, call, fleet = found["engine"], found["call"], found["fleet"]
     print(f"engine  pid {engine['pid']}, port {engine['port']}, version {engine['version']}")
-    print(f"call    {call['call']} ({call['mode']}, {call['model']}, {call['voice']})" if call else "call    none open")
+    print(f"call    {call['call']} ({call['mode']}, {call['adapter']}, {call['model']}, {call['voice']})" if call else "call    none open")
     states: dict[str, int] = {}
     for row in fleet["rows"]:
         states[row["state"]] = states.get(row["state"], 0) + 1
@@ -153,6 +155,8 @@ def status(state: Path) -> None:
     print(f"fleet   {len(fleet['rows'])} chats on {machines} machines" + (f": {counts}" if counts else ""))
     for failure in fleet["failures"]:
         print(f"        {failure['machine']} could not be listed: {failure['error']}")
+    for n, line in enumerate(words(found["quota"], time.time()).splitlines()):
+        print(("limit   " if n == 0 else "        ") + line)
 
 
 def line_of(event: dict[str, Any]) -> str:
@@ -193,14 +197,16 @@ def follow(state: Path, back: int = 20) -> None:
 
 
 def check(state: Path) -> bool:
-    """uv and bun present, the key present, the chat layer answers, one Live session connects."""
+    """uv and bun present, the key present, the chat layer answers, one session of the adapter connects."""
     from citadel import chats, voice
 
+    settings = settings_load(state)
+    adapter = adapters.load(settings["adapter"])
     rows: list[tuple[str, str | None]] = []
     for tool in ("uv", "bun"):
         rows.append((tool, None if shutil.which(tool) else "not on PATH"))
     try:
-        api_key = key.load(state)
+        api_key = key.load(state, adapter)
         rows.append(("key", None))
     except key.KeyMissing as error:
         api_key = ""
@@ -210,16 +216,16 @@ def check(state: Path) -> bool:
         rows.append((f"chat layer ({len(listed)} chats, {len(failures)} machines failed)", None))
     except Exception as error:
         rows.append(("chat layer", f"`pfm chat ls --all --json` failed: {error}"))
-    model = settings_load(state)["model"]
+    model, session = settings["model"], f"{adapter.label} session ({settings['model']})"
     if api_key:
         try:
-            asyncio.run(voice.session_check(api_key, model))
-            rows.append((f"live session ({model})", None))
+            asyncio.run(adapter.check(api_key, model))
+            rows.append((session, None))
         except Exception as error:
             said = key.redact(str(error))
-            rows.append((f"live session ({model})", voice.QUOTA + said if voice.quota_words(said) else said))
+            rows.append((session, voice.quota_said(adapter) + said if adapter.refusal(said) else said))
     else:
-        rows.append(("live session", "not tried: no key"))
+        rows.append((session, "not tried: no key"))
     for name, failure in rows:
         print(f"ok      {name}" if failure is None else f"FAILED  {name}: {failure}")
     return all(failure is None for _, failure in rows)
@@ -240,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
         ("status", "engine, call and fleet counts"),
         ("stop", "stop the engine"),
         ("log", "follow the journal"),
-        ("check", "the tools, the key, the chat layer and one Live session"),
+        ("check", "the tools, the key, the chat layer and one session of the voice model"),
     ):
         verbs.add_parser(name, help=what)
     args = parser.parse_args(argv)
@@ -275,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
             follow(state)
         elif verb == "check":
             return 0 if check(state) else 1
-    except (Failed, key.KeyMissing) as error:
+    except (Failed, key.KeyMissing, ValueError) as error:
         print(f"citadel {verb}: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

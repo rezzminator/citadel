@@ -2,10 +2,7 @@
 // (voices, past calls, memory, the key to the picture), one chat's readout, and the timeline.
 
 import { h, clock, day, span, timer, count, parts, fill } from './dom.js';
-import { WINDOW_TOKENS, gone } from './store.js';
-
-// Google's own one-word description of each voice.
-const VOICES = { Zephyr: 'bright', Puck: 'upbeat', Charon: 'informative', Kore: 'firm', Fenrir: 'excitable', Leda: 'youthful', Orus: 'firm', Aoede: 'breezy', Callirrhoe: 'easy-going', Autonoe: 'bright', Enceladus: 'breathy', Iapetus: 'clear', Umbriel: 'easy-going', Algieba: 'smooth', Despina: 'smooth', Erinome: 'clear', Algenib: 'gravelly', Rasalgethi: 'informative', Laomedeia: 'upbeat', Achernar: 'soft', Alnilam: 'firm', Schedar: 'even', Gacrux: 'mature', Pulcherrima: 'forward', Achird: 'friendly', Zubenelgenubi: 'casual', Vindemiatrix: 'gentle', Sadachbia: 'lively', Sadaltager: 'knowledgeable', Sulafat: 'warm' };
+import { context, meter, tightest, gone } from './store.js';
 
 const KEY = [
   ['tower', 'a chat; its height is its transcript’s size (hatched: size not readable from here)'],
@@ -17,17 +14,19 @@ const KEY = [
   ['beam', 'a deed: light runs the way the words run, out for a send, in for a read'],
   ['rings teal', 'rings leaving the Keep: how loud the voice was, last 8 s'],
   ['rings amber', 'rings entering by the gate: how loud you were'],
-  ['arc', `arc around the Keep: the voice’s memory in use, of ${count(WINDOW_TOKENS)} tokens; the notch is where the oldest turns start to drop`],
+  ['arc', 'arc around the Keep: the voice’s memory in use; the notch is where the oldest turns start to drop'],
 ];
 
 export class Hud {
   constructor({ store, api, mode, act }) {
     Object.assign(this, { store, api, mode, act });
     const $ = (id) => document.getElementById(id);
-    this.el = { engine: $('engine'), pill: $('pill'), call: $('b-call'), mic: $('b-mic'), voice: $('b-voice'), sound: $('b-sound'), calls: $('b-calls'), memory: $('b-memory'), key: $('b-key'), pop: $('pop'), readout: $('readout'), time: $('timeline'), timeinfo: $('timeinfo'), banner: $('banner'), signal: $('signal'), say: $('say') };
+    this.el = { engine: $('engine'), pill: $('pill'), call: $('b-call'), mic: $('b-mic'), voice: $('b-voice'), sound: $('b-sound'), calls: $('b-calls'), memory: $('b-memory'), limit: $('b-limit'), key: $('b-key'), pop: $('pop'), readout: $('readout'), time: $('timeline'), timeinfo: $('timeinfo'), banner: $('banner'), signal: $('signal'), say: $('say') };
     this.conn = { word: mode === 'live' ? 'connecting' : mode, detail: null };
     this.line = 'closed';
     this.settings = null;
+    this.voices = { audio: new Audio(), urls: new Map(), state: new Map(), said: new Map(), later: null, playing: null };
+    this.voices.audio.onended = () => this.voiceStop();
     this.chat = null;
     this.popped = null;
     const e = this.el;
@@ -37,6 +36,7 @@ export class Hud {
     e.voice.onclick = () => this.pop('voice');
     e.calls.onclick = () => this.pop('calls');
     e.memory.onclick = () => this.pop('memory');
+    e.limit.onclick = () => this.pop('limit');
     e.key.onclick = () => this.pop('key');
     e.say.onsubmit = (ev) => {
       ev.preventDefault();
@@ -79,6 +79,7 @@ export class Hud {
   // The top bar and the timeline, from the state as it is now. `now` = the view's clock in seconds.
   render(state, now, signal, sound, player) {
     const e = this.el;
+    this.now = now;
     e.engine.textContent = this.mode === 'fixture' ? 'an invented call' : this.mode === 'replay' ? 'a recorded call' : this.conn.word === 'live' ? `engine ${state.engine?.version ?? ''}` : this.conn.word === 'connecting' ? 'reaching the engine…' : 'engine not reachable';
     const call = state.call;
     const open = call && call.end === null;
@@ -92,7 +93,7 @@ export class Hud {
       cls = 'back';
     } else if (open) {
       const how = call.session === 'ready' ? 'live' : call.session;
-      pill = `${how} · ${timer(now - call.start)} · ${call.mode === 'text' ? 'typed' : 'voice'} · ${String(call.model).replace('models/', '')} · ${call.voice}`;
+      pill = `${how} · ${timer(now - call.start)} · ${call.mode === 'text' ? 'typed' : 'voice'} · ${this.modelLabel(state, call.model)} · ${call.voice}`;
       cls = call.session === 'ready' ? 'live' : 'warn';
     } else if (this.line === 'opening') {
       pill = 'opening the call…';
@@ -109,12 +110,67 @@ export class Hud {
     e.mic.className = this.muted ? 'hot' : '';
     e.sound.textContent = sound.on ? 'Sound on' : 'Sound off';
     e.voice.textContent = `Voice: ${call && open ? call.voice : this.settings?.voice ?? '…'}`;
-    const used = state.usage ? state.usage.window / WINDOW_TOKENS : 0;
-    e.memory.textContent = `Memory ${state.usage ? `${(used * 100).toFixed(used < 0.1 ? 1 : 0)}%` : '—'} · ${state.orders.size} orders · ${state.notes.size} notes`;
+    const size = context(state);
+    const used = state.usage && size ? state.usage.window / size : 0;
+    e.memory.textContent = `Memory ${state.usage && size ? `${(used * 100).toFixed(used < 0.1 ? 1 : 0)}%` : '—'} · ${state.orders.size} orders · ${state.notes.size} notes`;
+    this.limit(state, now);
     const realU = signal.real('user');
     const realV = signal.real('voice');
     e.signal.textContent = realU && realV ? 'the Keep moves to both voices’ real audio' : realV || realU ? `the Keep moves to ${realV ? 'the voice’s' : 'your'} real audio; the other side is drawn from its words` : 'no audio here: the Keep moves to the words as they arrive';
     this.timeline(state, now, player);
+  }
+
+  // The model's name as the engine's settings give it; the id itself when they do not know it.
+  modelLabel(state, id) {
+    return state.settings?.models?.find((m) => m.id === id)?.label ?? String(id);
+  }
+
+  // The Limit button: the tightest meter, ticking with the clock; the open panel is drawn again with it.
+  limit(state, now) {
+    const b = this.el.limit;
+    const tight = tightest(state.quota, now);
+    b.hidden = !tight;
+    if (!tight) {
+      if (this.popped === 'limit') this.pop(null);
+      return;
+    }
+    const { m, v } = tight;
+    const share = m.line ? v.left / m.line : 0;
+    b.textContent = v.held ? `Limit held ${span(v.held)}` : `Limit ${count(v.left)} left${v.back ? ` · +${count(v.back)} in ${span(v.next)}` : ''}`;
+    b.className = v.held || share < 0.15 ? 'red' : share < 0.4 ? 'amber' : '';
+    if (this.popped === 'limit') this.limitPanel(this.el.pop, state, now);
+  }
+
+  limitPanel(box, state, now) {
+    const q = state.quota;
+    const sentence = (m) => {
+      const clockAt = m.basis_t ? clock(m.basis_t) : '';
+      const by = `${q.provider} publishes ${count(m.published)} ${m.label}.`;
+      if (m.basis === 'passed') return `${by} At ${clockAt} it let ${count(m.line)} through, so Citadel measures against that until ${q.provider} refuses once.`;
+      if (m.basis === 'refused') return `${by} At ${clockAt} it refused at ${count(m.line)}, so Citadel measures against that until it lets more through.`;
+      return `${by} Citadel measures against that until ${q.provider} refuses or lets more through.`;
+    };
+    const each = (q?.meters ?? []).map((m) => {
+      const v = meter(m, now);
+      const scale = Math.max(m.line, m.published) || 1;
+      const pct = (n) => `${Math.min(100, (n / scale) * 100).toFixed(2)}%`;
+      return h('section', { class: 'meter' },
+        h('h4', {}, m.label),
+        h('div', { class: 'bar' },
+          h('i', { class: 'fill', style: `width:${pct(v.used)}` }),
+          m.line < scale ? h('i', { class: 'mark line', title: `line ${count(m.line)}`, style: `left:${pct(m.line)}` }) : null,
+          h('i', { class: 'mark', title: `published ${count(m.published)}`, style: `left:${pct(m.published)}` })),
+        h('p', {}, `${count(v.used)} used · ${count(v.left)} left · line ${count(m.line)} (the mark: ${count(m.published)} published)`),
+        v.held ? h('p', { class: 'bad' }, `${q.provider} said to wait: held ${span(v.held)} more`) : null,
+        h('p', {}, v.back ? `${count(v.back)} ${v.back === 1 ? `${m.counts.slice(0, -1)} comes` : `${m.counts} come`} back in ${span(v.next)}; all of it in ${span(v.clear)}` : 'Nothing is waiting to come back.'),
+        h('p', { class: 'note' }, sentence(m)),
+        h('p', { class: 'note' }, `Source: ${m.source}`));
+    });
+    fill(box,
+      h('h3', {}, q ? `${q.provider}’s limits` : 'Limits'),
+      each,
+      h('p', { class: 'note' }, 'The count is what this Citadel spent; other programs using the same key are not in it.'),
+      this.store.at !== null || this.mode !== 'live' ? h('p', { class: 'note' }, `Shown as it stood at ${clock(now)}.`) : null);
   }
 
   timeline(state, now, player) {
@@ -167,7 +223,84 @@ export class Hud {
     const head = player ? player.now : this.store.at !== null ? state.t : end ? end.t : now;
     g.fillStyle = '#ffffff';
     g.fillRect(x(head) - 1, 0, 2, hgt);
-    this.el.timeinfo.textContent = `${clock(this.t0)} — ${clock(this.t1)} · ${span(this.t1 - this.t0)}${player ? ' · silences over 4 s are skipped' : ''}`;
+    this.el.timeinfo.textContent = `${clock(this.t0)} — ${clock(this.t1)} · ${span(this.t1 - this.t0)}${player ? ' · silences over 4 s are skipped' : ''}${player || this.store.at !== null ? ` · the limit shown is how it stood at ${clock(now)}` : ''}`;
+  }
+
+  // The voice panel: each voice with its word and a play button, then the models. The engine's /api/state
+  // names them all; a voice's sample is fetched once (the engine makes it on the first ask) and kept.
+  voicePanel(box) {
+    const v = this.voices;
+    const s = this.settings;
+    const again = () => {
+      if (this.popped !== 'voice') return;
+      this.popped = null;
+      this.pop('voice');
+    };
+    this.voiceAgain = again;
+    const choose = async (change) => {
+      const later = await this.act.settings(change);
+      // a voice alone changes now: it keeps the note of a model still pending; the note holds for the call it was said on
+      if (later || !change.voice) [v.later, v.laterCall] = [later, this.store.state.call?.id ?? null];
+      again();
+    };
+    const row = (voice) => {
+      const state = v.state.get(voice.id) ?? 'idle';
+      const play = h('button', { class: `play ${state}`, 'aria-label': state === 'playing' ? `Stop ${voice.id}` : `Play ${voice.id}`, disabled: state === 'working', onclick: () => this.voicePlay(voice.id) }, { idle: '▶', working: '…', playing: '■', failed: '▶' }[state]);
+      return h('li', { class: `voice${voice.id === s.voice ? ' on' : ''}` },
+        h('div', { class: 'pick', tabindex: '0', role: 'button', 'aria-pressed': voice.id === s.voice ? 'true' : 'false', onclick: () => choose({ voice: voice.id }), onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); choose({ voice: voice.id }); } } },
+          h('b', {}, voice.id), h('span', {}, voice.word), state === 'working' ? h('em', {}, 'making its sample…') : null),
+        play,
+        v.said.get(voice.id) ? h('p', { class: 'fail', role: 'alert' }, v.said.get(voice.id)) : null);
+    };
+    if (!s) return fill(box, h('h3', {}, 'The voice'), h('p', { class: 'note' }, 'The engine has not answered yet.'));
+    fill(box,
+      h('h3', {}, `The voice · ${s.label}`),
+      h('p', { class: 'note' }, 'Press ▶ to hear a voice; click its row to choose it. An open call changes voice within a few seconds.'),
+      v.later && this.store.state.call?.end === null && this.store.state.call.id === v.laterCall ? h('p', { class: 'note later' }, v.later) : null,
+      h('ul', { class: 'voices' }, (s.voices ?? []).map(row)),
+      s.models?.length ? h('h4', {}, 'The model') : null,
+      h('div', { class: 'grid wide' }, (s.models ?? []).map((m) => h('button', { class: m.id === s.model ? 'on' : '', onclick: () => choose({ model: m.id }) }, h('b', {}, m.label), h('span', {}, `${count(m.context)} tokens of memory`)))),
+    );
+  }
+
+  voiceStop() {
+    const v = this.voices;
+    v.audio.pause();
+    if (v.playing) v.state.set(v.playing, 'idle');
+    v.playing = null;
+    this.voiceAgain?.();
+  }
+
+  async voicePlay(id) {
+    const v = this.voices;
+    const was = v.playing;
+    this.voiceStop();
+    if (was === id) return;
+    v.said.delete(id);
+    if (!v.urls.has(id)) {
+      v.state.set(id, 'working');
+      this.voiceAgain?.();
+      try {
+        v.urls.set(id, URL.createObjectURL(await (await this.api.request('GET', `/api/voice?voice=${encodeURIComponent(id)}`)).blob()));
+      } catch (err) {
+        v.state.set(id, 'failed');
+        v.said.set(id, err.message);
+        this.voiceAgain?.();
+        return;
+      }
+    }
+    v.audio.src = v.urls.get(id);
+    v.playing = id;
+    v.state.set(id, 'playing');
+    this.voiceAgain?.();
+    try {
+      await v.audio.play();
+    } catch (err) {
+      v.playing = null;
+      v.state.set(id, 'failed');
+      v.said.set(id, `The browser would not play it: ${err.message}`);
+      this.voiceAgain?.();
+    }
   }
 
   pop(which) {
@@ -183,7 +316,7 @@ export class Hud {
       const u = state.usage;
       fill(box, 
         h('h3', {}, 'What the voice remembers'),
-        h('p', { class: 'note' }, u ? `Its window holds ${count(u.window)} of ${count(WINDOW_TOKENS)} tokens. Past about four fifths the oldest turns drop out; Citadel then gives it this memory again (${state.anchors} time${state.anchors === 1 ? '' : 's'} so far).` : 'No turn has been counted yet in this call.'),
+        h('p', { class: 'note' }, u ? `Its window holds ${count(u.window)}${context(state) ? ` of ${count(context(state))}` : ''} tokens. Past about four fifths the oldest turns drop out; Citadel then gives it this memory again (${state.anchors} time${state.anchors === 1 ? '' : 's'} so far).` : 'No turn has been counted yet in this call.'),
         h('h4', {}, `Standing orders (${state.orders.size})`),
         h('ul', {}, [...state.orders].map(([n, text]) => h('li', {}, h('i', {}, `[${n}]`), text))),
         h('h4', {}, `Notes (${state.notes.size})`),
@@ -194,16 +327,10 @@ export class Hud {
         h('ul', {}, [...state.watches].map((chat) => h('li', {}, name(chat)))),
         this.mode === 'live' ? h('button', { onclick: () => this.act.anchor() }, 'Give the voice its memory again now') : null,
       );
+    } else if (which === 'limit') {
+      this.limitPanel(box, state, this.now);
     } else if (which === 'voice') {
-      const names = (this.settings?.voices ?? Object.keys(VOICES)).map((v) => (typeof v === 'string' ? v : v.name));
-      const models = (this.settings?.models ?? []).map((m) => (typeof m === 'string' ? m : m.name));
-      fill(box, 
-        h('h3', {}, 'The voice'),
-        h('p', { class: 'note' }, 'Pick one to hear it: an open call changes voice within a few seconds.'),
-        h('div', { class: 'grid' }, names.map((v) => h('button', { class: v === this.settings?.voice ? 'on' : '', onclick: () => this.act.settings({ voice: v }) }, h('b', {}, v), h('span', {}, VOICES[v] ?? '')))),
-        models.length ? h('h4', {}, 'The model') : null,
-        h('div', { class: 'grid wide' }, models.map((m) => h('button', { class: m === this.settings?.model ? 'on' : '', onclick: () => this.act.settings({ model: m }) }, h('b', {}, m.replace('models/', ''))))),
-      );
+      this.voicePanel(box);
     } else if (which === 'calls') {
       fill(box, h('h3', {}, 'Past calls'), h('p', { class: 'note' }, 'Loading…'));
       const link = (query) => `${location.pathname}${query}${location.hash}`;
@@ -244,7 +371,7 @@ export class Hud {
       h('p', { class: 'note' }, [row.dir, row.engine, row.model, row.work != null ? `${count(Math.round(row.work / 1024))} KB of transcript` : 'transcript size not readable from here'].filter(Boolean).join(' · ')),
       h('p', { class: 'note' }, 'While this chat is held, “this chat” means it when you speak.'),
       this.mode === 'live' && !gone(row.state) ? h('button', { class: watched ? 'on' : '', onclick: () => this.act.watch(chat, !watched) }, watched ? 'The voice will tell you its next answer · stop' : 'Tell me its next answer') : null,
-      gist ? h('section', {}, h('h4', {}, `What the voice last said about it · ${clock(gist.t)}`), h('p', { class: 'serif' }, gist.text)) : h('section', {}, h('h4', {}, 'The voice has not read this chat yet')),
+      gist ? h('section', {}, h('h4', {}, `What the voice last said about it · ${clock(gist.t)}`), h('p', { class: 'words' }, gist.text)) : h('section', {}, h('h4', {}, 'The voice has not read this chat yet')),
       notes.length ? h('section', {}, h('h4', {}, 'The voice’s notes'), h('ul', {}, notes.map(([n, note]) => h('li', {}, h('i', {}, `[${n}]`), note.text)))) : null,
       sent.length ? h('section', {}, h('h4', {}, `Sent to it by the voice (${sent.length})`), ...sent.slice(-3).map((s) => h('pre', {}, `${clock(s.t)}  ${s.text}`))) : null,
       row.last_prompt ? h('section', {}, h('h4', {}, 'Its last prompt, first 200 characters'), h('pre', {}, row.last_prompt)) : null,

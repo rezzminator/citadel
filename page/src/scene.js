@@ -13,7 +13,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { Keep, KEEP_HEIGHT } from './keep.js';
 import { Towers, R_IN, R_OUT } from './towers.js';
 import { Beams } from './beams.js';
-import { WINDOW_TOKENS } from './store.js';
+import { context } from './store.js';
 
 const HIST = 256; // loudness samples kept
 const HIST_HZ = 32;
@@ -245,7 +245,7 @@ export class Scene {
         break;
       default:
     }
-    this.window = (state.usage?.window ?? 0) / WINDOW_TOKENS;
+    this.window = (state.usage?.window ?? 0) / (context(state) || Infinity);
     this.alive = state.call && state.call.end === null ? (state.call.session === 'ready' ? 1 : 0.45) : 0;
     this.busy = state.running.size > 0;
   }

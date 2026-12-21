@@ -1,0 +1,246 @@
+"""Google's Gemini Live as Citadel's voice: the only file that imports its Pipecat service.
+
+Pipecat 1.19.0 is pinned; `Live` hooks four private methods of its Gemini Live service, named there.
+Models, limits and voices as Google's pages state them; limits from Google's rate-limit page
+(ai.google.dev/gemini-api/docs/rate-limits), read 2026-12-21.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import io
+import re
+import wave
+from collections.abc import Callable
+from typing import Any
+
+from pipecat.services.google.gemini_live.llm import ContextWindowCompressionParams, GeminiLiveLLMService
+
+from citadel import key
+from citadel.adapter import Adapter, Limit, Model, Refusal, Voice
+
+SOURCE = "Google's rate-limit page, read 2026-12-21"
+TOKENS = Limit("tokens-minute", "tokens a minute", "tokens", 65000, 60, SOURCE)
+CONTEXT = 131072
+TRIGGER = 104857  # Google's default: the window slides at 80% of the context
+
+# Google counts "requests"; one session opened is read as one request.
+# shortcut: Google does not say whether a request is a session or a turn; sessions is the lenient reading, switch to turns if a refusal shows it.
+MODELS = (
+    Model("models/gemini-4-live", "Gemini 4 Live", CONTEXT, TRIGGER, (TOKENS,)),
+    Model(
+        "models/gemini-live-1",
+        "Gemini Live 1",
+        CONTEXT,
+        TRIGGER,
+        (
+            TOKENS,
+            Limit("sessions-minute", "sessions a minute", "sessions", 5, 60, SOURCE),
+            Limit("sessions-day", "sessions a day", "sessions", 20, 86400, SOURCE),
+        ),
+    ),
+)
+
+# The 30 prebuilt studio voices and Google's one word for each, from its speech page
+# (aistudio.google.com/docs/speech-generation#voices), read 2026-12-21. Live also takes an extended
+# library of 2,000+ voices that the page names none of.
+VOICES = tuple(
+    Voice(name, word)
+    for name, word in (
+        ("Zephyr", "bright"),
+        ("Puck", "upbeat"),
+        ("Charon", "informative"),
+        ("Kore", "firm"),
+        ("Fenrir", "excitable"),
+        ("Leda", "youthful"),
+        ("Orus", "firm"),
+        ("Aoede", "breezy"),
+        ("Callirrhoe", "easy-going"),
+        ("Autonoe", "bright"),
+        ("Enceladus", "breathy"),
+        ("Iapetus", "clear"),
+        ("Umbriel", "easy-going"),
+        ("Algieba", "smooth"),
+        ("Despina", "smooth"),
+        ("Erinome", "clear"),
+        ("Algenib", "gravelly"),
+        ("Rasalgethi", "informative"),
+        ("Laomedeia", "upbeat"),
+        ("Achernar", "soft"),
+        ("Alnilam", "firm"),
+        ("Schedar", "even"),
+        ("Gacrux", "mature"),
+        ("Pulcherrima", "forward"),
+        ("Achird", "friendly"),
+        ("Zubenelgenubi", "casual"),
+        ("Vindemiatrix", "gentle"),
+        ("Sadachbia", "lively"),
+        ("Sadaltager", "knowledgeable"),
+        ("Sulafat", "warm"),
+    )
+)
+
+_RETRY = (
+    re.compile(r"retry in\s+([\d.]+)\s*s", re.I),
+    re.compile(r"retry_?delay\W+([\d.]+)\s*s", re.I),
+)
+
+
+SAMPLE_SECONDS = 30
+SAMPLE_RATE = 24000  # Gemini Live's audio out, when a chunk's mime type names no rate
+SAMPLE_INSTRUCTION = "Read the user's line aloud exactly as written. Say nothing else."
+
+
+def wav_bytes(pcm: bytes, rate: int) -> bytes:
+    """A WAV file (RIFF, PCM16 mono) around raw little-endian 16-bit samples."""
+    out = io.BytesIO()
+    with wave.open(out, "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(rate)
+        file.writeframes(pcm)
+    return out.getvalue()
+
+
+class Live(GeminiLiveLLMService):
+    """Gemini Live with its session state reported and a refusal final at once."""
+
+    def __init__(self, *, on_state: Callable[[str, str | None], None], refusal: Callable[[str], Any], **kwargs: Any):
+        super().__init__(**kwargs)
+        self._on_state, self._refusal = on_state, refusal
+        self.seeded = asyncio.Event()
+
+    async def _connect(self, session_resumption_handle: str | None = None):  # pipecat private
+        if not self._session:
+            self._on_state("connecting", None)
+        await super()._connect(session_resumption_handle)
+
+    async def _handle_session_ready(self, session):  # pipecat private
+        await super()._handle_session_ready(session)
+        self._on_state("ready", None)
+        if self._ready_for_realtime_input:
+            self.seeded.set()
+
+    async def _create_initial_response(self, for_reconnect: bool = False):  # pipecat private
+        await super()._create_initial_response(for_reconnect)
+        if self._ready_for_realtime_input:
+            self.seeded.set()
+
+    async def _handle_connection_error(self, error: Exception) -> bool:  # pipecat private
+        said = key.redact(str(error))
+        if self._refusal(said):  # a refusal is never retried
+            self._on_state("lost", said)
+            await self.push_error(error_msg=said, exception=error, force_treat_as_permanent=True)
+            return False
+        again = await super()._handle_connection_error(error)
+        self._on_state("reconnecting" if again else "lost", said)
+        return again
+
+
+class Gemini(Adapter):
+    name = "gemini"
+    label = "Gemini Live"
+    provider = "Google"
+    key_env = "GEMINI_API_KEY"
+    models = MODELS
+    voices = VOICES
+    model = "models/gemini-4-live"
+    voice = "Charon"
+
+    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, on_state: Any) -> Any:
+        settings = GeminiLiveLLMService.Settings(
+            model=model,
+            voice=voice,
+            context_window_compression=ContextWindowCompressionParams(enabled=True, trigger_tokens=trigger),
+        )
+        thinking = os.environ.get("CITADEL_THINKING", "").strip()
+        if thinking:
+            settings.thinking = {"thinking_level": thinking}
+        return Live(
+            api_key=key,
+            system_instruction=instruction,
+            settings=settings,
+            tools=tools,
+            inference_on_context_initialization=False,
+            on_state=on_state,
+            refusal=self.refusal,
+        )
+
+    async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:
+        """A new model or voice takes a new session; the resumption handle carries the conversation."""
+        delta = service.Settings()
+        if model:
+            delta.model = model
+        if voice:
+            delta.voice = voice
+        await service._update_settings(delta)  # pipecat private
+        await service._reconnect()  # pipecat private
+
+    def refusal(self, text: str) -> Refusal | None:
+        low = text.lower()
+        if not ("resource_exhausted" in low or re.search(r"\b429\b", low) or "quota" in low):
+            return None
+        if "token" in low:
+            limit: str | None = "tokens-minute"
+        elif "request" in low and re.search(r"per[ _]?day", low):  # "per day", "PerDay", "per_model_per_day"
+            limit = "sessions-day"
+        elif "request" in low:
+            limit = "sessions-minute"
+        else:
+            limit = None
+        retry = next((float(found.group(1)) for pattern in _RETRY if (found := pattern.search(text))), None)
+        return Refusal(limit, retry)
+
+    async def check(self, key: str, model: str) -> None:
+        from google import genai
+        from google.genai.types import LiveConnectConfig, Modality
+        from pipecat.services.google.utils import gemini_api_http_options
+
+        client = genai.Client(api_key=key, http_options=gemini_api_http_options(None))
+        async with client.aio.live.connect(model=model, config=LiveConnectConfig(response_modalities=[Modality.AUDIO])):
+            pass
+
+    async def sample(self, *, key: str, model: str, voice: str, text: str) -> bytes:
+        from google import genai
+        from google.genai.types import (
+            Content,
+            LiveConnectConfig,
+            Modality,
+            Part,
+            PrebuiltVoiceConfig,
+            SpeechConfig,
+            VoiceConfig,
+        )
+        from pipecat.services.google.utils import gemini_api_http_options
+
+        config = LiveConnectConfig(
+            response_modalities=[Modality.AUDIO],
+            speech_config=SpeechConfig(voice_config=VoiceConfig(prebuilt_voice_config=PrebuiltVoiceConfig(voice_name=voice))),
+            system_instruction=SAMPLE_INSTRUCTION,
+        )
+        client = genai.Client(api_key=key, http_options=gemini_api_http_options(None))
+        pcm, rate = bytearray(), SAMPLE_RATE
+        async with asyncio.timeout(SAMPLE_SECONDS):
+            async with client.aio.live.connect(model=model, config=config) as session:
+                await session.send_client_content(turns=Content(role="user", parts=[Part(text=text)]), turn_complete=True)
+                done = False
+                while not done:
+                    async for message in session.receive():
+                        content = message.server_content
+                        if not content:
+                            continue
+                        for part in (content.model_turn.parts or []) if content.model_turn else []:
+                            blob = part.inline_data
+                            if blob and blob.data:
+                                pcm += blob.data
+                                found = re.search(r"rate=(\d+)", blob.mime_type or "")
+                                rate = int(found.group(1)) if found else rate
+                        if content.turn_complete:
+                            done = True
+                            break
+                    else:
+                        done = True  # the session ended without a turn_complete
+        if not pcm:
+            raise RuntimeError(f"{self.label} sent no audio for voice {voice}")
+        return wav_bytes(bytes(pcm), rate)

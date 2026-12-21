@@ -5,6 +5,7 @@
 - Ledger.rebuild: the state again from the journal, through apply alone.
 - Ledger.wake: the text the voice starts from, cut to a budget from the bottom up.
 - Ledger.fleet_section, ago: the fleet as text, a duration as words.
+- history_on: whether the voice hears past calls (CITADEL_WAKE_HISTORY).
 
 State is kept in `ledger.json` (a cache of the journal: `seq` is the last event applied, so a restart
 replays only what came after).
@@ -25,6 +26,12 @@ SENT_KEPT, ANSWERED_KEPT, TURNS_KEPT = 20, 10, 12
 FLEET_GIST = 140
 SENT_SHOWN = 300
 _NOTES_SKIPPED = {"voice.words"}  # saved when the turn ends instead: a word at a time would rewrite the file per word (a non-final user.words too)
+
+
+def history_on() -> bool:
+    """Whether the voice hears past calls (the storylines, the last call's closing turns, what it last said
+    of each chat): only when CITADEL_WAKE_HISTORY=1; each call starts fresh otherwise."""
+    return os.environ.get("CITADEL_WAKE_HISTORY") == "1"
 
 
 def ago(seconds: float) -> str:
@@ -217,8 +224,8 @@ class Ledger:
 
     # -- the wake ----------------------------------------------------------------------------------
 
-    def fleet_section(self, rows: Any, now: float | None = None) -> list[str]:
-        """The fleet as lines: its heading, then each machine and its chats."""
+    def fleet_section(self, rows: Any, now: float | None = None, history: bool = True) -> list[str]:
+        """The fleet as lines: its heading, then each machine and its chats; `history` adds what the voice last said of each."""
         now = time.time() if now is None else now
         rows = list(rows.values() if isinstance(rows, dict) else rows)
         by_machine: dict[str, list[dict[str, Any]]] = {}
@@ -236,11 +243,12 @@ class Ledger:
                 for row in sorted(by_machine[machine], key=lambda r: r["name"]):
                     gist = (storylines.get(row["id"]) or {}).get("gist")
                     said = f'You last said: "{_short(gist["text"], FLEET_GIST)}"' if gist else "not read yet"
-                    lines.append(f"  {row['name']} · {row['state']} {ago(now - row['since'])} · {said}")
+                    lines.append(f"  {row['name']} · {row['state']} {ago(now - row['since'])}" + (f" · {said}" if history else ""))
         return lines
 
-    def wake(self, rows: Any, budget_chars: int, now: float | None = None) -> str:
-        """The text the voice starts from; each section is cut from the bottom up to fit the budget."""
+    def wake(self, rows: Any, budget_chars: int, now: float | None = None, history: bool = True) -> str:
+        """The text the voice starts from; each section is cut from the bottom up to fit the budget. Without
+        `history` it holds no past call: no storylines, no closing turns, nothing the voice said before."""
         now = time.time() if now is None else now
         with self._lock:
             state = copy.deepcopy(self.state)
@@ -249,9 +257,10 @@ class Ledger:
             ([], [f"CITADEL WAKE, {stamp}"], "CITADEL WAKE:"),
             (["Standing orders, his words, binding:"], [f"[{o['n']}] {o['text']}" for o in state["orders"]], ""),
         ]
-        fleet = self.fleet_section(rows, now)
+        fleet = self.fleet_section(rows, now, history)
         sections.append(([], fleet, "The fleet now:"))
-        sections.append((["Storylines you worked on, newest first:"], self._storylines(state), ""))
+        if history:
+            sections.append((["Storylines you worked on, newest first:"], self._storylines(state), ""))
         waiting = [f"{w['chat'].partition(':')[2]} (since {_clock(w['t'])})" for w in state["watches"]]
         label = "Waiting on an answer he asked to hear:"
         sections.append(([], [label + " " + ", ".join(waiting)] if waiting else [], label))
@@ -262,9 +271,10 @@ class Ledger:
         ]
         label = "Answered while no call was open:"
         sections.append(([], [label + " " + ", ".join(heard)] if heard else [], label))
-        turns = [f"{'He' if t['who'] == 'owner' else 'You'}: {t['text']}" for t in state["last_turns"]]
-        sections.append((["The last call's closing turns, verbatim:"], turns, ""))
-        return _fit(sections, budget_chars, oldest_first={len(sections) - 1})
+        if history:
+            turns = [f"{'He' if t['who'] == 'owner' else 'You'}: {t['text']}" for t in state["last_turns"]]
+            sections.append((["The last call's closing turns, verbatim:"], turns, ""))
+        return _fit(sections, budget_chars, oldest_first={len(sections) - 1} if history else set())
 
     @staticmethod
     def _storylines(state: dict[str, Any]) -> list[str]:

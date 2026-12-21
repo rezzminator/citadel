@@ -3,9 +3,8 @@
 // - Store: holds every event of the view, the state they fold to, and the listeners.
 //   push(event) for a live event, load(events) for history, seek(seq) to look at an earlier moment.
 // - fold(state, event): the one place an event changes the state.
-// - seed(state, api): the engine's GET /api/state laid over the state (fleet and memory as they are now).
-
-export const WINDOW_TOKENS = 131072; // the context window of every current Live model
+// - seed(state, api): the engine's GET /api/state laid over the state (fleet, memory, limits and settings as they are now).
+// - context(state), meter(m, now), tightest(quota, now), heeded(state, ev): what the page reads out of the state.
 
 const GONE = new Set(['dead', 'lost', 'killed', 'exited', 'stopped', 'ended']);
 export const gone = (state) => GONE.has(state);
@@ -15,7 +14,10 @@ export function blank() {
     seq: 0,
     t: 0,
     engine: null,
-    call: null, // {id, mode, model, voice, start, end, reason, session, detail}
+    call: null, // {id, mode, model, voice, adapter, context, trigger, start, end, reason, session, detail}
+    quota: null, // the last `quota` event: {adapter, provider, model, meters}
+    settings: null, // the engine's adapter, models and voices (from /api/state)
+    touched: new Set(), // chats the voice read, checked or sent to on this call
     speaking: { user: false, voice: false },
     lines: [], // the chronicle, oldest first
     byId: new Map(), // line id -> line
@@ -44,7 +46,49 @@ function line(state, id, fields) {
   return made;
 }
 
+const TOUCH = new Set(['chat_read', 'chat_status', 'chat_send']);
+
 const open = (state) => state.call !== null && state.call.end === null;
+
+// The context window of the call on show: its own record, else its model's in the settings; 0 when unknown.
+export function context(state) {
+  const call = state.call;
+  if (!call) return 0;
+  return call.context ?? state.settings?.models?.find((m) => m.id === call.model)?.context ?? 0;
+}
+
+// One meter at time `now` (seconds), read from its steps: [t, used_from_t] pairs, ascending.
+export function meter(m, now) {
+  let used = m.used;
+  const ahead = [];
+  for (const step of m.steps) {
+    if (step[0] <= now) used = step[1];
+    else ahead.push(step);
+  }
+  return {
+    used,
+    left: Math.max(0, m.line - used),
+    back: ahead.length ? used - ahead[0][1] : 0,
+    next: ahead.length ? ahead[0][0] - now : 0,
+    clear: ahead.length ? ahead.at(-1)[0] - now : 0,
+    held: m.hold && m.hold > now ? m.hold - now : 0,
+  };
+}
+
+// The meter closest to its line at `now`: {m, v: meter(m, now)}, or null when there is none.
+export function tightest(quota, now) {
+  let best = null;
+  for (const m of quota?.meters ?? []) {
+    const v = meter(m, now);
+    const share = m.line ? v.used / m.line : 0;
+    if (!best || share > best.share) best = { m, v, share };
+  }
+  return best && { m: best.m, v: best.v };
+}
+
+// Whether an answer reaches the conversation and the bells: its chat is watched, or the voice read,
+// checked or sent to it on this call. Any other answer shows on its tower only.
+export const heeded = (state, ev) => Boolean(ev.watched) || state.watches.has(ev.chat) || state.touched.has(ev.chat);
 
 export function fold(state, ev) {
   state.seq = ev.seq ?? state.seq;
@@ -58,10 +102,11 @@ export function fold(state, ev) {
       state.engine = null;
       break;
     case 'call.start':
-      state.call = { id: c, mode: ev.mode, model: ev.model, voice: ev.voice, start: ev.t, end: null, reason: null, session: 'connecting', detail: null };
+      state.call = { id: c, mode: ev.mode, model: ev.model, voice: ev.voice, adapter: ev.adapter, context: ev.context, trigger: ev.trigger, start: ev.t, end: null, reason: null, session: 'connecting', detail: null };
       state.speaking = { user: false, voice: false };
       state.usage = null;
       state.usages = [];
+      state.touched = new Set();
       line(state, `c:${c}`, { kind: 'call', t: ev.t, on: true, mode: ev.mode, model: ev.model, voice: ev.voice });
       break;
     case 'call.end':
@@ -120,6 +165,7 @@ export function fold(state, ev) {
     case 'deed.start': {
       const id = `d:${c}:${ev.deed}`;
       const lag = state.heard && ev.t - state.heard < 60 ? ev.t - state.heard : null;
+      if (ev.chat && TOUCH.has(ev.tool)) state.touched.add(ev.chat);
       const it = line(state, id, { kind: 'deed', t: ev.t, tool: ev.tool, args: ev.args, chat: ev.chat, running: true, lag });
       state.running.set(id, it);
       break;
@@ -184,7 +230,10 @@ export function fold(state, ev) {
     case 'chat.answered':
       state.answers.set(ev.chat, { t: ev.t, head: ev.head, chars: ev.chars, seconds: ev.seconds });
       if (!open(state)) state.unheard.set(ev.chat, (state.unheard.get(ev.chat) ?? 0) + 1);
-      line(state, `r:${ev.seq}`, { kind: 'answered', t: ev.t, chat: ev.chat, head: ev.head, chars: ev.chars, seconds: ev.seconds, watched: ev.watched });
+      if (heeded(state, ev)) line(state, `r:${ev.seq}`, { kind: 'answered', t: ev.t, chat: ev.chat, head: ev.head, chars: ev.chars, seconds: ev.seconds, watched: ev.watched });
+      break;
+    case 'quota':
+      state.quota = { adapter: ev.adapter, provider: ev.provider, model: ev.model, meters: ev.meters };
       break;
     case 'chat.told':
       line(state, `o:${ev.seq}`, { kind: 'told', t: ev.t, sender: ev.sender, text: ev.text });
@@ -219,6 +268,8 @@ export function seed(state, api) {
       if (last) state.answers.set(chat, { t: last.t, head: last.head, chars: last.chars, seconds: null });
     }
   }
+  if (api.quota) state.quota = api.quota;
+  if (api.settings) state.settings = api.settings;
   if (typeof api.seq === 'number') state.seq = Math.max(state.seq, api.seq);
   return state;
 }
@@ -276,7 +327,8 @@ export class Store {
       fold(state, ev);
     }
     if (!seeded) seed(state, this.base);
-    if (this.at !== null && state.rows.size === 0 && this.base) seed(state, { fleet: this.base.fleet });
+    // an earlier moment keeps its folded fleet; the settings always come, as a call written before `context` needs its model's
+    if (this.at !== null && this.base) seed(state, { settings: this.base.settings, ...(state.rows.size === 0 ? { fleet: this.base.fleet } : {}) });
     this.state = state;
     this.emit({ kind: 'reset' }, false);
   }

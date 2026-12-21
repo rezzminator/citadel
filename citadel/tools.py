@@ -18,11 +18,18 @@ from functools import wraps
 from typing import Any
 
 from citadel import chats as chat_door
-from citadel.ledger import ago
+from citadel.ledger import ago, history_on
 
 HISTORY_ENTRIES = 6
 TOOL_INPUT = 120
-STILL_WORKING = "STATE: this chat is working on a new answer right now; below is its last FINISHED answer."
+STILL_WORKING = (
+    "STATE: this chat is working right now; below is what it has written so far in a turn still running, "
+    "which may be a progress line, not a finished answer."
+)
+SENDER = (
+    "From Citadel, the owner's voice command center, written from what he said aloud. "
+    'Where it says "you" he may have meant Citadel.'
+)
 
 
 @dataclass
@@ -41,6 +48,7 @@ class Ctx:
     journal: Any
     call: str
     pointed: Any = None  # a chat id or None, or a function returning one
+    quota: Any = None  # the engine's Quota, None where no engine runs
 
     def point(self) -> str | None:
         return self.pointed() if callable(self.pointed) else self.pointed
@@ -101,7 +109,7 @@ def _name(chat: str) -> str:
 @_safe
 async def fleet(ctx: Ctx) -> Result:
     await ctx.fleet.refresh()
-    return cut("\n".join(ctx.ledger.fleet_section(ctx.fleet.rows())))
+    return cut("\n".join(ctx.ledger.fleet_section(ctx.fleet.rows(), history=history_on())))
 
 
 @_safe
@@ -136,7 +144,7 @@ def _cut_input(text: Any) -> str:
 async def chat_send(ctx: Ctx, chat: str = "", prompt: str = "", tell_me: bool = False) -> Result:
     chat_id = await resolve(ctx, chat)
     try:
-        await ctx.chats.send(chat_id, prompt)
+        await ctx.chats.send(chat_id, f"{SENDER}\n\n{prompt}")
     except chat_door.Unconfirmed as error:
         if tell_me:
             ctx.journal.append("watch", chat=chat_id, on=True, by="voice")
@@ -238,6 +246,13 @@ def _schema(properties: dict[str, Any], required: tuple[str, ...] = ()) -> dict[
 
 _CHAT = {"type": "string", "description": "the chat's name as the owner said it, or 'this chat' for the one he points at"}
 
+@_safe
+async def limit(ctx: Ctx) -> Result:
+    if ctx.quota is None:
+        return _failed("No limit is tracked: the engine holds no quota.")
+    return Result(ctx.quota.say(time.time()))
+
+
 TOOLS = [
     Tool(
         "fleet",
@@ -247,7 +262,7 @@ TOOLS = [
     ),
     Tool(
         "chat_read",
-        "Reads a chat: its last finished answer, or with what=history its latest messages. Use it when the owner asks what a chat said or did.",
+        "Reads a chat: its newest answer (a working chat's is still being written), or with what=history its latest messages. Use it when the owner asks what a chat said or did.",
         _schema(
             {
                 "chat": _CHAT,
@@ -307,5 +322,11 @@ TOOLS = [
         "Searches everything said and done in earlier calls for the words of the query. Use it when the owner refers to something you no longer hold.",
         _schema({"query": {"type": "string"}}, ("query",)),
         recall,
+    ),
+    Tool(
+        "limit",
+        "Tells how much of the provider's limit is used, how much is left and when it comes back. Use it when the owner asks about his quota, limit or usage.",
+        _schema({}),
+        limit,
     ),
 ]

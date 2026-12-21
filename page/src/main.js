@@ -5,7 +5,7 @@
 //   /?fixture=1            the invented call shipped with the page; needs no engine
 
 import './style.css';
-import { Store } from './store.js';
+import { Store, seed } from './store.js';
 import { Api, live, Player, lines } from './feed.js';
 import { Scene } from './scene.js';
 import { Chronicle } from './chronicle.js';
@@ -59,11 +59,31 @@ const act = {
   say: (text) => send('/api/say', { text }),
   anchor: () => send('/api/anchor'),
   watch: (chat, on) => send('/api/watch', { chat, on }),
+  // Sends only what changed, out of adapter, model and voice; returns the engine's note when the change
+  // applies from the next call, else null.
   async settings(change) {
-    await send('/api/settings', { model: change.model ?? null, voice: change.voice ?? null });
-    hud.settings = { ...hud.settings, ...change };
-    hud.popped = null;
-    hud.pop('voice');
+    const was = hud.settings ?? {};
+    const body = Object.fromEntries(['adapter', 'model', 'voice'].filter((k) => change[k] != null && change[k] !== was[k]).map((k) => [k, change[k]]));
+    if (!Object.keys(body).length) return null;
+    let answer;
+    try {
+      answer = await api.post('/api/settings', body);
+    } catch (err) {
+      hud.banner(err.message);
+      setTimeout(() => hud.banner(null), 9000);
+      return null;
+    }
+    try {
+      // the saved change's adapter, models and voices, for the panel and for the model figures the view reads
+      const { settings } = await api.get('/api/state');
+      seed(store.state, { settings });
+      if (store.base) store.base.settings = settings;
+      hud.settings = { ...settings, ...answer };
+    } catch (err) {
+      console.warn('the settings were saved; reading them back failed:', err);
+      hud.settings = { ...was, ...answer };
+    }
+    return typeof answer.later === 'string' ? answer.later : null;
   },
   // Holds a chat: its readout opens, and the engine learns that "this chat" means it.
   pick(chat) {
@@ -174,7 +194,7 @@ async function start() {
     const events = mode === 'fixture' ? lines(await (await fetch('./fixture.jsonl')).text()) : await api.call(query.get('replay'));
     if (events.length === 0) throw new Error('that call holds no events');
     player = new Player(store, events);
-    if (mode === 'replay') api.get('/api/state').then((s) => store.state.rows.size || store.load(store.events, { fleet: s.fleet }), () => {});
+    if (mode === 'replay') api.get('/api/state').then((s) => store.load(store.events, { settings: s.settings, ...(store.state.rows.size ? {} : { fleet: s.fleet }) }), () => {});
     if (query.has('at')) player.seek(player.start + Number(query.get('at')));
     else player.play();
   } catch (err) {

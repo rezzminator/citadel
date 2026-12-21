@@ -5,6 +5,8 @@
 // wake again · open / close = a call. A low hum holds for as long as a deed runs, so silence means
 // nothing is happening. Everything drops to a third while either voice speaks.
 
+import { heeded } from './store.js';
+
 const SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21]; // two octaves, five notes each
 const hash = (text) => [...text].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7);
 
@@ -154,7 +156,7 @@ export class Sound {
         else this.fault();
         break;
       case 'chat.answered':
-        this.bell(ev.chat, pan(ev.chat), ev.watched);
+        if (heeded(state, ev)) this.bell(ev.chat, pan(ev.chat), ev.watched);
         break;
       case 'memory.anchor':
         if (ev.reason !== 'start') this.fold();

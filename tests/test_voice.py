@@ -17,7 +17,7 @@ from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
 
 from citadel.journal import Journal
 from citadel.tools import Result
-from citadel.voice import DOWN, QUOTA, UP, Reply, Tap, deed, finish, window_slid
+from citadel.voice import DOWN, UP, Reply, Tap, deed, finish, window_slid
 
 CALL = "c-test"
 
@@ -62,7 +62,7 @@ def usage(prompt):
                 {"kind": "voice.speaking", "call": CALL, "turn": 2, "on": True},
                 {"kind": "voice.words", "call": CALL, "turn": 2, "text": "Two", "add": "Two"},
                 {"kind": "voice.words", "call": CALL, "turn": 2, "text": "Two are.", "add": " are."},
-                {"kind": "usage", "call": CALL, "prompt": 900, "completion": 7, "reasoning": 2, "audio_in": 0, "audio_out": 30, "window": 900},
+                {"kind": "usage", "call": CALL, "prompt": 900, "completion": 7, "reasoning": 2, "audio_in": 0, "audio_out": 30, "window": 900, "tokens": 907},
                 {"kind": "voice.speaking", "call": CALL, "turn": 2, "on": False},
             ],
         ),
@@ -89,25 +89,25 @@ def usage(prompt):
         ),
     ],
 )
-def test_tap_turns_frames_into_events(tmp_path, mode, frames, expected):
+def test_tap_turns_frames_into_events(tmp_path, adapter_fake, mode, frames, expected):
     journal = Journal(tmp_path)
-    tap = Tap(journal, CALL, mode)
+    tap = Tap(journal, CALL, mode, adapter_fake)
     for role, frame, direction in frames:
         tap.frame(role, frame, direction)
     assert heard(journal) == expected, tmp_path
 
 
-def test_tap_reports_an_error_once_and_ends_the_call_on_quota(tmp_path):
+def test_tap_reports_an_error_once_and_ends_the_call_on_a_refusal(tmp_path, adapter_fake):
     journal = Journal(tmp_path)
     fatal = []
-    tap = Tap(journal, CALL, "text", on_fatal=fatal.append)
+    tap = Tap(journal, CALL, "text", adapter_fake, on_fatal=fatal.append)
     passing = ErrorFrame(error="the socket closed")
-    quota = ErrorFrame(error="429 RESOURCE_EXHAUSTED")
+    quota = ErrorFrame(error="429 over the fake tokens limit")
     for frame in (passing, passing, quota, quota):  # each seen again at the next processor up
         tap.frame("llm", frame, UP)
     assert heard(journal) == [
         {"kind": "error", "where": "voice", "text": "the socket closed"},
-        {"kind": "error", "where": "voice", "text": QUOTA + "429 RESOURCE_EXHAUSTED"},
+        {"kind": "error", "where": "voice", "text": "Fakery's free limit is used up: 429 over the fake tokens limit"},
     ]
     assert fatal == ["quota"]
 
@@ -218,7 +218,7 @@ def test_finish_lets_the_work_end_when_its_waiter_is_cancelled():
     assert asyncio.run(scene()) == (["sent"], "sent")
 
 
-def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_how(tmp_path):
+def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_how(tmp_path, adapter_fake):
     """The chat a fresh listing found is the deed's chat, and a cancelled waiter still tells the outcome."""
     from types import SimpleNamespace
 
@@ -244,7 +244,9 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
                 await gate.wait()
 
         journal = Journal(tmp_path)
-        engine = SimpleNamespace(settings={"model": "m", "voice": "v"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None)
+        engine = SimpleNamespace(
+            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None, quota=None
+        )
         call = Call(engine, "audio")
 
         async def tell(text):
@@ -273,6 +275,20 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
         [],
         ["machine-one:newborn"],
     )
+
+
+def test_an_open_call_takes_another_voice_now_and_another_model_from_the_next_call(tmp_path, adapter_fake):
+    from types import SimpleNamespace
+
+    from citadel.adapter import NextCall
+    from citadel.voice import Call
+
+    engine = SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path))
+    call = Call(engine, "audio")
+    call.llm = adapter_fake.service(key="k", model="fake-1", voice="Alto", instruction="", tools=None, trigger=None, on_state=None)
+    with pytest.raises(NextCall) as told:
+        asyncio.run(call.apply("fake-2", "Bass"))
+    assert (str(told.value), call.model, call.voice, call.llm.voice) == ("fake-2 answers from the next call", "fake-1", "Bass", "Bass")
 
 
 def test_calls_opened_within_one_second_have_their_own_ids(monkeypatch):

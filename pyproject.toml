@@ -16,6 +16,9 @@ dependencies = [
 [project.scripts]
 citadel = "citadel.cli:main"
 
+[project.entry-points."citadel.adapters"]
+gemini = "citadel.adapter.gemini:Gemini"
+
 [dependency-groups]
 dev = ["pytest>=8"]
 

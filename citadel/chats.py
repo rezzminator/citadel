@@ -103,6 +103,8 @@ async def list() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:  # noqa: 
     for chat in data["chats"]:
         if not isinstance(chat, dict) or not all(isinstance(chat.get(field), str) for field in ("machine", "name", "state")):
             raise ChatError(f"the chat listing holds a row without machine, name or state: {json.dumps(chat)[:200]}")
+        if not chat["name"]:  # a pane with no chat in it: no name to read it by or send it to
+            continue
         prompt = chat.get("lastPrompt")
         rows.append(
             {

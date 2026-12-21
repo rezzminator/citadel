@@ -38,7 +38,7 @@ def test_every_field_of_every_kind_is_required():
         ("point", {"chat": 7}, "point.chat: int is not str or NoneType"),
         (
             "call.start",
-            {"call": "c-1", "mode": "video", "model": "m", "voice": "v"},
+            {"call": "c-1", "adapter": "a", "mode": "video", "model": "m", "voice": "v", "context": 4000, "trigger": 3200},
             "call.start.mode: 'video' is not one of ['audio', 'text']",
         ),
         (

@@ -1,5 +1,7 @@
 """Citadel: one voice that hears its owner, speaks, and works a fleet of coding-agent chats.
 
+- adapter/    the voice model behind one door: the contract, the registry, each provider's adapter
+- quota.py    the provider's limits: usage and refusals in, meters and their sentences out
 - events.py   the event contract: every kind of event and its fields
 - journal.py  the append-only record of everything that happens; replay and recall read it
 - key.py      the API key: loaded once, redacted everywhere

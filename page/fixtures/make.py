@@ -10,11 +10,14 @@ import json
 import pathlib
 import random
 
-from citadel import events
+from citadel import adapter, events, tools
+from citadel.quota import Quota
 
 OUT = pathlib.Path(__file__).with_name("journal.jsonl")
 T0 = 1766338200.0
 CALL = "c-20261221-173000"
+MODEL = "models/some-live"
+CONTEXT, TRIGGER = 131072, 104857
 rng = random.Random(7)
 out: list[dict] = []
 clock = T0
@@ -22,11 +25,55 @@ turn = 0
 deed_n = 0
 
 
+class SomeAdapter(adapter.Adapter):
+    """An invented provider: the limits the fixture's quota events are measured against."""
+
+    name = "some-adapter"
+    label = "Some Live"
+    provider = "Somewhere"
+    models = (
+        adapter.Model(
+            id=MODEL,
+            label="Some Live",
+            context=CONTEXT,
+            trigger=TRIGGER,
+            limits=(
+                adapter.Limit("tokens-minute", "tokens a minute", "tokens", 30_000, 60, "an invented page, read 2026-12-21"),
+                adapter.Limit("sessions-day", "sessions a day", "sessions", 20, 86_400, "an invented page, read 2026-12-21"),
+            ),
+        ),
+    )
+    model = MODEL
+
+
+class Listening:
+    """The journal Quota needs: it hears every event put writes, and the quota events it writes go back through put."""
+
+    def __init__(self) -> None:
+        self.listeners: list = []
+
+    def read(self, since: int = 0):
+        return iter(())
+
+    def subscribe(self, listener):
+        self.listeners.append(listener)
+        return lambda: self.listeners.remove(listener)
+
+    def append(self, kind: str, **fields) -> None:
+        put(kind, **fields)
+
+
+JOURNAL = Listening()
+SOME = SomeAdapter()
+
+
 def put(kind: str, at: float | None = None, **fields) -> None:
     global clock
     if at is not None:
         clock = at
     out.append({"seq": len(out) + 1, "t": round(clock, 3), **events.make(kind, **fields)})
+    for listener in list(JOURNAL.listeners):
+        listener(out[-1])
 
 
 def wait(seconds: float) -> None:
@@ -126,16 +173,18 @@ def deed(tool: str, args: dict, chat: str | None, seconds: float, result: str, o
 
 
 def usage(window: int) -> None:
-    put("usage", call=CALL, prompt=window, completion=rng.randint(80, 300), reasoning=rng.randint(0, 120), audio_in=rng.randint(60, 240), audio_out=rng.randint(120, 480), window=window)
+    spent = {"prompt": window, "completion": rng.randint(80, 300)}
+    put("usage", call=CALL, **spent, reasoning=rng.randint(0, 120), audio_in=rng.randint(60, 240), audio_out=rng.randint(120, 480), window=window, tokens=SOME.tokens(spent))
 
 
 def main() -> None:
     rows = {r["id"]: r for r in fleet()}
+    Quota(JOURNAL, SOME, MODEL)
     put("engine.start", version="0.1.0", pid=4242, port=4711)
     put("fleet.snapshot", chats=list(rows.values()), failures=[])
     put("memory.order", op="add", n=1, text="Answer in one or two short sentences.")
     wait(2)
-    put("call.start", call=CALL, mode="audio", model="models/some-live", voice="Charon")
+    put("call.start", call=CALL, adapter=SOME.name, mode="audio", model=MODEL, voice="Ember", context=CONTEXT, trigger=TRIGGER)
     put("session.state", call=CALL, state="connecting", detail=None)
     wait(0.8)
     put("session.state", call=CALL, state="ready", detail=None)
@@ -171,7 +220,7 @@ def main() -> None:
     he_says("And how is the slow checkout hunt going on zeta?")
     long_answer = "Found it. The cart page asks the database for each product on its own: 214 queries where one would do. " * 40
     cut = long_answer[:400] + "\n[… 3,800 characters cut; ask for history or a narrower read …]\n" + long_answer[-200:]
-    deed("chat_read", {"chat": "zeta", "what": "last"}, "here:zeta", 1.1, "STATE: this chat is working on a new answer right now; below is its last FINISHED answer.\n" + cut, full=long_answer)
+    deed("chat_read", {"chat": "zeta", "what": "last"}, "here:zeta", 1.1, tools.STILL_WORKING + "\n\n" + cut, full=long_answer)
     said = it_says("Zeta is still working. Its last finished answer says the cart page runs two hundred and fourteen queries where one would do, and a joined query takes the page from about two seconds to a hundred and forty milliseconds, which is a very large", cut_after=30)
     put("memory.gist", chat="here:zeta", text="Zeta found the cart page runs 214 queries where one would do.", call=CALL, turn=said, shared=False)
     usage(11900)
@@ -196,7 +245,7 @@ def main() -> None:
     deed("recall", {"query": "beta date format"}, None, 0.15, "17:30:41 He: What did beta say last?\n17:31:02 You sent beta: Make the import parser accept both date orders…")
     it_says("You asked what beta said last, then had it make the parser accept both date orders.")
     usage(13800)
-    wait(1.2)
+    wait(50)  # a quiet stretch: all but the last turn's spending leaves the minute's window
 
     put("session.state", call=CALL, state="reconnecting", detail="the session reached its hour")
     wait(1.4)

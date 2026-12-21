@@ -100,7 +100,7 @@ def test_read_is_since_exclusive_until_inclusive_across_files(tmp_path):
 def test_calls_lists_each_call_and_call_slices_its_events(tmp_path):
     journal = Journal(tmp_path, clock=Clock(T0))
     journal.append("point", chat=None)  # 1
-    journal.append("call.start", call="c-1", mode="text", model="m", voice="v")  # 2
+    journal.append("call.start", call="c-1", mode="text", adapter="a", model="m", voice="v", context=4000, trigger=3200)  # 2
     journal.append("user.typed", call="c-1", turn=1, text="read alpha")  # 3
     journal.append("user.words", call="c-1", turn=2, text="and", add="and", final=False)  # 4
     journal.append(
@@ -108,7 +108,7 @@ def test_calls_lists_each_call_and_call_slices_its_events(tmp_path):
     )  # 5
     journal.append("fleet.fault", machine="machine-two", error="timed out")  # 6
     journal.append("call.end", call="c-1", reason="hangup")  # 7
-    journal.append("call.start", call="c-2", mode="audio", model="m", voice="v")  # 8
+    journal.append("call.start", call="c-2", mode="audio", adapter="a", model="m", voice="v", context=4000, trigger=3200)  # 8
     journal.append("user.words", call="c-2", turn=1, text="hello", add="hello", final=True)  # 9
 
     first = {

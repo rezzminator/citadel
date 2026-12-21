@@ -95,7 +95,7 @@ def test_a_sent_prompt_joins_its_storyline_and_a_read_clears_what_was_unheard(jo
 
 def test_an_answer_while_a_call_is_open_is_not_unheard(journal, ledger):
     answered(journal, "machine-one:alpha")
-    journal.append("call.start", call="c-1", mode="text", model="m", voice="v")
+    journal.append("call.start", call="c-1", mode="text", adapter="a", model="m", voice="v", context=4000, trigger=3200)
     answered(journal, "machine-one:alpha")
     journal.append("call.end", call="c-1", reason="hangup")
     answered(journal, "machine-one:alpha")
@@ -158,7 +158,7 @@ def test_a_watch_is_kept_once_per_chat_until_it_is_turned_off(journal, ledger, c
 
 
 def test_a_voice_turn_after_reads_leaves_a_gist_for_each_chat_it_read(journal, ledger, clock):
-    journal.append("call.start", call="c-1", mode="audio", model="m", voice="v")
+    journal.append("call.start", call="c-1", mode="audio", adapter="a", model="m", voice="v", context=4000, trigger=3200)
     deed(journal, clock, "c-1", 1, "chat_read", {"chat": "alpha"}, "machine-one:alpha")
     journal.append("voice.words", call="c-1", turn=2, text="Alpha is done.", add="Alpha is done.")
     journal.append("voice.speaking", call="c-1", turn=2, on=True)
@@ -200,7 +200,7 @@ def record_a_session(journal, clock):
     """Everything the ledger reacts to, appended once; the ledger on this journal sees it live."""
     journal.append("memory.order", op="add", n=1, text="Be brief.")
     journal.append("fleet.fault", machine="machine-two", error="timed out")
-    journal.append("call.start", call="c-1", mode="audio", model="m", voice="v")
+    journal.append("call.start", call="c-1", mode="audio", adapter="a", model="m", voice="v", context=4000, trigger=3200)
     journal.append("user.words", call="c-1", turn=1, text="read alpha and beta", add="read alpha and beta", final=True)
     deed(journal, clock, "c-1", 1, "chat_read", {"chat": "alpha"}, "machine-one:alpha")
     deed(journal, clock, "c-1", 2, "chat_read", {"chat": "beta"}, "machine-one:beta")
@@ -245,7 +245,7 @@ def tell_a_story(journal, clock):
     journal.append("memory.order", op="add", n=1, text="Answer in one or two short sentences.")
     journal.append("memory.order", op="add", n=2, text="Say names first.")
     journal.append("memory.note", op="add", n=3, chat="machine-one:alpha", text="He wants the export split by month.")
-    journal.append("call.start", call="c-1", mode="audio", model="m", voice="v")
+    journal.append("call.start", call="c-1", mode="audio", adapter="a", model="m", voice="v", context=4000, trigger=3200)
     clock.t = T0 + 100
     deed(journal, clock, "c-1", 1, "chat_send", {"chat": "alpha", "prompt": "Split the export."}, "machine-one:alpha")
     clock.t = T0 + 200
@@ -353,3 +353,20 @@ def test_a_gist_is_cut_to_140_characters_in_the_fleet_and_whole_in_the_storyline
     assert f'you told him: "{"w" * 141}"' in text
     journal.append("memory.gist", chat="machine-one:beta", text="v" * 140, call="c-1", turn=3, shared=False)
     assert f'You last said: "{"v" * 140}"' in ledger.wake(rows, 10_000, now=T0)
+
+
+def test_a_fresh_wake_holds_no_past_call(journal, ledger, clock):
+    tell_a_story(journal, clock)
+    now = T0 + 400
+    text = ledger.wake(fleet_rows(now), 10_000, now=now, history=False)
+    assert text == """CITADEL WAKE, Sunday 2025-12-21 07:00
+Standing orders, his words, binding:
+[1] Answer in one or two short sentences.
+[2] Say names first.
+The fleet now (2 chats on 2 machines):
+machine-one
+  alpha · working 4 min
+  beta · idle 2 h
+machine-two (could not be listed: timed out)
+Waiting on an answer he asked to hear: beta (since 06:56)
+Answered while no call was open: alpha (1 answer)""", text

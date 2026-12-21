@@ -28,7 +28,7 @@ _SN, _IN, _NN = (str, NULL), (int, NULL), (int, float, NULL)
 KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "engine.start": {"version": _S, "pid": _I, "port": _I},
     "engine.stop": {"reason": _S},
-    "call.start": {"call": _S, "mode": _S, "model": _S, "voice": _S},
+    "call.start": {"call": _S, "adapter": _S, "mode": _S, "model": _S, "voice": _S, "context": _I, "trigger": _I},
     "call.end": {"call": _S, "reason": _S},
     "session.state": {"call": _S, "state": _S, "detail": _SN},
     "user.speaking": {"call": _S, "on": _B},
@@ -57,6 +57,7 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
         "audio_in": _IN,
         "audio_out": _IN,
         "window": _I,
+        "tokens": _I,
     },
     "memory.order": {"op": _S, "n": _I, "text": _SN},
     "memory.note": {"op": _S, "n": _I, "chat": _SN, "text": _SN},
@@ -70,6 +71,7 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "chat.answered": {"chat": _S, "head": _S, "chars": _I, "seconds": _NN, "watched": _B},
     "chat.told": {"sender": _S, "text": _S},
     "error": {"where": _S, "text": _S},
+    "quota": {"adapter": _S, "provider": _S, "model": _S, "meters": (list,)},
 }
 
 _OPS = {"add", "edit", "remove"}
@@ -113,7 +115,15 @@ _ROW = {
 EXAMPLES: dict[str, dict[str, Any]] = {
     "engine.start": {"version": "0.1.0", "pid": 4242, "port": 4711},
     "engine.stop": {"reason": "stop"},
-    "call.start": {"call": "c-1", "mode": "audio", "model": "models/some-live", "voice": "Charon"},
+    "call.start": {
+        "call": "c-1",
+        "adapter": "some-adapter",
+        "mode": "audio",
+        "model": "models/some-live",
+        "voice": "Calm",
+        "context": 131072,
+        "trigger": 104857,
+    },
     "call.end": {"call": "c-1", "reason": "hangup"},
     "session.state": {"call": "c-1", "state": "ready", "detail": None},
     "user.speaking": {"call": "c-1", "on": True},
@@ -148,6 +158,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "audio_in": 96,
         "audio_out": 180,
         "window": 5120,
+        "tokens": 5330,
     },
     "memory.order": {"op": "add", "n": 1, "text": "Answer in one or two short sentences."},
     "memory.note": {"op": "add", "n": 2, "chat": "mac:alpha", "text": "He wants it split by month."},
@@ -176,6 +187,27 @@ EXAMPLES: dict[str, dict[str, Any]] = {
     },
     "chat.told": {"sender": "alpha", "text": "The deploy needs your go."},
     "error": {"where": "fleet", "text": "The chat list could not be read: timed out."},
+    "quota": {
+        "adapter": "some-adapter",
+        "provider": "Some Provider",
+        "model": "models/some-live",
+        "meters": [
+            {
+                "limit": "tokens-minute",
+                "label": "tokens a minute",
+                "counts": "tokens",
+                "seconds": 60,
+                "published": 65000,
+                "line": 149838,
+                "basis": "passed",
+                "basis_t": 1766338861.3,
+                "used": 149838,
+                "steps": [[1766338878.2, 73905], [1766338921.3, 0]],
+                "hold": None,
+                "source": "Some Provider's rate-limit page, read 2026-12-21",
+            }
+        ],
+    },
 }
 
 

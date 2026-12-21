@@ -1,13 +1,13 @@
-"""One call: the voice pipeline around Gemini Live, and its frames turned into events.
+"""One call: the voice pipeline around the adapter's service, and its frames turned into events.
 
 - Call: one call, text or audio; say, tell, anchor, apply, close.
 - Tap: the observer that turns the pipeline's frames into journal events, each once.
 - deed: the wrapper every tool handler runs inside: deed.start, the handler, deed.end.
 - Reply: waits until the voice's reply to a typed line has ended and no deed runs (ask).
-- window_slid, quota_words: the two judgements a call makes on what the service reports.
-- session_check: one Live session opens and closes (`citadel check`).
+- window_slid: the judgement a call makes on the prompt tokens the service reports.
+- quota_said: the words that open an error the provider gave for its limit.
 
-Pipecat 1.19.0 is pinned; `Live` hooks four private methods of its Gemini Live service, named there.
+Nothing here names a provider: the call takes its service, models and limits from the engine's adapter.
 """
 
 from __future__ import annotations
@@ -51,17 +51,13 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.google.gemini_live.llm import ContextWindowCompressionParams, GeminiLiveLLMService
 from pipecat.workers.runner import WorkerRunner
 
+from citadel import adapter as adapters
 from citadel import key
+from citadel.ledger import history_on
 
 HERE = Path(__file__).parent
-MODEL = "models/gemini-4-live"
-VOICE = "Charon"
-MODELS = ["models/gemini-4-live", "models/gemini-live-1"]
-VOICES = ["Charon", "Puck", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"]
-QUOTA = "Google's free limit is used up: "
 TOLD = "[citadel] "  # voice.md: a message starting so comes from the command center, not from him
 NEAR = 0.9  # a window this share of the trigger or more may slide
 SLIDE = 0.8  # the window slid when a turn's prompt tokens fall to this share of the turn before or less
@@ -73,16 +69,12 @@ def env_int(name: str, default: int | None) -> int | None:
     return int(raw) if raw else default
 
 
-def quota_words(text: str) -> bool:
-    """Whether an error from Google says the free limit is used up."""
-    low = text.lower()
-    return "resource_exhausted" in low or "429" in low or "quota" in low
+def quota_said(adapter: Any) -> str:
+    """The words that open an error the provider gave for its limit."""
+    return f"{adapter.provider}'s free limit is used up: "
 
 
-TRIGGER = 104857  # Google's default: the window slides at 80% of the model's 131,072 tokens
-
-
-def window_slid(before: int | None, now: int, trigger: int = TRIGGER) -> bool:
+def window_slid(before: int | None, now: int, trigger: int) -> bool:
     """Whether the model's window slid between two turns: it fell by a fifth or more from near the trigger.
     A turn with tool calls reports the sum of its passes, so a fall far below the trigger is no slide."""
     return bool(before) and before >= trigger * NEAR and now <= before * SLIDE
@@ -90,11 +82,12 @@ def window_slid(before: int | None, now: int, trigger: int = TRIGGER) -> bool:
 
 class Tap(BaseObserver):
     """Frames become events. Every frame is seen once per hop (and some are pushed both ways), so each
-    event comes from one (role, frame type, direction) row below; `roles` maps processors to role names."""
+    event comes from one (role, frame type, direction) row below; `roles` maps processors to role names.
+    `adapter` reads the service's usage and recognises a refusal."""
 
-    def __init__(self, journal: Any, call: str, mode: str, on_fatal: Callable[[str], None] | None = None):
+    def __init__(self, journal: Any, call: str, mode: str, adapter: Any, on_fatal: Callable[[str], None] | None = None):
         super().__init__()
-        self.journal, self.call, self.mode = journal, call, mode
+        self.journal, self.call, self.mode, self.adapter = journal, call, mode, adapter
         self.roles: dict[Any, str] = {}
         self.on_fatal = on_fatal or (lambda reason: None)
         self.turn = 0
@@ -181,21 +174,13 @@ class Tap(BaseObserver):
     def _usage(self, frame: MetricsFrame) -> None:
         for data in frame.data:
             if isinstance(data, LLMUsageMetricsData):
-                use = data.value
-                self._append(
-                    "usage",
-                    prompt=use.prompt_tokens,
-                    completion=use.completion_tokens,
-                    reasoning=use.reasoning_tokens,
-                    audio_in=use.input_audio_tokens,
-                    audio_out=use.output_audio_tokens,
-                    window=use.prompt_tokens,
-                )
+                spent = self.adapter.spent(data.value)
+                self._append("usage", **spent, tokens=self.adapter.tokens(spent))
 
     def _error(self, frame: ErrorFrame) -> None:
         said = key.redact(str(frame.error))
-        quota = quota_words(said)
-        self.journal.append("error", where="voice", text=f"{QUOTA}{said}" if quota else said)
+        quota = self.adapter.refusal(said) is not None
+        self.journal.append("error", where="voice", text=f"{quota_said(self.adapter)}{said}" if quota else said)
         if quota or frame.fatal:
             self.on_fatal("quota" if quota else "error")
 
@@ -293,51 +278,6 @@ class Reply:
         return {"spoken": spoken, "deeds": list(self.deeds.values()), "call": self.call}
 
 
-class Live(GeminiLiveLLMService):
-    """Gemini Live with its session state reported, a quota error final at once, and a reconfigure."""
-
-    def __init__(self, *, on_state: Callable[[str, str | None], None], **kwargs: Any):
-        super().__init__(**kwargs)
-        self._on_state = on_state
-        self.seeded = asyncio.Event()
-
-    async def _connect(self, session_resumption_handle: str | None = None):  # pipecat private
-        if not self._session:
-            self._on_state("connecting", None)
-        await super()._connect(session_resumption_handle)
-
-    async def _handle_session_ready(self, session):  # pipecat private
-        await super()._handle_session_ready(session)
-        self._on_state("ready", None)
-        if self._ready_for_realtime_input:
-            self.seeded.set()
-
-    async def _create_initial_response(self, for_reconnect: bool = False):  # pipecat private
-        await super()._create_initial_response(for_reconnect)
-        if self._ready_for_realtime_input:
-            self.seeded.set()
-
-    async def _handle_connection_error(self, error: Exception) -> bool:  # pipecat private
-        said = key.redact(str(error))
-        if quota_words(said):  # ruling 2: never retried
-            self._on_state("lost", said)
-            await self.push_error(error_msg=said, exception=error, force_treat_as_permanent=True)
-            return False
-        again = await super()._handle_connection_error(error)
-        self._on_state("reconnecting" if again else "lost", said)
-        return again
-
-    async def reconfigure(self, model: str | None, voice: str | None) -> None:
-        """A new model or voice takes a new session; the resumption handle carries the conversation."""
-        delta = self.Settings()
-        if model:
-            delta.model = model
-        if voice:
-            delta.voice = voice
-        await self._update_settings(delta)
-        await self._reconnect()
-
-
 def instruction(orders: list[dict[str, Any]]) -> str:
     """The system instruction: voice.md, then the standing orders."""
     text = (HERE / "voice.md").read_text(encoding="utf-8")
@@ -360,13 +300,15 @@ def _call_id() -> str:
 
 
 class Call:
-    """One call. `engine` holds journal, ledger, fleet, chats, key, settings ({"model", "voice"}),
-    pointed, and on_call_closed(call)."""
+    """One call. `engine` holds journal, ledger, fleet, chats, adapter, key, settings ({"adapter", "model",
+    "voice"}), quota (or None), pointed, and on_call_closed(call). The call keeps the adapter it opened with."""
 
     def __init__(self, engine: Any, mode: str):
         self.engine, self.mode = engine, mode
         self.id = _call_id()
+        self.adapter = engine.adapter
         self.model, self.voice = engine.settings["model"], engine.settings["voice"]
+        self._model_figures()
         self.closed = False
         self.deeds = 0
         self.running = 0
@@ -376,7 +318,7 @@ class Call:
         self.idle_seconds = env_int("CITADEL_TEXT_IDLE", 120)
         self._idle: asyncio.Task | None = None
         self._tasks: set[asyncio.Task] = set()
-        self.tap = Tap(engine.journal, self.id, mode, on_fatal=self._fatal)
+        self.tap = Tap(engine.journal, self.id, mode, self.adapter, on_fatal=self._fatal)
 
     @classmethod
     async def open_text(cls, engine: Any) -> Call:
@@ -394,7 +336,7 @@ class Call:
 
     def _wake(self) -> str:
         rows = list(self.engine.fleet.rows().values())
-        return TOLD + self.engine.ledger.wake(rows, env_int("CITADEL_WAKE_CHARS", 24000))
+        return TOLD + self.engine.ledger.wake(rows, env_int("CITADEL_WAKE_CHARS", 24000), history=history_on())
 
     def _tools(self) -> ToolsSchema:
         from citadel import tools
@@ -410,9 +352,14 @@ class Call:
                     required=params.get("required", []),
                 )
             )
+        return ToolsSchema(standard_tools=schemas)
+
+    def _handlers(self) -> None:
+        from citadel import tools
+
+        for tool in tools.TOOLS:
             # Blocking: declared to keep talking while a tool runs, the model called the tool again and answered twice.
             self.llm.register_function(tool.name, self._runner_of(tool))
-        return ToolsSchema(standard_tools=schemas)
 
     def _runner_of(self, tool: Any) -> Callable[[Any], Any]:
         async def run(params: Any) -> None:
@@ -442,7 +389,9 @@ class Call:
         from citadel import tools
 
         e = self.engine
-        return tools.Ctx(chats=e.chats, fleet=e.fleet, ledger=e.ledger, journal=e.journal, call=self.id, pointed=lambda: e.pointed)
+        return tools.Ctx(
+            chats=e.chats, fleet=e.fleet, ledger=e.ledger, journal=e.journal, call=self.id, pointed=lambda: e.pointed, quota=e.quota
+        )
 
     async def _chat_of(self, name: str, ctx: Any, args: dict) -> str | None:
         """The chat a deed is about, for deed.start: the same resolve the tool runs (its one fresh listing
@@ -458,7 +407,16 @@ class Call:
 
     async def _open(self, connection: Any) -> None:
         journal = self.engine.journal
-        journal.append("call.start", call=self.id, mode=self.mode, model=self.model, voice=self.voice)
+        journal.append(
+            "call.start",
+            call=self.id,
+            mode=self.mode,
+            adapter=self.adapter.name,
+            model=self.model,
+            voice=self.voice,
+            context=self.context,
+            trigger=self.trigger,
+        )
         try:
             await self._start(connection)
         except BaseException:
@@ -473,24 +431,16 @@ class Call:
         e, journal = self.engine, self.engine.journal
         e.fleet.snapshot()
         wake = self._wake()
-        trigger = env_int("CITADEL_WINDOW_TOKENS", None)
-        self.trigger = trigger or TRIGGER
-        settings = GeminiLiveLLMService.Settings(
+        self.llm = self.adapter.service(
+            key=e.key,
             model=self.model,
             voice=self.voice,
-            context_window_compression=ContextWindowCompressionParams(enabled=True, trigger_tokens=trigger),
-        )
-        thinking = os.environ.get("CITADEL_THINKING", "").strip()
-        if thinking:
-            settings.thinking = {"thinking_level": thinking}
-        self.llm = Live(
-            api_key=e.key,
-            system_instruction=instruction(e.ledger.state["orders"]),
-            settings=settings,
-            inference_on_context_initialization=False,
+            instruction=instruction(e.ledger.state["orders"]),
+            tools=self._tools(),  # given at start: the session opens with them, no reconnect
+            trigger=env_int("CITADEL_WINDOW_TOKENS", None),
             on_state=self._state,
         )
-        self.llm._tools_from_init = self._tools()  # registered on the service: the session starts with them, no reconnect
+        self._handlers()
         context = LLMContext(messages=[{"role": "user", "content": wake}])
         pair = LLMContextAggregatorPair(context)
         self.tap.roles[self.llm] = "llm"
@@ -523,7 +473,8 @@ class Call:
         self._unsubscribe = journal.subscribe(self._on_event)
         journal.append("memory.anchor", call=self.id, reason="start", chars=len(wake), window=None)
         self.runner = WorkerRunner(handle_sigint=False)
-        self._run = asyncio.ensure_future(self.runner.run(self.worker))
+        await self.runner.add_workers(self.worker)
+        self._run = asyncio.ensure_future(self.runner.run())
         self._run.add_done_callback(lambda task: self._spawn(self.close("ended")))
         await self.worker.queue_frames([LLMRunFrame()])
         if connection is None:
@@ -531,7 +482,7 @@ class Call:
                 await asyncio.wait_for(self.llm.seeded.wait(), 30)
             except TimeoutError:
                 await self.close("no session")
-                raise RuntimeError("the Gemini Live session did not open within 30 seconds; see engine.log") from None
+                raise RuntimeError(f"the {self.adapter.label} session did not open within 30 seconds; see engine.log") from None
             self._touch()
 
     def _state(self, state: str, detail: str | None) -> None:
@@ -604,9 +555,19 @@ class Call:
         self.engine.journal.append("memory.anchor", call=self.id, reason=reason, chars=len(wake), window=self.window)
 
     async def apply(self, model: str | None = None, voice: str | None = None) -> None:
-        """Another model or voice on the open call."""
-        await self.llm.reconfigure(model, voice)
-        self.model, self.voice = model or self.model, voice or self.voice
+        """Another voice on the open call; raises NextCall when the adapter cannot change it now, or for
+        another model: the journal names a call's model once, at call.start, and the limit meter counts by it."""
+        if voice and voice != self.voice:
+            await self.adapter.reconfigure(self.llm, None, voice)
+            self.voice = voice
+        if model and model != self.model:
+            raise adapters.NextCall(f"{model.removeprefix('models/')} answers from the next call")
+
+    def _model_figures(self) -> None:
+        """The context window and slide trigger of the model the call runs on; 0 for a model the adapter does not list."""
+        found = self.adapter.model_of(self.model)
+        self.context = found.context if found else 0
+        self.trigger = env_int("CITADEL_WINDOW_TOKENS", None) or (found.trigger if found else 0)
 
     async def close(self, reason: str) -> None:
         if self.closed:
@@ -622,14 +583,3 @@ class Call:
         self._unsubscribe()
         self.engine.journal.append("call.end", call=self.id, reason=reason)
         self.engine.on_call_closed(self)
-
-
-async def session_check(api_key: str, model: str) -> None:
-    """Opens one Live session and closes it; raises what Google answered."""
-    from google import genai
-    from google.genai.types import LiveConnectConfig, Modality
-    from pipecat.services.google.utils import gemini_api_http_options
-
-    client = genai.Client(api_key=api_key, http_options=gemini_api_http_options(None))
-    async with client.aio.live.connect(model=model, config=LiveConnectConfig(response_modalities=[Modality.AUDIO])):
-        pass

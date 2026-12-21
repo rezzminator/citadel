@@ -79,7 +79,7 @@ def appended(ctx, kind):
 
 
 def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_arguments():
-    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_send", "chat_status", "note", "order", "watch", "recall"]
+    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_send", "chat_status", "note", "order", "watch", "recall", "limit"]
     for tool in TOOLS:
         assert tool.description.count(". ") <= 1 and tool.description.endswith(".")
         assert tool.parameters["type"] == "object"
@@ -118,17 +118,19 @@ def test_a_listing_that_fails_is_a_failure_never_an_old_or_empty_fleet(ctx, tool
     assert (result.text, result.ok, ctx.fleet.refreshed, ctx.chats.sent) == ("The chat layer failed: pfm: no fleet", False, 1, [])
 
 
-def test_fleet_lists_after_a_fresh_listing(ctx):
+@pytest.mark.parametrize(("history", "row"), [("1", "  alpha · working 2 min · not read yet"), ("", "  alpha · working 2 min")])
+def test_fleet_lists_after_a_fresh_listing_and_says_what_the_voice_last_said_only_with_history(ctx, monkeypatch, history, row):
+    monkeypatch.setenv("CITADEL_WAKE_HISTORY", history)
     result = call(ctx, "fleet")
     assert ctx.fleet.refreshed == 1
-    assert result.text.split("\n")[:2] == ["The fleet now (3 chats on 2 machines):", "machine-one"]
-    assert result.text.split("\n")[2] == '  alpha · working 2 min · not read yet'
+    assert result.text.split("\n")[:3] == ["The fleet now (3 chats on 2 machines):", "machine-one", row]
 
 
-def test_chat_read_answers_with_the_last_finished_answer_and_says_when_the_chat_is_working(ctx):
+def test_chat_read_answers_with_the_newest_answer_and_says_when_the_chat_is_still_writing_it(ctx):
     working = call(ctx, "chat_read", chat="alpha")
     assert (working.text, working.chat, working.ok) == (
-        "STATE: this chat is working on a new answer right now; below is its last FINISHED answer.\n\nThe export is split by month.",
+        "STATE: this chat is working right now; below is what it has written so far in a turn still running, "
+        "which may be a progress line, not a finished answer.\n\nThe export is split by month.",
         "machine-one:alpha",
         True,
     )
@@ -155,6 +157,7 @@ FAILURES = [
     ("order", {"op": "remove", "n": 5}, "There is no order [5]."),
     ("order", {"op": "add", "text": ""}, "An order needs its words."),
     ("watch", {"chat": "nobody", "on": True}, "No chat is called “nobody”."),
+    ("limit", {}, "No limit is tracked: the engine holds no quota."),
 ]
 
 
@@ -193,7 +196,8 @@ def test_chat_send_goes_in_at_once_and_with_tell_me_asks_to_hear_the_answer(ctx)
     assert appended(ctx, "watch") == []
     told = call(ctx, "chat_send", chat="alpha", prompt="Go on.", tell_me=True)
     assert told.text == "Sent to alpha."
-    assert ctx.chats.sent == [("machine-two:beta", "Pick a date format."), ("machine-one:alpha", "Go on.")]
+    sender = 'From Citadel, the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Citadel.\n\n'
+    assert ctx.chats.sent == [("machine-two:beta", sender + "Pick a date format."), ("machine-one:alpha", sender + "Go on.")]
     assert appended(ctx, "watch") == [{"kind": "watch", "chat": "machine-one:alpha", "on": True, "by": "voice"}]
 
 
@@ -275,3 +279,17 @@ def test_a_name_no_row_carries_is_looked_for_in_one_fresh_listing(ctx):
     ctx.fleet.refresh = refresh
     sent = call(ctx, "chat_send", chat="newborn", prompt="go")
     assert (sent.text, sent.ok, ctx.fleet.refreshed) == ("Sent to newborn.", True, 1)
+
+
+def test_limit_tells_what_this_citadel_spent_against_the_provider_line(ctx, adapter_fake, monkeypatch):
+    from citadel.quota import Quota
+
+    ctx.journal.append("call.start", call="c-1", adapter="fake", mode="text", model="fake-1", voice="Alto", context=4000, trigger=3200)
+    ctx.journal.append("session.state", call="c-1", state="ready", detail=None)
+    ctx.journal.append("usage", call="c-1", prompt=1200, completion=40, reasoning=None, audio_in=None, audio_out=None, window=1200, tokens=1240)
+    ctx.quota = Quota(ctx.journal, adapter_fake, "fake-1")
+    monkeypatch.setattr(tools.time, "time", lambda: T0 + 30)  # the journal's clock stands at T0
+    assert call(ctx, "limit").text == (
+        "Tokens a minute: 1,240 used, 3,760 left under a line of 5,000. Fakery publishes 5,000. All of it comes back in 30 s.\n"
+        "Sessions a day: 1 used, 2 left under a line of 3. Fakery publishes 3. All of it comes back in 23 h."
+    )
