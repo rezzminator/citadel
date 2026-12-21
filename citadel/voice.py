@@ -510,15 +510,15 @@ class Call:
         e = self.engine
         return tools.Ctx(
             chats=e.chats, fleet=e.fleet, ledger=e.ledger, journal=e.journal, call=self.id, pointed=lambda: e.pointed, quota=e.quota,
-            memory=e.memory, lane=self.lane,
+            memory=e.memory, memories=e.memories, lane=self.lane,
         )
 
     async def _chat_of(self, name: str, ctx: Any, args: dict) -> str | None:
         """The chat a deed is about, for deed.start: the same resolve the tool runs (its one fresh listing
-        included, so the tool finds the row it lists), or None; a note without a chat is on no chat."""
+        included, so the tool finds the row it lists), or None."""
         from citadel import tools
 
-        if "chat" not in args or (name == "note" and not args["chat"]):
+        if "chat" not in args:
             return None
         try:
             return await tools.resolve(ctx, str(args["chat"] or ""))
@@ -617,6 +617,8 @@ class Call:
         self._run.add_done_callback(lambda task: self._spawn(self.close("ended")))
         await self.worker.queue_frames([LLMRunFrame()])
         if not self.asleep:
+            if handle:
+                self._spawn(self._remind())
             self._spawn(self._hand_waiting())
         if connection is None:
             try:
@@ -632,6 +634,7 @@ class Call:
 
     def _expired(self) -> None:
         if not (self.closed or self.asleep):
+            self.engine.lanes.handle_drop(self.lane)  # refused: offered again by nothing, even if no new one follows
             self._spawn(self._afresh())
 
     async def _afresh(self) -> None:
@@ -806,11 +809,25 @@ class Call:
         if handle:
             self.messages.set_messages(self._contexts.get(lane, []))
             await self.adapter.resume(self.llm, instruction(e.ledger.state["orders"]), handle)
+            self._spawn(self._remind())
         else:
             await self._reseed(await self._wake_fresh())
         self._touch()
         if news:
             await self._hand_waiting()
+
+    async def _remind(self) -> None:
+        """A resumed session holds the memories as they stood when its lane was left: when one changed since, it is
+        given their lines again, to read without answering."""
+        lane = self.lane
+        since = self.engine.lanes.get(lane)["handle_t"] or 0
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.llm.seeded.wait(), SEED_WAIT)
+        if self.closed or self.asleep or self.lane != lane or not self.engine.memories.changed_since(since):
+            return
+        lines = self.engine.memories.index() or ["You hold no memory any more."]
+        text = TOLD + "Your memories changed while this conversation rested; these lines replace the ones you held.\n" + "\n".join(lines)
+        await self.worker.queue_frames([LLMMessagesAppendFrame(messages=[{"role": "user", "content": text}], run_llm=False)])
 
     async def _hand_waiting(self) -> None:
         """The news that landed while the lane was not heard, given to the voice as one turn once its session takes input."""

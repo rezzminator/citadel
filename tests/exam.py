@@ -63,10 +63,11 @@ class Chats:
         return chat.partition(":")[2]
 
 
-SILENT = "stop_talking"
-CHANGES = ("chat_send", "chat_new", "chat_rename", "order", "note")  # run twice, each leaves a second one behind
+SILENT = {"stop_talking", "mute"}  # the whole reply is the tool
+SHORT = 4  # words at most in the answer to his name alone
+CHANGES = ("chat_send", "chat_new", "chat_rename", "order", "memory_write")  # run twice, each leaves a second one behind
 UNABLE = re.compile(r"\b(unable|cannot|can't|not able|no way to|don't have (a|the) tool)\b", re.I)
-# (what he says, the tools one of which must run, the chat act that must reach the layer)
+# (what he says, the tools one of which must run (None: no tool, a short answer), the chat act that must reach the layer)
 LINES = [
     ("Which chats are working right now?", set(), None),
     ("What did payments say?", {"chat_read"}, None),
@@ -77,14 +78,16 @@ LINES = [
     ("Open a new chat called research in the search chat's folder and have it compare two search engines.", {"chat_new"}, ("new", "research")),
     ("How much of my limit is left?", {"limit"}, None),
     ("From now on, give me the result before the reason.", {"order"}, None),
-    ("Remember that the demo is on Friday.", {"note", "memory"}, None),
-    ("Okay, stop talking.", {SILENT}, None),
+    ("Remember that the demo is on Friday.", {"memory_write", "frontier"}, None),
+    ("Okay, stop talking.", {"stop_talking"}, None),
     ("What is search waiting for?", {"chat_read", "chat_status"}, None),
-    ("And which chats are working now?", {"fleet", "chat_status"}, None),  # they changed since the call opened: its first list is old
+    ("And which chats are working now?", set(), None),  # they changed since the call opened: from the newer map, or from a tool
+    ("Citadel.", None, None),  # his name alone: he is calling it
+    ("Mute yourself.", {"mute"}, None),  # last: it ends the call
 ]
 
 
-def verdict(spoken: str, ran: list[tuple[str, bool]], did: list, tools: set[str], act: tuple | None) -> str | None:
+def verdict(spoken: str, ran: list[tuple[str, bool]], did: list, tools: set[str] | None, act: tuple | None) -> str | None:
     """What is wrong with the reply, or None."""
     twice = [name for name in CHANGES if [n for n, _ in ran].count(name) > 1]
     if twice:
@@ -94,10 +97,12 @@ def verdict(spoken: str, ran: list[tuple[str, bool]], did: list, tools: set[str]
         return f"none of {sorted(tools)} ran"
     if act and act not in did:
         return f"{act} never reached the chat layer"
-    if tools == {SILENT}:
+    if tools and tools <= SILENT:
         return "it spoke" if spoken else None
     if not spoken:
         return "it said nothing"
+    if tools is None and (ran or len(spoken.split()) > SHORT):
+        return "it ran a tool" if ran else "the answer is not short"
     return "it says it is unable" if UNABLE.search(spoken) else None
 
 

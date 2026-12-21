@@ -7,6 +7,9 @@
 // - context(state), meter(m, now), tightest(quota, now), heeded(state, ev): what the page reads out of the state.
 // - laneChain(calls, lane, current), byLane(calls, lanes): which calls make a lane's conversation, and Past calls by lane.
 
+import { memoriesFold, memoriesOf, memoriesSeed } from './memories.js';
+import { parts } from './dom.js';
+
 const GONE = new Set(['dead', 'lost', 'killed', 'exited', 'stopped', 'ended']);
 export const gone = (state) => GONE.has(state);
 
@@ -17,6 +20,7 @@ export function blank() {
     engine: null,
     call: null, // {id, lane, mode, model, voice, adapter, context, trigger, start, end, reason, session, detail}
     lanes: { lanes: [{ id: 'main', name: 'Citadel', waiting: 0, memory: 0 }], focused: 'main', muted: false }, // the tabs, as GET /api/lanes gives them
+    wake: null, // the wake word while muted, from /api/state: {word ('' = off), fault}; null = not told
     quota: null, // the last `quota` event: {adapter, provider, model, meters}
     settings: null, // the engine's adapter, models and voices (from /api/state)
     touched: new Set(), // chats the voice read, checked or sent to on this call
@@ -30,7 +34,7 @@ export function blank() {
     failures: new Map(), // machine -> error text
     frontier: new Map(), // lane -> {goals: Map(n -> item), decisions, findings, done, waiting, next: string | null}
     orders: new Map(), // n -> text
-    notes: new Map(), // n -> {chat, text}
+    memories: new Map(), // name -> {name, line, about, t}
     gists: new Map(), // chat -> {text, t, shared}
     answers: new Map(), // chat -> {t, head, chars, seconds}
     sent: new Map(), // chat -> [{t, text}]
@@ -57,7 +61,7 @@ export function frontierOf(state, lane) {
   return state.frontier.get(lane);
 }
 
-const TOUCH = new Set(['chat_read', 'chat_status', 'chat_send']);
+const TOUCH = new Set(['chat_read', 'chat_status', 'chat_send', 'chat_rename']);
 
 const open = (state) => state.call !== null && state.call.end === null;
 
@@ -207,12 +211,12 @@ export function fold(state, ev) {
     case 'memory.order':
       if (ev.op === 'remove') state.orders.delete(ev.n);
       else state.orders.set(ev.n, ev.text);
-      line(state, `m:${ev.seq}`, { kind: 'memory', t: ev.t, what: 'order', op: ev.op, n: ev.n, chat: null, text: ev.text });
+      line(state, `m:${ev.seq}`, { kind: 'order', t: ev.t, op: ev.op, n: ev.n, text: ev.text });
       break;
-    case 'memory.note':
-      if (ev.op === 'remove') state.notes.delete(ev.n);
-      else state.notes.set(ev.n, { chat: ev.chat, text: ev.text });
-      line(state, `m:${ev.seq}`, { kind: 'memory', t: ev.t, what: 'note', op: ev.op, n: ev.n, chat: ev.chat, text: ev.text });
+    case 'memory.write':
+    case 'memory.forget':
+      memoriesFold(state.memories, ev);
+      line(state, `m:${ev.seq}`, { kind: 'remembered', t: ev.t, text: ev.kind === 'memory.write' ? `remembered: ${ev.line}` : `forgot: ${ev.name}` });
       break;
     case 'memory.gist': {
       state.gists.set(ev.chat, { text: ev.text, t: ev.t, shared: ev.shared });
@@ -247,7 +251,7 @@ export function fold(state, ev) {
         kept.delete(ev.chat);
       }
       for (const kept of [state.watches, state.touched]) if (kept.delete(ev.chat)) kept.add(ev.now);
-      for (const note of state.notes.values()) if (note.chat === ev.chat) note.chat = ev.now;
+      for (const one of memoriesOf(state, ev.chat)) one.about = parts(ev.now)[1];
       if (state.point === ev.chat) state.point = ev.now;
       break;
     }
@@ -301,7 +305,6 @@ export function seed(state, api) {
   const led = api.ledger;
   if (led) {
     state.orders = new Map((led.orders ?? []).map((o) => [o.n, o.text]));
-    state.notes = new Map((led.notes ?? []).map((n) => [n.n, { chat: n.chat, text: n.text }]));
     state.watches = new Set((led.watches ?? []).map((w) => w.chat));
     // the ledger is the truth for what was not heard: its counts replace the folded ones
     state.unheard = new Map(Object.entries(led.storylines ?? {}).filter(([, story]) => story.unheard).map(([chat, story]) => [chat, story.unheard]));
@@ -317,7 +320,9 @@ export function seed(state, api) {
     for (const section of SECTIONS) kept[section] = new Map((view[section] ?? []).map((i) => [i.n, { title: i.title, text: i.text, by: i.by }]));
     kept.next = view.next?.text ?? null;
   }
+  if (api.memories) state.memories = memoriesSeed(api.memories);
   if (api.lanes) state.lanes = api.lanes;
+  if (api.wake !== undefined) state.wake = api.wake;
   if (api.quota) state.quota = api.quota;
   if (api.settings) state.settings = api.settings;
   if (typeof api.seq === 'number') state.seq = Math.max(state.seq, api.seq);
@@ -353,6 +358,7 @@ export class Store {
     this.events = [];
     this.state = blank();
     this.base = null; // the /api/state the view started from
+    this.loaded = false; // nothing of the engine or the recording is in yet
     this.at = null; // null = following the newest event; else the seq being looked at
     this.listeners = new Set();
   }
@@ -368,6 +374,7 @@ export class Store {
 
   // History: events that happened before the page looked; shown, never animated.
   load(events, base = null) {
+    this.loaded = true;
     this.events = events.slice();
     this.base = base;
     this.rebuild();

@@ -16,6 +16,7 @@ from citadel.quota import Quota
 OUT = pathlib.Path(__file__).with_name("journal.jsonl")
 T0 = 1766338200.0
 CALL = "c-20261221-173000"
+MEMORY = "He wants the parser to accept both date orders; the nine files stay as they are."
 MODEL = "models/some-live"
 CONTEXT, TRIGGER = 131072, 104857
 rng = random.Random(7)
@@ -240,8 +241,8 @@ def main() -> None:
     links(link("citadel", "here:beta", "call", 1, 1, prompt[:200]), *between)
     change(rows, "here:beta", state="working", last_prompt=prompt[:200])
     it_says("Sent. I will tell you when beta answers.")
-    deed("note", {"op": "add", "chat": "beta", "text": "He wants the parser to accept both date orders; the nine files stay as they are."}, "here:beta", 0.05, "Noted as [2].")
-    put("memory.note", op="add", n=2, chat="here:beta", text="He wants the parser to accept both date orders; the nine files stay as they are.")
+    deed("memory_write", {"name": "Import date orders", "line": MEMORY, "text": MEMORY, "about": "beta"}, None, 0.05, "Remembered as “Import date orders”.")
+    put("memory.write", name="Import date orders", line=MEMORY, about="beta", by="voice")
     usage(8300)
     wait(1.5)
 

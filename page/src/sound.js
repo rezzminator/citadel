@@ -112,6 +112,12 @@ export class Sound {
     this.tone({ freq: 110, to: 330, gain: 0.05, attack: 0.5, decay: 1.4, at: 0.5 });
   }
 
+  // Unmuted: a short soft chime, two notes rising.
+  chime() {
+    this.tone({ freq: 659, type: 'sine', gain: 0.05, attack: 0.01, decay: 0.6 });
+    this.tone({ freq: 988, type: 'sine', gain: 0.04, attack: 0.01, decay: 0.9, at: 0.11 });
+  }
+
   call(opening) {
     const notes = opening ? [392, 523, 659, 784] : [784, 587, 392];
     notes.forEach((freq, i) => this.tone({ freq, type: 'triangle', gain: 0.06, decay: 0.7, at: i * 0.09 }));

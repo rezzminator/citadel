@@ -126,6 +126,7 @@ class Fake(Adapter):
     answer: dict[str, Any] = {"add": [], "edit": [], "remove": [], "next": ""}  # what `text` answers; a test sets it
     texts: list[tuple[str, str, dict]] = []  # every text call: (system, user, schema)
     resumes: list[tuple[str, str | None]] = []  # every session swap: (instruction, handle)
+    seeds = True  # False: a resumed session takes no input until the test sets its `seeded`
 
     informed: list[str] = []  # every context given to the open session; a test empties it
 
@@ -145,7 +146,11 @@ class Fake(Adapter):
     async def resume(self, service: Any, instruction: str, handle: str | None) -> None:
         service.resting = False
         self.resumes.append((instruction, handle))
-        service.seeded.set()
+        if handle == GONE:
+            service.seeded.clear()
+            service._on_expired()
+        elif self.seeds:
+            service.seeded.set()
 
     async def inform(self, service: Any, text: str) -> bool:
         self.informed.append(text)

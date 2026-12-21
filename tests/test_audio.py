@@ -3,13 +3,15 @@
 import asyncio
 import contextlib
 import socket
+import wave
 from pathlib import Path
 
 import httpx
 import uvicorn
-from microphone import Microphone
+from microphone import RATE, Microphone
 from test_server import TOKEN, FakeFleet, FakeLedger, FakeLinks
 
+from citadel import voice
 from citadel.server import Engine, app_make
 
 SPEECH = Path(__file__).parent / "fixtures" / "speech.wav"
@@ -74,6 +76,18 @@ class Word:
 def test_his_speech_is_heard_and_answered_in_every_tab_through_switches_a_reset_mutes_and_restarts_and_never_while_muted(tmp_path, monkeypatch, adapter_fake):
     monkeypatch.setenv("CITADEL_ADAPTER", "fake")
     turn = ("his words", "Heard: his words")
+    told, tell = [], voice.Call.tell
+
+    async def telling(call, text):
+        told.append((text, len(heard(call.engine))))  # with how many answers he had heard by then
+        await tell(call, text)
+
+    monkeypatch.setattr(voice.Call, "tell", telling)
+
+    quiet = tmp_path / "quiet.wav"  # longer than the ear keeps, so the word's replay holds nothing said before it
+    with wave.open(str(quiet), "wb") as file:
+        file.setparams((1, 2, RATE, 0, "NONE", ""))
+        file.writeframes(bytes(2 * RATE * 2))
 
     async def speak(engine, microphone, word=False):
         before, played = len(heard(engine)), microphone.heard
@@ -81,8 +95,16 @@ def test_his_speech_is_heard_and_answered_in_every_tab_through_switches_a_reset_
             await until(lambda: engine.asleep, "the line sleeping", engine)
             await microphone.say(SPEECH)
             assert (engine.call, len(heard(engine))) == (None, before)
+            await microphone.say(quiet)
+            adapter_fake.seeds = False  # the new session takes input only once he has finished: only the ear's replay can give it his words
             engine.spotter.said = True
-        await microphone.say(SPEECH)
+            await microphone.say(SPEECH)
+            await until(lambda: engine.call, "the word unmuting", engine)
+            assert not told, f"news told before he was answered: {told}"
+            adapter_fake.seeds = True
+            engine.call.llm.seeded.set()
+        else:
+            await microphone.say(SPEECH)
         await until(lambda: len(heard(engine)) > before and not engine.call.voice_on, "an answer to his speech", engine)
         await until(lambda: microphone.heard > played, "the answer's audio reaching the page", engine)
 
@@ -99,7 +121,12 @@ def test_his_speech_is_heard_and_answered_in_every_tab_through_switches_a_reset_
                 await http.post(f"/api/lanes/{lane}/reset")
                 await speak(engine, microphone)
                 await http.post("/api/mute", json={"muted": True})
+                await http.post("/api/tell", json={"sender": "build", "text": "it is green"})  # lands while muted
+                before = len(heard(engine))
                 await speak(engine, microphone, word=True)
+                await until(lambda: told, "the news that waited being told", engine)
+                assert told == [("Held for him until now: build says: it is green", before + 1)]
+                told.clear()
                 await http.post("/api/mute", json={"muted": True})
                 await http.post("/api/focus", json={"lane": "main"})
                 await http.post("/api/mute", json={"muted": False})  # the button, on the other tab

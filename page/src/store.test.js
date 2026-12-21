@@ -3,6 +3,7 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { Store, blank, fold, context, frontierOf, gone, heeded, meter, seed, tightest, laneChain, byLane } from './store.js';
+import { memoriesOf } from './memories.js';
 import { arrange, radiusOf, staleOf, R_OUT } from './towers.js';
 
 const path = new URL('../fixtures/journal.jsonl', import.meta.url).pathname;
@@ -12,7 +13,7 @@ const loaded = (list) => {
   store.load(list);
   return store;
 };
-const shown = (state) => JSON.stringify([state.lines, [...state.rows], [...state.orders], [...state.notes], [...state.gists], [...state.sent], state.call, state.usage]);
+const shown = (state) => JSON.stringify([state.lines, [...state.rows], [...state.orders], [...state.memories], [...state.gists], [...state.sent], state.call, state.usage]);
 
 test('the invented call folds to its chronicle, fleet and memory', () => {
   const { state } = loaded(events);
@@ -66,7 +67,7 @@ test('returning to now lays the engine state at its own moment and folds the new
   const base = {
     seq: 200,
     fleet: { rows: [{ id: 'here:beta', machine: 'here', name: 'beta', state: 'working' }], failures: [] },
-    ledger: { orders: [{ n: 1, text: 'Answer briefly.' }], notes: [], watches: [{ chat: 'here:beta' }], storylines: { 'here:beta': { unheard: 2 } } },
+    ledger: { orders: [{ n: 1, text: 'Answer briefly.' }], watches: [{ chat: 'here:beta' }], storylines: { 'here:beta': { unheard: 2 } } },
   };
   const store = new Store();
   store.load(events, base);
@@ -169,8 +170,9 @@ test.each([
   ['the voice read it', [['chat_read', 'here:a']], true],
   ['the voice checked it', [['chat_status', 'here:a']], true],
   ['the voice sent to it', [['chat_send', 'here:a']], true],
+  ['the voice renamed it', [['chat_rename', 'here:a']], true],
   ['the voice read another chat', [['chat_read', 'here:b']], false],
-  ['the voice only noted on it', [['note', 'here:a']], false],
+  ['the voice only wrote a memory about it', [['memory_write', 'here:a']], false],
   ['a watch is on', [{ watch: true }], true],
 ])('an answer on a chat where %s', (_, steps, shown) => {
   const state = blank();
@@ -254,6 +256,15 @@ test('the tabs follow the engine: seeded from its state, then each lanes event, 
   expect([state.call.id, state.call.lane]).toEqual(['c-3', 'main']); // a call from before lanes is main's
 });
 
+test.each([
+  ['an engine that names its word', { wake: { word: 'Citadel', fault: null } }, { word: 'Citadel', fault: null }],
+  ['an engine whose word cannot be heard', { wake: { word: 'Citadel', fault: 'no model' } }, { word: 'Citadel', fault: 'no model' }],
+  ['an engine with the word off', { wake: { word: '', fault: null } }, { word: '', fault: null }],
+  ['an engine that does not say', {}, null],
+])('the wake word from %s', (_, api, want) => {
+  expect(seed(blank(), api).wake).toEqual(want);
+});
+
 // GET /api/calls rows, newest first
 const CALLS = [
   { call: 'c-6', lane: 'main', reason: null },
@@ -280,5 +291,28 @@ test('past calls group by tab in tab order, a closed tab’s calls last', () => 
     ['Builds', ['c-5', 'c-3']],
     ['Citadel', ['c-6', 'c-4', 'c-2', 'c-1']],
     ['gone (closed)', ['c-0']],
+  ]);
+});
+
+test('a store holds no real state until it is loaded: the deck draws no card before that', () => {
+  const store = new Store();
+  expect(store.loaded).toBe(false);
+  store.load([]);
+  expect(store.loaded).toBe(true);
+});
+
+test('memories are folded by name, seeded from the engine, follow a renamed chat and leave a quiet line', () => {
+  const state = blank();
+  seed(state, { memories: { kept: [{ name: 'Demo day', line: 'The demo is on Friday.', about: 'alpha', t: 1 }], broken: [] } });
+  fold(state, { seq: 2, t: 5, kind: 'memory.write', name: 'Demo day', line: 'The demo is on Monday.', about: 'alpha', by: 'voice' });
+  fold(state, { seq: 3, t: 6, kind: 'memory.write', name: 'Coffee order', line: 'He drinks it black.', about: null, by: 'compaction' });
+  fold(state, { seq: 4, t: 7, kind: 'chat.renamed', chat: 'here:Alpha', now: 'here:exports' });
+  expect(memoriesOf(state, 'here:exports')).toEqual([{ name: 'Demo day', line: 'The demo is on Monday.', about: 'exports', t: 5 }]);
+  fold(state, { seq: 5, t: 8, kind: 'memory.forget', name: 'Demo day', by: 'page' });
+  expect([...state.memories.keys()]).toEqual(['Coffee order']);
+  expect(state.lines.map((l) => [l.kind, l.text])).toEqual([
+    ['remembered', 'remembered: The demo is on Monday.'],
+    ['remembered', 'remembered: He drinks it black.'],
+    ['remembered', 'forgot: Demo day'],
   ]);
 });

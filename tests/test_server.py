@@ -40,7 +40,7 @@ class FakeLinks:
 
 
 class FakeLedger:
-    state = {"orders": [], "notes": [], "storylines": {}, "watches": [], "last_turns": []}
+    state = {"orders": [], "storylines": {}, "watches": [], "last_turns": []}
 
     def wake(self, rows, budget, history=True, closing=False, frontier=(), turns=None):
         return "\n".join([self.fleet, *frontier])
@@ -324,15 +324,24 @@ def test_lanes_keep_their_own_calls_swap_the_session_behind_one_pipeline_and_com
 
 def test_a_call_whose_saved_session_is_gone_starts_from_the_wake_and_a_later_loss_from_its_own_conversation(engine, adapter_fake):
     adapter_fake.resumes = []
+    headers = {"X-Citadel-Key": TOKEN}
+    engine.memory.change("main", "add", "findings", title="Door", text="the door code is in the blue folder")
     engine.lanes.handle_keep("main", "gone", "fake-1")
     with TestClient(app_make(engine)) as client:
-        answer = client.post("/api/ask", json={"text": "remember alpha"}, headers={"X-Citadel-Key": TOKEN}).json()["spoken"]
+        answer = client.post("/api/ask", json={"text": "remember alpha"}, headers=headers).json()["spoken"]
+        saved = engine.lanes.get("main")["handle"]  # the refused one is forgotten at once, not offered again
         opened, held = [handle for _, handle in adapter_fake.resumes], list(engine.call.messages.get_messages())
         client.portal.call(engine.call._expired)
         poll(lambda: len(adapter_fake.resumes) == 2, "the session after the second loss")
         kept = engine.call.messages.get_messages() == held
+        client.post("/api/lanes", json={"name": "Builds"}, headers=headers)
+        engine.lanes.handle_keep("main", "gone", "fake-1")  # the tab he left holds a session the service no longer knows
+        client.post("/api/focus", json={"lane": "main"}, headers=headers)
+        poll(lambda: [handle for _, handle in adapter_fake.resumes][-2:] == ["gone", None], "the tab coming back afresh")
+        back = (engine.lanes.get("main")["handle"], "the door code is in the blue folder" in str(engine.call.messages.get_messages()))
     anchors = [e["reason"] for e in engine.journal.read() if e["kind"] == "memory.anchor"]
-    assert (answer, opened, bool(held), kept, anchors) == ("Heard: remember alpha", [None], True, True, ["fresh"])
+    assert (answer, saved, opened, anchors[0], kept, back) == ("Heard: remember alpha", None, [None], "fresh", True, (None, True))
+    assert "the door code is in the blue folder" in str(held)
 
 
 def test_the_session_gets_the_fleet_map_again_with_his_next_words_after_a_change_and_only_then(engine, adapter_fake, monkeypatch):
@@ -440,3 +449,49 @@ def test_a_window_past_the_line_compacts_the_lane_and_starts_its_session_afresh(
     assert [handle for _, handle in adapter_fake.resumes] == [None]
     assert (compacted["lane"], compacted["window"], engine.call_view()) == ("main", 1200, None)
     assert engine.memory.lines("main") != []
+
+
+def test_the_memories_are_listed_opened_and_forgotten_by_the_page_key_alone(engine):
+    headers = {"X-Citadel-Key": TOKEN}
+    engine.memories.write("Demo day", "The demo is on Friday.", "The demo is on Friday at ten.", "alpha")
+    (engine.memories.directory / "torn.md").write_text("no header")
+    with TestClient(app_make(engine)) as client:
+        refused = [client.request(method, path).status_code for method, path in (("GET", "/api/memories"), ("GET", "/api/memory?name=Demo day"), ("DELETE", "/api/memory?name=Demo day"))]
+        listed = client.get("/api/memories", headers=headers).json()
+        seeded = client.get("/api/state", headers=headers).json()["memories"]
+        opened = client.get("/api/memory", params={"name": "Demo day"}, headers=headers).json()
+        near = client.delete("/api/memory", params={"name": "Demo"}, headers=headers)
+        left = client.delete("/api/memory", params={"name": "Demo day"}, headers=headers).json()
+        gone = client.get("/api/memory", params={"name": "Demo day"}, headers=headers)
+    assert refused == [403, 403, 403]
+    row = {"name": "Demo day", "line": "The demo is on Friday.", "about": "alpha", "t": listed["kept"][0]["t"]}
+    broken = [{"file": "torn.md", "why": "it has no header between --- lines"}]
+    assert listed == seeded == {"kept": [row], "broken": broken}
+    assert opened == {**row, "text": "The demo is on Friday at ten."}
+    assert (near.status_code, near.json()["detail"]) == (404, "no memory is called 'Demo'")
+    assert left == {"kept": [], "broken": broken}
+    assert gone.status_code == 404
+    assert [(e["name"], e["by"]) for e in engine.journal.read() if e["kind"] == "memory.forget"] == [("Demo day", "page")]
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_a_tab_come_back_to_is_given_the_memories_again_when_one_changed_meanwhile(engine, changed):
+    headers = {"X-Citadel-Key": TOKEN}
+    engine.memories.write("Demo day", "The demo is on Friday.")
+    with TestClient(app_make(engine)) as client:
+        client.post("/api/ask", json={"text": "hello"}, headers=headers)
+        lane = client.post("/api/lanes", json={"name": "Builds"}, headers=headers).json()["focused"]
+        client.post("/api/ask", json={"text": "hello", "lane": lane}, headers=headers)
+        kept = engine.memories.get("Demo day")
+        for stamp in ("written", "changed"):  # long before he left the first tab
+            kept.head[stamp] = "2025-01-01T08:00:00+00:00"
+        engine.memories._save(kept)
+        if changed:
+            engine.memories.write("Demo day", "The demo is on Monday.")
+        call = engine.call
+        client.post("/api/focus", json={"lane": "main"}, headers=headers)
+        poll(lambda: not [t for t in call._tasks if t.get_coro().__name__ == "_remind"], "the reminder's end")
+        client.post("/api/ask", json={"text": "when is it?"}, headers=headers)  # behind the reminder in the same queue
+        held = [m["content"] for m in call.messages.get_messages() if isinstance(m, dict) and "Your memories changed" in str(m.get("content"))]
+    lines = "[citadel] Your memories changed while this conversation rested; these lines replace the ones you held.\nYour memories, one line each, newest use first; memory_open gives the whole text:\n- Demo day: The demo is on Monday."
+    assert held == ([lines] if changed else [])

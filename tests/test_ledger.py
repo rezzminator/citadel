@@ -1,8 +1,10 @@
 import copy
+import json
 import time
 
 import pytest
 
+from citadel import ledger as ledger_door
 from citadel.journal import Journal
 from citadel.ledger import Ledger, ago
 
@@ -57,19 +59,28 @@ def test_ago_names_the_largest_whole_unit():
     ]  # fmt: skip
 
 
-def test_orders_and_notes_are_numbered_edited_and_removed_by_number(journal, ledger, clock):
+def test_orders_are_numbered_edited_and_removed_by_number(journal, ledger, clock):
     journal.append("memory.order", op="add", n=1, text="Be brief.")
-    journal.append("memory.note", op="add", n=2, chat="machine-one:alpha", text="Split by month.")
-    journal.append("memory.note", op="add", n=3, chat=None, text="Ask about dates.")
-    assert ledger.next_n == 4
+    journal.append("memory.order", op="add", n=2, text="Say names first.")
+    assert ledger.next_n == 3
     clock.t += 10
     journal.append("memory.order", op="edit", n=1, text="Be very brief.")
-    journal.append("memory.note", op="edit", n=2, chat="machine-one:alpha", text="Split by week.")
-    journal.append("memory.note", op="remove", n=3, chat=None, text=None)
-    journal.append("memory.note", op="edit", n=9, chat=None, text="no such note")
+    journal.append("memory.order", op="remove", n=2, text=None)
+    journal.append("memory.order", op="edit", n=9, text="no such order")
     assert ledger.state["orders"] == [{"n": 1, "t": T0, "text": "Be very brief."}]
-    assert ledger.state["notes"] == [{"n": 2, "t": T0, "chat": "machine-one:alpha", "text": "Split by week."}]
-    assert ledger.next_n == 4
+    assert ledger.next_n == 3
+
+
+def test_a_journal_and_a_saved_ledger_from_before_the_memories_still_load(tmp_path):
+    (tmp_path / "journal").mkdir()
+    old = [
+        {"seq": 1, "t": T0, "kind": "memory.order", "op": "add", "n": 1, "text": "Be brief."},
+        {"seq": 2, "t": T0, "kind": "memory.note", "op": "add", "n": 2, "chat": "machine-one:alpha", "text": "Split by month."},
+    ]
+    (tmp_path / "journal" / "2025-12-21.jsonl").write_text("".join(json.dumps(event) + "\n" for event in old))
+    (tmp_path / "ledger.json").write_text(json.dumps({**ledger_door._empty(), "seq": 2, "notes": [{"n": 2, "t": T0, "chat": None, "text": "Split by month."}]}))
+    loaded = Ledger(Journal(tmp_path / "journal"), tmp_path / "ledger.json").state
+    assert (loaded["seq"], loaded["orders"]) == (2, [{"n": 1, "t": T0, "text": "Be brief."}])
 
 
 def test_a_sent_prompt_joins_its_storyline_and_a_read_clears_what_was_unheard(journal, ledger, clock):
@@ -207,7 +218,6 @@ def record_a_session(journal, clock):
     journal.append("voice.words", call="c-1", turn=2, text="Alpha", add="Alpha")
     journal.append("voice.words", call="c-1", turn=2, text="Alpha is done, beta waits.", add=" is done, beta waits.")
     journal.append("voice.speaking", call="c-1", turn=2, on=False)
-    journal.append("memory.note", op="add", n=2, chat="machine-one:alpha", text="Split by month.")
     deed(journal, clock, "c-1", 3, "chat_send", {"chat": "beta", "prompt": "Pick a date format."}, "machine-one:beta")
     journal.append("watch", chat="machine-one:beta", on=True, by="voice")
     answered(journal, "machine-one:beta", head="ISO", chars=3)
@@ -244,7 +254,6 @@ def test_a_damaged_ledger_file_is_rebuilt_from_the_journal(journal, ledger, tmp_
 def tell_a_story(journal, clock):
     journal.append("memory.order", op="add", n=1, text="Answer in one or two short sentences.")
     journal.append("memory.order", op="add", n=2, text="Say names first.")
-    journal.append("memory.note", op="add", n=3, chat="machine-one:alpha", text="He wants the export split by month.")
     journal.append("call.start", call="c-1", lane="main", mode="audio", adapter="a", model="m", voice="v", context=4000, trigger=3200)
     clock.t = T0 + 100
     deed(journal, clock, "c-1", 1, "chat_send", {"chat": "alpha", "prompt": "Split the export."}, "machine-one:alpha")
@@ -276,7 +285,7 @@ exporter
 (no folder)
   beta · machine-one · idle since 05:00 · not read yet
 Storylines you worked on, newest first:
-alpha (machine-one): notes [3] He wants the export split by month.; you sent 06:55: "Split the export."; it answered 06:56 (2210 characters): "Export done."; you told him: "Alpha finished the export and waits."
+alpha (machine-one): you sent 06:55: "Split the export."; it answered 06:56 (2210 characters): "Export done."; you told him: "Alpha finished the export and waits."
 Waiting on an answer he asked to hear: beta (since 06:56)
 Answered while no call was open: alpha (1 answer)
 The last call's closing turns, verbatim:
@@ -314,8 +323,8 @@ EVERYTHING_CUT = FLEET_CUT.replace("[1] Answer in one or two short sentences.\n[
 
 CUTS = [
     (10_000, WAKE),
-    (925, WAKE),  # the budget is the text's length
-    (924, NO_TURNS),  # one under: the bottom section gives up its last line
+    (878, WAKE),  # the budget is the text's length
+    (877, NO_TURNS),  # one under: the bottom section gives up its last line
     (700, NO_FLEET_TAIL),
     (410, FLEET_CUT),
     (409, EVERYTHING_CUT),
