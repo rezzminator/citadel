@@ -17,6 +17,7 @@ from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
 
 from citadel import voice
 from citadel.journal import Journal
+from citadel.signature import HERE
 from citadel.tools import Result
 from citadel.voice import DOWN, UP, Reply, Tap, deed, finish, window_slid
 
@@ -241,7 +242,10 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
         gate, told = asyncio.Event(), []
 
         class Chats:
-            async def send(self, chat, text):
+            async def way_back(self, machine):
+                return HERE
+
+            async def send(self, chat, text, way):
                 await gate.wait()
 
         journal = Journal(tmp_path)
@@ -393,7 +397,10 @@ def test_a_deed_that_ends_after_he_left_its_lane_waits_in_that_lane(tmp_path, ad
         gate = asyncio.Event()
 
         class Chats:
-            async def send(self, chat, text):
+            async def way_back(self, machine):
+                return HERE
+
+            async def send(self, chat, text, way):
                 await gate.wait()
 
         held = []

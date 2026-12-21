@@ -1,4 +1,4 @@
-"""The `citadel` command: up, serve, install, uninstall, app, launch, ask, say, tell, hangup, status, stop, restart, dev, log, check.
+"""The `citadel` command: up, serve, install, uninstall, app, launch, ask, say, tell, hangup, status, stop, restart, dev, log, check, mcp.
 
 Every verb but serve, up and check talks to the running engine over HTTP with the page token
 from engine.json; `citadel` alone is `citadel up`.
@@ -23,10 +23,10 @@ from pathlib import Path
 from typing import Any
 
 from citadel import adapter as adapters
-from citadel import app, key, keeper, launchd, window
-from citadel.keeper import Failed, engine_file, engine_found, log_file, state_dir
+from citadel import app, key, keeper, launchd, told, window
+from citadel.keeper import Failed, engine_found
 from citadel.quota import words
-from citadel.server import CARRY_ON, carry_on_mark, serve, settings_load
+from citadel.state import CARRY_ON, carry_on_mark, engine_file, log_file, settings_load, state_dir
 
 REPO = Path(__file__).parents[1]
 START_SECONDS = 30
@@ -315,6 +315,39 @@ def status(state: Path) -> None:
         print(("limit   " if n == 0 else "        ") + line)
 
 
+def tell(state: Path, text: str, sender: str | None, session: str | None = None) -> dict[str, Any]:
+    """The one door every chat's message to the owner passes: written down, then handed to the engine when one runs.
+    Raises told.Refused when nothing was kept."""
+    message = told.Told(state).keep(text, sender or whoami(), session)
+    return _tell_state(state, message, lambda: request(state, "POST", "/api/tell", {"id": message}, timeout=10))
+
+
+def tell_status(state: Path, message: str) -> dict[str, Any]:
+    if told.Told(state).get(message) is None:
+        raise told.Refused(f"no message {message} is on record")
+    return _tell_state(state, message, lambda: request(state, "GET", f"/api/tell/{message}", timeout=10))
+
+
+def _tell_state(state: Path, message: str, ask: Any) -> dict[str, Any]:
+    running = engine_found(state) is not None
+    try:
+        return ask()
+    except Failed:  # on disk it is safe: the next engine, or this one's next look, says it
+        kept = told.Told(state).get(message)
+        if kept and kept["state"] == "spoken":
+            return told.answer(message, "spoken", kept["why"])
+        return told.answer(message, "waiting", "Citadel does not answer right now" if running else "Citadel is restarting" if (state / CARRY_ON).exists() else "Citadel is not running")
+
+
+def whoami() -> str:
+    """The name of the chat this command runs in, as pfm derives it; "shell" outside any chat."""
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        done = subprocess.run([os.environ.get("CITADEL_PFM", "pfm"), "whoami", "--label"], capture_output=True, text=True, timeout=10)
+        if done.returncode == 0 and done.stdout.strip():
+            return done.stdout.strip()
+    return "shell"
+
+
 def line_of(event: dict[str, Any]) -> str:
     """One readable line for an event."""
     stamp = time.strftime("%H:%M:%S", time.localtime(event["t"]))
@@ -399,9 +432,13 @@ def main(argv: list[str] | None = None) -> int:
     verbs.add_parser("launch", help="what the Citadel.app launcher runs: raise the window, or build what changed and restart")
     for name, what in (("ask", "type a line and print what the voice answered"), ("say", "type a line into the call")):
         verbs.add_parser(name, help=what).add_argument("text", nargs="+")
-    tell_verb = verbs.add_parser("tell", help="have the voice tell the owner something")
-    tell_verb.add_argument("text", nargs="+")
-    tell_verb.add_argument("--from", dest="sender", default="shell")
+    tell_verb = verbs.add_parser("tell", help="have the voice tell the owner something; it waits on disk until said")
+    tell_verb.add_argument("text", nargs="*", help="what to say; - reads it from stdin")
+    tell_verb.add_argument("--from", dest="sender", help="who speaks, default the chat this runs in")
+    tell_verb.add_argument("--session", help="the speaking chat's session id")
+    tell_verb.add_argument("--json", action="store_true", help='print {"id", "state", "why"}')
+    tell_verb.add_argument("--status", metavar="ID", help="where a message sent before stands")
+    verbs.add_parser("mcp", help="serve tell_owner over MCP on stdin and stdout, for a chat's engine")
     for name, what in (
         ("hangup", "mute: end the current call and keep it ended"),
         ("status", "engine, call and fleet counts"),
@@ -431,6 +468,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise Failed(f"an engine already runs (pid {running['pid']}, port {running['port']}); stop it first")
             if not args.kept and keeper.kept(state):
                 raise Failed("macOS keeps the engine here: use `citadel up`, or `citadel uninstall` first")
+            # the voice library, a second to import: only the engine loads it. Outside the try: broken code must leave its traceback for the keeper
+            from citadel.server import serve
+
             try:
                 serve()
             except key.KeyMissing:
@@ -450,7 +490,16 @@ def main(argv: list[str] | None = None) -> int:
         elif verb == "say":
             print(request(state, "POST", "/api/say", {"text": " ".join(args.text)})["call"])
         elif verb == "tell":
-            request(state, "POST", "/api/tell", {"sender": args.sender, "text": " ".join(args.text)})
+            try:
+                found = tell_status(state, args.status) if args.status else tell(state, sys.stdin.read() if args.text == ["-"] else " ".join(args.text), args.sender, args.session)
+            except told.Refused as error:
+                found = told.answer(None, "refused", str(error))
+            print(json.dumps(found, ensure_ascii=False) if args.json else told.sentence(found))
+            return int(found["state"] == "refused")
+        elif verb == "mcp":
+            from citadel import mcp
+
+            mcp.serve()
         elif verb == "hangup":
             closed = request(state, "POST", "/api/hangup")["call"]
             print(f"hung up {closed}" if closed else "no call was open")

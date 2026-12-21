@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from pipecat.frames.frames import (
@@ -43,6 +44,8 @@ REFUSE = "refuse"  # a typed line starting with this is refused for the token li
 
 
 class Service(LLMService):
+    told: Callable[[str], str] | None = None  # given a chat's message, the line the voice answers as if typed; None: no answer
+
     def __init__(self, *, voice: str, on_state: Any, on_expired: Any, handle: str | None):
         super().__init__()
         self.voice = voice
@@ -57,6 +60,9 @@ class Service(LLMService):
     async def process_frame(self, frame: Any, direction: Any) -> None:
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMContextFrame):
+            last = frame.context.get_messages()[-1]["content"] if frame.context.get_messages() else ""
+            if self.told and '" has this to tell him' in last:
+                await self._answer(self.told(last))
             return  # a live session holds its own context: the opening context only seeds it
         await self.push_frame(frame, direction)
         if isinstance(frame, StartFrame):

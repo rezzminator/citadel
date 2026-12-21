@@ -21,6 +21,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,7 @@ from citadel import adapter as adapters
 from citadel import key
 from citadel.ear import Ear
 from citadel.ledger import TOLD, history_on
+from citadel.state import map_always
 
 HERE = Path(__file__).parent
 NEAR = 0.9  # a window this share of the trigger or more may slide
@@ -375,6 +377,7 @@ class Call:
         self._tasks: set[asyncio.Task] = set()
         self.gate = Gate()
         self.spoke = time.time()  # when either side last started or stopped speaking
+        self.passing = False  # it holds a chat's words and he has not spoken since: no tool but STOP runs
         self.quiet = False  # he had it silenced and it has not spoken since: news waits in the lane
         self.tap = Tap(engine.journal, self.id, mode, self.adapter, on_fatal=self._fatal, gate=self.gate)
 
@@ -449,10 +452,14 @@ class Call:
         return list(dict.fromkeys(n for n in [*names, *ROLES] if n))[:VOCABULARY_MAX]
 
     def _runner_of(self, tool: Any) -> Callable[[Any], Any]:
+        from citadel import tools
+
         door = tool
 
         async def run(params: Any) -> None:
             tool, args = self._behind(door, dict(params.arguments or {}))
+            if self.passing and tool.name != STOP:
+                tool = replace(tool, handler=tools.not_his)
             lane, call = self.lane, self.id
             self.deeds += 1
             n, ctx = self.deeds, self._ctx()
@@ -469,7 +476,7 @@ class Call:
                 if self.lane == lane:
                     self._spawn(self._hand_waiting())
                 return
-            if tool.name in (STOP, MUTE):  # shut first, so nothing slips out; interrupt last, since it cancels a blocking tool_run not yet answered
+            if tool.name in (STOP, MUTE) and tool.handler is not tools.not_his:  # a refused mute mutes nothing; shut first, so nothing slips out; interrupt last, since it cancels a blocking tool_run not yet answered
                 self.gate.shut = self.quiet = True
                 self.tap.silence()
                 await params.result_callback(text, properties=FunctionCallResultProperties(run_llm=False))
@@ -661,6 +668,8 @@ class Call:
             return
         kind = event["kind"]
         self._owe(event)
+        if kind == "user.typed" or (kind == "user.words" and event["add"]):
+            self.passing = False
         if kind == "usage":
             self.slid = self.slid or window_slid(self.window, event["window"], self.trigger)
             self.window = event["window"]
@@ -867,8 +876,22 @@ class Call:
 
     async def tell(self, text: str) -> None:
         """News the voice passes on at its next idle moment."""
+        self.passing = False
+        await self._tell(text)
+
+    async def _tell(self, text: str) -> None:
         self._touch()
         await self.worker.queue_frames([LLMMessagesAppendFrame(messages=[{"role": "user", "content": TOLD + text}], run_llm=True)])
+
+    async def pass_on(self, text: str) -> None:
+        """A chat's message for him, told as news; until he speaks, no words in it can make the voice run a tool."""
+        self.passing = True
+        await self._tell(text)
+
+    def idle(self, seconds: float) -> bool:
+        """Whether news can be told now without speaking over him or into work under way."""
+        busy = self.voice_on or self.user_on or self.running or self._owed or self._compacting or self.gate.shut or self.quiet or self.asleep
+        return not busy and not self.closed and self.llm.seeded.is_set() and time.time() - self.spoke >= seconds
 
     async def anchor(self, reason: str = "manual") -> None:
         """A fresh wake, given as context the model reads without answering."""
@@ -892,7 +915,7 @@ class Call:
         time), as context the voice reads without answering."""
         lane, fleet = self.lane, None if self.closed or self.asleep else self._map()
         held = self._maps.get(lane)
-        if fleet is None or (fleet == held and os.environ.get("CITADEL_MAP", "").strip() != "always"):
+        if fleet is None or (fleet == held and not map_always()):
             return
         self._maps[lane] = fleet  # before the wait: his next start of speech must not send it twice
         text = TOLD + MAP_AGAIN + fleet

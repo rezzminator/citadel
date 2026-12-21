@@ -48,7 +48,7 @@ def test_a_second_loop_by_hand_is_refused_and_a_kept_one_waits_then_leaves_with_
         with pytest.raises(subprocess.TimeoutExpired):
             loop.wait(4)
         held.close()
-    last = loop.communicate(timeout=60)[1].strip().splitlines()[-1]
+    last = (loop.communicate(timeout=60)[1].strip().splitlines() or [""])[-1]  # a loop that leaves quietly says nothing
     assert (loop.returncode, last if said else "") == (code, said)
 
 

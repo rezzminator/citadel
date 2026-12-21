@@ -1,0 +1,13 @@
+{
+  "name": "citadel",
+  "version": "0.1.0",
+  "description": "Your voice in the chat: a message you speak through Citadel draws as a card, the model can speak back to you, and /citadel opens, stops and checks the command center.",
+  "author": {
+    "name": "rezzminator · Professor",
+    "url": "https://github.com/rezzminator/professor"
+  },
+  "repository": "https://github.com/rezzminator/citadel",
+  "homepage": "https://github.com/rezzminator/citadel",
+  "keywords": ["claude-code", "claude-code-plugin", "voice", "function-hooks", "claude-mods", "professor"],
+  "types": "./contract.d.ts"
+}

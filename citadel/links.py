@@ -4,7 +4,7 @@
   and journals `fleet.links` when the object differs from the last one.
 - Links.view: the last object (`GET /api/state` carries it).
 - join: the pure join of ledger rows, Citadel's sends and the listed chats into that object.
-- pfm_db, read_ledger: where pfm's ledger is, and its rows of the window, read-only.
+- read_ledger: pfm's ledger rows of the window, read-only.
 
 pfm's ledger holds this Mac's messages only; Citadel's sends sit there too, whatever sender the row states,
 so each is paired with its journal entry and counts once. A row names a chat by its name of that moment, its
@@ -21,7 +21,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from citadel.chats import ChatError
+from citadel.chats import REPLY, SENDER, ChatError
+from citadel.state import pfm_db
 
 log = logging.getLogger("citadel.links")
 
@@ -33,15 +34,6 @@ PAIRED = 120  # seconds between Citadel's journal send and its ledger row that m
 RECHECK = 60  # the hour slides: read again at least this often
 DB_POLL = 1.0
 SENDS = {"chat_send": "call", "chat_new": "spawn"}
-
-
-def pfm_db() -> Path:
-    """pfm's ledger: CITADEL_PFM_DB, else pfm's state folder."""
-    path = os.environ.get("CITADEL_PFM_DB")
-    if path:
-        return Path(path)
-    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    return Path(state) / "pfm" / "pfm.db"
 
 
 def read_ledger(path: Path, since: float) -> list[dict[str, Any]]:
@@ -121,6 +113,9 @@ def join(
             twin = min(twins, key=lambda s: abs(s["t"] - t))
             twin["paired"] = True
             messages.append((CITADEL, to, row["kind"], t, twin["text"]))
+            continue
+        if row["sender_session"] == SENDER and row["sender_label"] in ("", REPLY):  # its own call, with no send on record
+            messages.append((CITADEL, to, row["kind"], t, text))
             continue
         stated = [row[field] for field in ("sender_label", "sender_session", "sender_uuid") if row[field]]
         sender = next(filter(None, map(chat, stated)), None)

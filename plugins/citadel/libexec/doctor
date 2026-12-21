@@ -1,0 +1,70 @@
+#!/bin/sh
+# Citadel's doctor: what is missing before he can talk, one line a check on stdout, `ok|WARN|FAIL {check}: {text}[ — fix: {fix}]`,
+# exit 0 once it ran, exit 2 with the cause on stderr when it broke itself. Read-only; no check opens a voice session.
+#   libexec/doctor [--since 2026-11-30T12:00:00Z]     (the plugin's error rows; default: all of them)
+# It looks where the plugin and the engine look: PATH and ~/.local/bin, CITADEL_STATE, CITADEL_KEY_FILE, PLUGIN_LOG_DIR.
+
+SETUP='git clone https://github.com/rezzminator/citadel ~/.local/share/citadel && mkdir -p ~/.local/bin && ln -sf ~/.local/share/citadel/bin/citadel ~/.local/bin/citadel'
+
+say() {
+  if [ -n "${4-}" ]; then printf '%s %s: %s — fix: %s\n' "$1" "$2" "$3" "$4"; else printf '%s %s: %s\n' "$1" "$2" "$3"; fi
+}
+
+usage() { printf 'doctor: %s\nusage: libexec/doctor [--since <RFC3339 UTC>]\n' "$1" >&2; exit 2; }
+
+since=''
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --since) [ "$#" -ge 2 ] || usage '--since needs a value'; since=$2; shift 2 ;;
+    --since=*) since=${1#--since=}; shift ;;
+    *) usage "unknown argument: $1" ;;
+  esac
+done
+case $since in ''|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z) ;; *) usage "--since $since is not RFC3339 UTC" ;; esac
+[ -n "${HOME:-}" ] || { echo 'doctor: HOME is not set, so nothing of Citadel can be found' >&2; exit 2; }
+PATH="$PATH:$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin"
+
+# needs {check} {command} {what it is for} {how to get it}
+needs() {
+  if command -v "$2" >/dev/null 2>&1; then say ok "$1" "$2 is here, $3"; else say FAIL "$1" "$2 is not on this machine; it is $3" "$4"; fi
+}
+
+citadel=$(command -v citadel)
+if [ -n "$citadel" ]; then say ok command "$citadel"
+elif [ -L "$HOME/.local/bin/citadel" ]; then say FAIL command "$HOME/.local/bin/citadel points at a folder that is gone" "$SETUP"
+else say FAIL command 'Citadel is not set up on this machine: there is no citadel command' "$SETUP"; fi
+needs python uv 'what runs the engine' 'curl -LsSf https://astral.sh/uv/install.sh | sh'
+needs page bun 'what builds the page' 'curl -fsSL https://bun.sh/install | bash'
+needs chats pfm 'how Citadel reaches your chats' 'install it as the README of Citadel says'
+
+state=${CITADEL_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/citadel}
+key=''
+for file in "${CITADEL_KEY_FILE:-}" "$state"/*.key; do [ -s "$file" ] && key=$file && break; done
+if [ -n "${GEMINI_API_KEY:-}" ]; then say ok key 'the voice key is set in GEMINI_API_KEY'
+elif [ -z "$key" ]; then say FAIL key 'no voice key: Citadel cannot open a call' "put your Gemini API key in ${CITADEL_KEY_FILE:-$state/gemini.key}"
+elif [ -r "$key" ]; then say ok key "the voice key is in $key"
+else say FAIL key "the voice key in $key cannot be read" "chmod u+r $key"; fi
+
+root=${CLAUDE_PLUGIN_ROOT:-$(cd -P -- "$(dirname -- "$0")/.." && pwd)}
+mine=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$root/.claude-plugin/plugin.json" | head -n 1)
+if [ -n "$citadel" ]; then
+  theirs=$(cat "$(dirname "$(realpath "$citadel")")/../VERSION" 2>/dev/null)
+  if [ -z "$mine" ] || [ -z "$theirs" ]; then say WARN version "could not compare: the plugin says '$mine', the engine '$theirs'"
+  elif [ "$mine" = "$theirs" ]; then say ok version "$mine, the plugin and the engine"
+  else say WARN version "the plugin is $mine, the engine $theirs" 'update the older one'; fi
+fi
+
+if [ -z "$citadel" ]; then say WARN engine 'could not look: there is no citadel command'
+elif said=$("$citadel" status 2>&1); then say ok engine "running, $(printf '%s\n' "$said" | sed -n 's/^engine *//p')"
+else say WARN engine "$(printf '%s\n' "$said" | tail -n 1)" '/citadel open'; fi
+
+log=${PLUGIN_LOG_DIR:+${PLUGIN_LOG_DIR%/}/citadel}
+log=${log:-$HOME/.local/state/citadel/logs}/errors.jsonl
+if [ ! -e "$log" ]; then say ok errors 'this plugin has logged no error'
+elif [ ! -r "$log" ]; then say WARN errors "could not read $log" "chmod u+r $log"
+else
+  rows=$(awk -v since="$(printf '%.19s' "$since")" 'substr($0, 8, 19) >= since { n++; last = $0 } END { print n + 0; print last }' "$log") || { echo "doctor: awk could not read $log" >&2; exit 2; }
+  count=$(printf '%s\n' "$rows" | sed -n 1p)
+  if [ "$count" -eq 0 ]; then say ok errors "none since $since"
+  else say WARN errors "$count in $log, the last: $(printf '%s\n' "$rows" | sed -n -E '2s/.*"msg":"(([^"\\]|\\.)*)".*/\1/p' | sed 's/\\\(.\)/\1/g' | cut -c1-200)" 'read the cause; /reload-plugins starts the plugin again'; fi
+fi

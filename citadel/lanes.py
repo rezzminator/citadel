@@ -4,6 +4,7 @@
   Every change is saved and journaled as one `lanes` event, so every open page follows it.
 - MAIN: the lane every call before lanes belongs to (a call.start without `lane` reads as it).
 - HANDLE_SECONDS: how long a saved resumption handle is trusted.
+- sent_from: the lane whose voice last instructed a chat.
 - last_call, closing_turns: a lane's newest call on record, and the words that closed it.
 """
 
@@ -183,6 +184,15 @@ def _name(name: Any) -> str:
 def last_call(journal: Any, lane: str, before: str | None = None) -> dict[str, Any] | None:
     """The lane's newest call on record other than `before` (the call now open), or None."""
     return next((call for call in journal.calls() if call["lane"] == lane and call["call"] != before), None)
+
+
+def sent_from(journal: Any, name: str) -> str | None:
+    """The lane whose voice last sent to, or started, the chat called `name`; None when none did.
+    shortcut: a chat renamed since is not followed, its message goes to the open lane; follow chat.renamed if that bites."""
+    for deed in journal.deeds():
+        if (deed["tool"] == "chat_send" and (deed["chat"] or "").partition(":")[2] == name) or (deed["tool"] == "chat_new" and deed["args"].get("name") == name):
+            return next((call["lane"] for call in journal.calls() if call["call"] == deed["call"]), None)
+    return None
 
 
 def closing_turns(journal: Any, lane: str, call: dict[str, Any]) -> list[str]:

@@ -4,8 +4,6 @@
 - app_make: the FastAPI app over an Engine; every /api/* route checks the page token.
 - serve: the engine in the foreground on 127.0.0.1 (`citadel serve`), logging redacted to /tmp/citadel/engine.log.
 - log_line: a log line with the key and the page token hidden.
-- carry_on_mark, carry_on_take: how the next engine goes on where this one ended.
-- settings_load: the adapter, model and voice in use.
 """
 
 from __future__ import annotations
@@ -35,71 +33,21 @@ from citadel import adapter as adapters
 from citadel import ear, key, voice, window
 from citadel.app import head as build_commit
 from citadel.journal import Journal
-from citadel.keeper import engine_file, lock, log_file, port, state_dir
+from citadel.keeper import lock, port
 from citadel.lanes import LaneError, Lanes
 from citadel.memory import SECTIONS
 from citadel.quota import Quota
+from citadel.state import PAGE, carry_on_mark, carry_on_take, engine_file, log_file, settings_load, state_dir, write_private
+from citadel.told import Refused, Teller
 
-PAGE = Path(__file__).parent.parent / "page"
 ASK_SECONDS = 180
 CHAT_CACHE_SECONDS = 5
-CARRY_ON = "carry-on"  # the mark an ended engine leaves in the state directory: its page key
 SAMPLE = "Good evening, my friend. I am {voice}, and the citadel is listening."
 NOT_BUILT = """<!doctype html><title>Citadel</title>
 <body style="font-family: sans-serif; padding: 2em">
 <h1>Citadel</h1><p>The view is not built.</p>
 <p>Build it with <code>bun install &amp;&amp; bun run build</code> in <code>page/</code>, or run <code>citadel up</code>.</p>
 </body>"""
-
-
-def carry_on_mark(state: Path, page_key: str) -> None:
-    _write_private(state / CARRY_ON, page_key)
-
-
-def carry_on_take(state: Path) -> str | None:
-    """The page key of the engine that ended ("" when `citadel restart` found none), or None after `citadel stop`; the
-    mark is used once. An engine killed outright left no mark, but its engine.json. With the key the first call carries
-    on the last one, and the open page, its key still good, reloads itself."""
-    mark = state / CARRY_ON
-    try:
-        page_key = mark.read_text(encoding="utf-8").strip()
-        mark.unlink()
-        return page_key
-    except FileNotFoundError:
-        pass
-    try:
-        return json.loads(engine_file(state).read_text(encoding="utf-8"))["key"]
-    except (FileNotFoundError, ValueError, KeyError):
-        return None
-
-
-def settings_load(state: Path) -> dict[str, str]:
-    """settings.json's adapter, model and voice, else CITADEL_ADAPTER, CITADEL_MODEL and CITADEL_VOICE,
-    else the defaults; a model or voice the adapter does not offer gives way to the adapter's default.
-    Raises ValueError for an adapter that is not registered."""
-    try:
-        stored = json.loads((state / "settings.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        stored = {}
-    name = stored.get("adapter") or os.environ.get("CITADEL_ADAPTER") or adapters.DEFAULT
-    found = adapters.load(name)
-    model = stored.get("model") or os.environ.get("CITADEL_MODEL") or found.model
-    voice_name = stored.get("voice") or os.environ.get("CITADEL_VOICE") or found.voice
-    if not found.model_of(model):
-        logger.warning(f"{found.label} offers no model {model!r}; using {found.model}")
-        model = found.model
-    if voice_name not in {v.id for v in found.voices}:
-        logger.warning(f"{found.label} offers no voice {voice_name!r}; using {found.voice}")
-        voice_name = found.voice
-    return {"adapter": name, "model": model, "voice": voice_name}
-
-
-def _write_private(path: Path, text: str) -> None:
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as file:
-        file.write(text)
-    os.replace(tmp, path)
 
 
 def _write_private_bytes(path: Path, data: bytes) -> None:
@@ -134,6 +82,7 @@ class Engine:
         self.watchers: dict[str, str] = {}  # chat → the lane that watched it; shortcut: not kept across restarts, a restart sends answers to the focused lane
         self.chats = chats or chat_door
         self.fleet = fleet or Fleet(self.chats, self.journal, self.ledger)
+        self.teller = Teller(self)
         self.links = links or Links(self.chats, self.fleet, self.journal)
         mark = carry_on_take(state)
         self.token = token or mark or secrets.token_urlsafe(24)
@@ -157,8 +106,9 @@ class Engine:
         dead = self.ledger.state.get("call")
         if dead:  # the engine before this one died with a call open: it ended then
             self.journal.append("call.end", call=dead, reason="engine died")
-        _write_private(engine_file(self.state), json.dumps({"pid": os.getpid(), "port": self.port, "key": self.token, "commit": build_commit(Path(citadel.__file__).parents[1])}))
+        write_private(engine_file(self.state), json.dumps({"pid": os.getpid(), "port": self.port, "key": self.token, "commit": build_commit(Path(citadel.__file__).parents[1])}))
         self._unsubscribe = self.journal.subscribe(self._on_event)
+        self.teller.start()
         self._fleet_task = asyncio.ensure_future(self.fleet.run())
         self._links_task = asyncio.ensure_future(self.links.run())
         if self.word:
@@ -168,6 +118,7 @@ class Engine:
         for call in (self.call, self.asleep):
             if call:
                 await call.close("engine stop")
+        await self.teller.stop()
         for task in (self._fleet_task, self._links_task):
             if task:
                 task.cancel()
@@ -205,11 +156,10 @@ class Engine:
                 self.watchers[now] = self.watchers.pop(old)
         elif kind == "watch" and event["on"]:
             self.watchers[event["chat"]] = self.call.lane if self.call else self.lanes.focused
-        elif kind == "chat.answered" and event["watched"]:
-            lane = self.watchers.get(event["chat"], self.lanes.focused)
-            self._news(lane, f"{event['chat'].partition(':')[2]} answered: {event['head']}")
-        elif kind == "chat.told":
-            self._news(self.lanes.focused, f"{event['sender']} says: {event['text']}")
+        elif kind == "chat.answered":
+            name = event["chat"].partition(":")[2]
+            if not self.teller.told_since_answer(name) and event["watched"]:  # what it told him itself is never said twice
+                self._news(self.watchers.get(event["chat"], self.lanes.focused), f"{name} answered: {event['head']}")
 
     # -- lanes ----------------------------------------------------------------------------------------
 
@@ -218,7 +168,11 @@ class Engine:
         return sum(len(frontier[section]) for section in SECTIONS)
 
     def _news(self, lane: str, text: str) -> None:
-        """News for a lane: told to the open call when it is on that lane and not silenced, else kept in the lane's waiting list."""
+        """News for a lane: told to the open call when it is on that lane and not silenced, else kept in the lane's waiting list.
+        A chat's message the voice holds is said to its end first: news would cut it off."""
+        if self.teller.now:
+            self.teller.after.append(lambda: self._news(lane, text))
+            return
         if self.call and not self.call.closed and self.call.lane == lane and not self.call.quiet:
             self._spawn(self.call.tell(text))
         else:
@@ -350,7 +304,7 @@ class Engine:
         self.settings.update({k: v for k, v in (("model", model), ("voice", voice_name)) if v})
         if self.asleep:  # its line is built for the settings before: the page opens another
             await self.asleep.close("settings")
-        _write_private(self.state / "settings.json", json.dumps(self.settings))
+        write_private(self.state / "settings.json", json.dumps(self.settings))
         # an open call keeps spending its own model's limit until it ends
         self.quota.use(self.adapter, self.call.model if self.call and self.call.adapter is self.adapter else self.settings["model"])
         return later
@@ -572,9 +526,25 @@ def app_make(engine: Engine) -> FastAPI:
 
     @app.post("/api/tell", dependencies=api)
     async def tell(request: Request) -> dict[str, Any]:
+        """A chat's message for him: `id` names one already written down, `text` is written down here."""
         found = await body(request)
-        event = engine.journal.append("chat.told", sender=str(found.get("sender") or "shell"), text=text_of(found))
-        return {"seq": event["seq"], "told": engine.call is not None}
+        message = found.get("id")
+        if message is None:
+            try:
+                message = engine.teller.store.keep(text_of(found), str(found.get("sender") or "shell"))
+            except Refused as error:
+                raise HTTPException(400, str(error)) from None
+        return told_view(str(message))
+
+    @app.get("/api/tell/{message}", dependencies=api)
+    async def told(message: str) -> dict[str, Any]:
+        return told_view(message)
+
+    def told_view(message: str) -> dict[str, Any]:
+        found = engine.teller.view(message)
+        if found is None:
+            raise HTTPException(404, f"no message {message!r}")
+        return found
 
     @app.post("/api/point", dependencies=api)
     async def point(request: Request) -> dict[str, Any]:

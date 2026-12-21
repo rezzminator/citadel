@@ -1,4 +1,6 @@
 #!/bin/sh
 # Citadel's launcher: the `citadel` command from this repository's uv project.
 repo=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+PATH=$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin # a chat on another machine runs this over ssh, whose PATH holds no uv
+if [ "$1" = mcp ]; then exec uv run --project "$repo" python -m citadel.mcp; fi # without the engine's imports: one runs beside each chat
 exec uv run --project "$repo" python -m citadel.cli "$@"

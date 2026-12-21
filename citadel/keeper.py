@@ -3,7 +3,7 @@
 - keep: the loop (`python -m citadel.keeper`): starts what ended, waits longer after each quick death, honours a stop.
 - kept, wish, wish_write, why_down: whether a keeper runs and what it says; what the owner asked for last; why no engine answers.
 - engine_found, lock: the engine that runs now; the one-holder files that keep two engines or two reload loops apart.
-- state_dir, log_file, engine_file: where the state lives. Failed: what every verb raises.
+- port: where the engine listens. Failed: what every verb raises.
 
 Only the standard library: broken code elsewhere in the package must not stop the one process that can say so.
 """
@@ -24,6 +24,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import IO, Any
 
+from citadel.state import engine_file, log_file, state_dir
+
 LOOK = 0.3  # seconds between looks
 STEADY = 60  # seconds a process must have lived for its end to be no failed start
 WAIT_MOST = 60  # seconds between tries at the most
@@ -36,22 +38,8 @@ class Failed(Exception):
     `python -m citadel.cli` loads cli.py twice, and a class of its own there would be two."""
 
 
-def state_dir() -> Path:
-    base = os.environ.get("CITADEL_STATE") or Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state") / "citadel"
-    return Path(base).expanduser()
-
-
-def log_file() -> Path:
-    """engine.log lives in /tmp/citadel (CITADEL_LOG_DIR overrides), so it is found at once when a call breaks."""
-    return Path(os.environ.get("CITADEL_LOG_DIR") or "/tmp/citadel") / "engine.log"
-
-
 def port() -> int:
     return int(os.environ.get("CITADEL_PORT", "4711"))
-
-
-def engine_file(state: Path) -> Path:
-    return state / "engine.json"
 
 
 def engine_found(state: Path) -> dict[str, Any] | None:

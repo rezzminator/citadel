@@ -263,10 +263,12 @@ def test_settings_naming_an_adapter_that_does_not_load_are_refused_with_its_erro
 
 
 def test_the_restart_mark_is_taken_once(tmp_path):
-    from citadel.server import carry_on_mark, carry_on_take
+    from citadel.state import carry_on_mark, carry_on_take
 
     carry_on_mark(tmp_path, "the-page-key")
     assert (carry_on_take(tmp_path), carry_on_take(tmp_path)) == ("the-page-key", None)
+    (tmp_path / "engine.json").write_text('{"key": "a-killed-engines-key"}')  # killed outright: no mark
+    assert carry_on_take(tmp_path) == "a-killed-engines-key"
 
 
 def poll(condition, what, seconds=5.0):

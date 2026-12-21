@@ -48,6 +48,9 @@ def link(sender, to, count, ago, text, kind="call"):
             [link("mac:alpha", "mac:beta", 1, 8, "x"), link("mac:alpha", "mac:beta", 1, 9, "go", "spawn")], {"shop": 2, "site": 2}, 0, id="a start is its own link"),
         pytest.param([said(9, "alpha", "delta", "x"), said(8, "gone", "beta", "x"), said(7, "", "beta", "typed by hand")], [], [], {}, 3,
             id="an unlisted sender or receiver, another machine's bare name and an unsigned message are unplaced"),
+        pytest.param([said(9, "citadel tell", "beta", "x", session="Citadel"), said(8, "", "beta", "y", session="Citadel"), said(7, "alpha", "beta", "z", session="Citadel")], [],
+            [link("mac:alpha", "mac:beta", 1, 7, "z"), link("citadel", "mac:beta", 2, 8, "y")], {"shop": 1, "site": 3}, 0,
+            id="a row Citadel stated as its own is Citadel's even with no send of it on record"),
         *[
             pytest.param([said(120, sender, "beta", AROUND)], [sent(0, "mac:beta", "Fix it.")],
                 [link("citadel", "mac:beta", 1, 120, "Fix it.")], {"site": 1}, 0, id=f"Citadel's send and its row are one message, the row's sender {sender!r}")

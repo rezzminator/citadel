@@ -193,3 +193,10 @@ def test_the_agent_runs_the_checkout_it_was_installed_from_and_holds_no_key(monk
         "StandardOutPath": "/state/keeper.log",
         "StandardErrorPath": "/state/keeper.log",
     }
+
+
+def test_the_keeper_loads_nothing_that_broken_code_could_stop():
+    done = subprocess.run([sys.executable, "-c", "import sys, citadel.keeper; print(*sys.modules)"], capture_output=True, text=True, check=True)
+    loaded = done.stdout.split()
+    ours = sorted(name for name in loaded if name.split(".")[0] == "citadel")
+    assert (ours, "loguru" in loaded) == (["citadel", "citadel.keeper", "citadel.state"], False)
