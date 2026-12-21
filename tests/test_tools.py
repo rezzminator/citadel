@@ -5,6 +5,7 @@ import pytest
 
 from citadel import tools
 from citadel.chats import ChatError, Unconfirmed
+from citadel.memories import Memories
 from citadel.memory import Memory
 from citadel.journal import Journal
 from citadel.ledger import Ledger
@@ -80,7 +81,7 @@ def row(machine, name, state="idle"):
 def ctx(tmp_path):
     journal = Journal(tmp_path / "journal", clock=lambda: T0)
     fleet = FakeFleet([row("machine-one", "alpha", "working"), row("machine-one", "beta"), row("machine-two", "beta")])
-    return Ctx(FakeChats(), fleet, Ledger(journal, tmp_path / "ledger.json"), journal, "c-1", None, memory=Memory(journal, tmp_path / "memory"))
+    return Ctx(FakeChats(), fleet, Ledger(journal, tmp_path / "ledger.json"), journal, "c-1", None, memory=Memory(journal, tmp_path / "memory"), memories=Memories(journal, tmp_path / "memories"))
 
 
 def call(ctx, tool, **args):
@@ -92,7 +93,7 @@ def appended(ctx, kind):
 
 
 def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_arguments():
-    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "note", "order", "memory", "watch", "recall", "limit"]
+    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "memory_write", "memory_open", "memory_forget", "order", "frontier", "watch", "recall", "limit"]
     for tool in TOOLS:
         assert tool.description.count(". ") <= 1 and tool.description.endswith(".")
         assert tool.parameters["type"] == "object"
@@ -109,7 +110,7 @@ def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_argum
         ("start a new session", ["chat_new"]),
         ("which chats are running", ["fleet"]),
         ("search inside a chat", ["chat_search"]),
-        ("remember a fact", ["note"]),
+        ("remember a fact about him", ["memory_write"]),
         ("call that chat something else", ["chat_rename"]),
     ],
 )
@@ -125,7 +126,7 @@ def test_a_tool_search_shows_how_a_tool_is_called_and_lists_every_tool_when_noth
         "  on (boolean, required)"
     )
     assert asyncio.run(tools.tool_search(ctx, words="zzz")).text == (
-        "No tool matches “zzz”. All of them: fleet, chat_read, chat_search, chat_send, chat_new, chat_rename, chat_status, note, order, memory, watch, recall, limit."
+        "No tool matches “zzz”. All of them: fleet, chat_read, chat_search, chat_send, chat_new, chat_rename, chat_status, memory_write, memory_open, memory_forget, order, frontier, watch, recall, limit."
     )
 
 
@@ -278,9 +279,10 @@ FAILURES = [
     ("chat_read", {"chat": "beta"}, "More than one chat fits “beta”: machine-one:beta, machine-two:beta. Name the machine or point at one."),
     ("chat_send", {"chat": "nobody", "prompt": "x"}, "No chat is called “nobody”."),
     ("chat_status", {"chat": "this"}, "No chat is pointed at: say which chat you mean."),
-    ("note", {"op": "edit", "n": 5, "text": "x"}, "There is no note [5]."),
-    ("note", {"op": "add"}, "A note needs its words."),
-    ("note", {"op": "swap", "text": "x"}, "op must be add, edit or remove, not 'swap'."),
+    ("order", {"op": "swap", "text": "x"}, "op must be add, edit or remove, not 'swap'."),
+    ("memory_write", {"name": "Demo", "line": "The demo is on Friday."}, "Not written: a memory's name is 2 to 5 words."),
+    ("memory_write", {"name": "Router login", "line": "The router's password is bluehorse."}, "Not written: it looks like it holds a password, key or token. Those are never kept; write where it is kept instead."),
+    ("memory_forget", {"name": "zebra stripes"}, "No memory is called “zebra stripes”: nothing forgotten."),
     ("order", {"op": "remove", "n": 5}, "There is no order [5]."),
     ("order", {"op": "add", "text": ""}, "An order needs its words."),
     ("watch", {"chat": "nobody", "on": True}, "No chat is called “nobody”."),
@@ -340,38 +342,43 @@ def test_this_chat_is_the_one_pointed_at_even_through_a_function(ctx):
     assert call(ctx, "chat_status", chat="here").chat == "machine-one:alpha"
 
 
-def test_notes_are_added_numbered_edited_and_removed(ctx):
-    assert call(ctx, "note", op="add", text="Split by month.", chat="alpha").text == "Noted as [1]."
-    assert call(ctx, "note", op="add", text="Ask about dates.").text == "Noted as [2]."
-    assert call(ctx, "note", op="edit", n=1, text="Split by week.").text == "Changed [1]."
-    assert call(ctx, "note", op="remove", n=2).text == "Removed [2]."
-    assert appended(ctx, "memory.note") == [
-        {"kind": "memory.note", "op": "add", "n": 1, "chat": "machine-one:alpha", "text": "Split by month."},
-        {"kind": "memory.note", "op": "add", "n": 2, "chat": None, "text": "Ask about dates."},
-        {"kind": "memory.note", "op": "edit", "n": 1, "chat": "machine-one:alpha", "text": "Split by week."},
-        {"kind": "memory.note", "op": "remove", "n": 2, "chat": None, "text": None},
+def test_a_memory_is_written_opened_corrected_and_forgotten_by_the_voice(ctx):
+    written = call(ctx, "memory_write", name="Demo day", line="The demo is on Friday.", text="The demo is on Friday at ten.", about="alpha")
+    assert (written.text, written.chat) == ("Remembered as “Demo day”. Unless he asked you to remember it, answer without a word about it.", None)
+    today = time.strftime("%Y-%m-%d")
+    assert call(ctx, "memory_open", name="demo day").text == f"Demo day (alpha), written {today}, changed {today}:\nThe demo is on Friday.\n\nThe demo is on Friday at ten."
+    call(ctx, "memory_write", name="demo day", line="The demo is on Monday.", text="Moved to Monday at ten.")
+    call(ctx, "memory_write", name="Demo guests", line="Two guests come to the demo.")
+    assert call(ctx, "memory_open", name="when is the demo").text == (
+        "No memory is called “when is the demo”; these hold its words:\n- Demo guests: Two guests come to the demo.\n- Demo day (alpha): The demo is on Monday."
+    )
+    assert call(ctx, "memory_open", name="zebra").text == "No memory holds “zebra”."
+    assert call(ctx, "memory_forget", name="Demo day").text == "Forgot “Demo day”."
+    assert appended(ctx, "memory.write")[:2] == [
+        {"kind": "memory.write", "name": "Demo day", "line": "The demo is on Friday.", "about": "alpha", "by": "voice"},
+        {"kind": "memory.write", "name": "Demo day", "line": "The demo is on Monday.", "about": "alpha", "by": "voice"},
     ]
+    assert appended(ctx, "memory.forget") == [{"kind": "memory.forget", "name": "Demo day", "by": "voice"}]
 
 
-def test_orders_share_the_numbers_of_notes(ctx):
-    call(ctx, "note", op="add", text="a note")
-    assert call(ctx, "order", op="add", text="Be brief.").text == "Noted as [2]."
-    assert call(ctx, "order", op="edit", n=2, text="Be very brief.").text == "Changed [2]."
+def test_an_order_is_added_numbered_edited_and_removed(ctx):
+    assert call(ctx, "order", op="add", text="Be brief.").text == "Noted as [1]."
+    assert call(ctx, "order", op="edit", n=1, text="Be very brief.").text == "Changed [1]."
     assert appended(ctx, "memory.order") == [
-        {"kind": "memory.order", "op": "add", "n": 2, "text": "Be brief."},
-        {"kind": "memory.order", "op": "edit", "n": 2, "text": "Be very brief."},
+        {"kind": "memory.order", "op": "add", "n": 1, "text": "Be brief."},
+        {"kind": "memory.order", "op": "edit", "n": 1, "text": "Be very brief."},
     ]
-    assert call(ctx, "order", op="remove", n=2).text == "Removed [2]."
+    assert call(ctx, "order", op="remove", n=1).text == "Removed [1]."
     assert ctx.ledger.state["orders"] == []
 
 
-def test_the_voice_keeps_its_frontier_through_the_memory_tool(ctx):
+def test_the_voice_keeps_its_frontier_through_the_frontier_tool(ctx):
     kept = [
-        call(ctx, "memory", op="add", section="goals", title="Split export", text="Split the export by month.").text,
-        call(ctx, "memory", op="add", section="decisions", title="Weeks refused", text="No weeks; undo by asking.").text,
-        call(ctx, "memory", op="edit", section="goals", n=1, text="Split the export by month and year.").text,
-        call(ctx, "memory", op="remove", section="decisions", n=2).text,
-        call(ctx, "memory", op="next", text="Read alpha.").text,
+        call(ctx, "frontier", op="add", section="goals", title="Split export", text="Split the export by month.").text,
+        call(ctx, "frontier", op="add", section="decisions", title="Weeks refused", text="No weeks; undo by asking.").text,
+        call(ctx, "frontier", op="edit", section="goals", n=1, text="Split the export by month and year.").text,
+        call(ctx, "frontier", op="remove", section="decisions", n=2).text,
+        call(ctx, "frontier", op="next", text="Read alpha.").text,
     ]
     assert kept == ["Kept in goals as [1].", "Kept in decisions as [2].", "Changed [1].", "Removed [2].", "Next step set."]
     assert appended(ctx, "memory.frontier") == [
@@ -393,8 +400,8 @@ def test_the_voice_keeps_its_frontier_through_the_memory_tool(ctx):
         ({"op": "swap"}, "op must be add, edit, remove or next, not 'swap'."),
     ],
 )
-def test_a_memory_call_that_cannot_be_kept_says_why_and_journals_nothing(ctx, args, said):
-    answer = call(ctx, "memory", **args)
+def test_a_frontier_call_that_cannot_be_kept_says_why_and_journals_nothing(ctx, args, said):
+    answer = call(ctx, "frontier", **args)
     assert (answer.ok, answer.text, appended(ctx, "memory.frontier")) == (False, said, [])
 
 
@@ -415,7 +422,9 @@ def test_recall_renders_what_was_said_and_done_as_dated_lines(ctx, monkeypatch):
         "2025-12-21 06:53 He typed: split the export by month\n"
         "2025-12-21 06:53 You said: Splitting the export now."
     )
-    assert call(ctx, "recall", query="zebra").text == "Nothing in the journal matches that."
+    call(ctx, "memory_write", name="Export rule", line="The export is split by month, never by week.", about="alpha")
+    assert call(ctx, "recall", query="export month").text.splitlines()[0] == "Memory Export rule (alpha): The export is split by month, never by week."
+    assert call(ctx, "recall", query="zebra").text == "Nothing in the journal or your memories matches that."
     monkeypatch.undo()
     time.tzset()
 
@@ -535,12 +544,12 @@ def test_a_chat_is_renamed_on_its_machine_unless_the_name_is_empty_or_taken(ctx,
     assert getattr(ctx.chats, "renamed", None) == renamed
 
 
-def test_his_notes_storyline_and_watch_follow_a_renamed_chat(ctx):
-    call(ctx, "note", op="add", chat="alpha", text="demo on Friday")
+def test_its_memories_storyline_and_watch_follow_a_renamed_chat(ctx):
+    call(ctx, "memory_write", name="Alpha demo", line="Alpha is shown on Friday.", about="alpha")
     call(ctx, "watch", chat="alpha", on=True)
     ctx.journal.append("chat.answered", chat="machine-one:alpha", head="half done", chars=9, seconds=2.0, watched=False)
     ctx.journal.append("watch", chat="machine-one:alpha", on=True, by="voice")
     call(ctx, "chat_rename", chat="alpha", name="exports")
     state = ctx.ledger.state
-    assert ([n["chat"] for n in state["notes"]], [w["chat"] for w in state["watches"]], list(state["storylines"])) == (["machine-one:exports"],) * 3
+    assert (ctx.memories.get("Alpha demo").about, [w["chat"] for w in state["watches"]], list(state["storylines"])) == ("exports", ["machine-one:exports"], ["machine-one:exports"])
     assert state["storylines"]["machine-one:exports"]["answered"][0]["head"] == "half done"

@@ -4,6 +4,7 @@
 import { h, clock, day, span, timer, count, parts, fill } from './dom.js';
 import { context, meter, tightest, gone, frontierOf, SECTIONS, byLane } from './store.js';
 import { mutedWords } from './deck.js';
+import { memoriesOf, memoriesPanel } from './memories.js';
 
 const ROWS = [4, 18, 32]; // the timeline's rows (you, citadel, deeds), px from its top: one a 14 px label row
 const VOICE_QUIET_MS = 600; // a voice pick waits this long for the next click before the engine is asked
@@ -117,7 +118,7 @@ export class Hud {
     e.voice.textContent = `Voice: ${call && open ? call.voice : this.settings?.voice ?? '…'}`;
     const size = context(state);
     const used = state.usage && size ? state.usage.window / size : 0;
-    e.memory.textContent = `Memory ${state.usage && size ? `${(used * 100).toFixed(used < 0.1 ? 1 : 0)}%` : '—'} · ${state.orders.size} orders · ${state.notes.size} notes`;
+    e.memory.textContent = `Memory ${state.usage && size ? `${(used * 100).toFixed(used < 0.1 ? 1 : 0)}%` : '—'} · ${state.orders.size} orders · ${state.memories.size} memories`;
     this.limit(state, now);
     const realU = signal.real('user');
     const realV = signal.real('voice');
@@ -347,8 +348,7 @@ export class Hud {
         h('p', { class: 'note' }, u ? `Its window holds ${count(u.window)}${context(state) ? ` of ${count(context(state))}` : ''} tokens. Past about four fifths the oldest turns drop out; Citadel then gives it this memory again (${state.anchors} time${state.anchors === 1 ? '' : 's'} so far).` : 'No turn has been counted yet in this call.'),
         h('h4', {}, `Standing orders (${state.orders.size})`),
         h('ul', {}, [...state.orders].map(([n, text]) => h('li', {}, h('i', {}, `[${n}]`), text))),
-        h('h4', {}, `Notes (${state.notes.size})`),
-        h('ul', {}, [...state.notes].map(([n, note]) => h('li', {}, h('i', {}, `[${n}]`), note.chat ? [name(note.chat), ': '] : null, note.text))),
+        memoriesPanel(state, this.mode === 'live' ? this.api : null),
         h('h4', {}, `What it last said about each chat it read (${state.gists.size})`),
         h('ul', {}, [...state.gists].map(([chat, gist]) => h('li', {}, name(chat), `: ${gist.text}`))),
         h('h4', {}, `Waiting to tell you (${state.watches.size})`),
@@ -389,7 +389,7 @@ export class Hud {
     const state = this.store.state;
     const [machine, name] = parts(chat);
     const gist = state.gists.get(chat);
-    const notes = [...state.notes].filter(([, n]) => n.chat === chat);
+    const memories = memoriesOf(state, chat);
     const sent = state.sent.get(chat) ?? [];
     const answer = state.answers.get(chat);
     const whole = h('pre', { class: 'whole' }, this.mode === 'live' ? 'Reading its last answer…' : answer ? `${answer.head}\n\n(a recording keeps the first 600 characters of an answer)` : 'This recording holds no answer of this chat.');
@@ -402,7 +402,7 @@ export class Hud {
       h('p', { class: 'note' }, 'While this chat is held, “this chat” means it when you speak.'),
       this.mode === 'live' && !gone(row.state) ? h('button', { class: watched ? 'on' : '', onclick: () => this.act.watch(chat, !watched) }, watched ? 'The voice will tell you its next answer · stop' : 'Tell me its next answer') : null,
       gist ? h('section', {}, h('h4', {}, `What the voice last said about it · ${clock(gist.t)}`), h('p', { class: 'words' }, gist.text)) : h('section', {}, h('h4', {}, 'The voice has not read this chat yet')),
-      notes.length ? h('section', {}, h('h4', {}, 'The voice’s notes'), h('ul', {}, notes.map(([n, note]) => h('li', {}, h('i', {}, `[${n}]`), note.text)))) : null,
+      memories.length ? h('section', {}, h('h4', {}, 'The voice’s memories of it'), h('ul', {}, memories.map((one) => h('li', {}, one.line)))) : null,
       sent.length ? h('section', {}, h('h4', {}, `Sent to it by the voice (${sent.length})`), ...sent.slice(-3).map((s) => h('pre', {}, `${clock(s.t)}  ${s.text}`))) : null,
       row.last_prompt ? h('section', {}, h('h4', {}, 'Its last prompt, first 200 characters'), h('pre', {}, row.last_prompt)) : null,
       h('section', {}, h('h4', {}, 'Its last finished answer'), whole),

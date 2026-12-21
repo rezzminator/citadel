@@ -7,7 +7,11 @@
 - key.py      the API key: loaded once, redacted everywhere
 - chats.py    the chat door: the only code that runs the chat layer
 - fleet.py    the fleet watcher: listings become fleet events, a finished answer becomes chat.answered
-- ledger.py   memory: standing orders, storylines, notes, watches, and the wake a call starts from
+- ledger.py   memory: standing orders, storylines, watches, and the wake a call starts from
+- memory.py   the frontier: each lane's own memory of its conversation
+- memories.py the memories: what the voice knows beyond one conversation, a file each, shared by every lane
+- compaction.py a lane's frontier brought up to date by a text model, and the wake a session starts from
+- remember.py the memories the voice missed, written by a text model beside each compaction
 - tools.py    the tools the voice holds
 - lanes.py    the tabs: separate conversations, the focused one, mute, each lane's handle and waiting news
 - voice.py    one call: the voice pipeline, and its frames turned into events
