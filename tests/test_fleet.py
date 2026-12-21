@@ -307,3 +307,11 @@ def test_a_change_of_crosschats_database_lists_at_once(chats, journal, watcher, 
             run.cancel()
 
     asyncio.run(scenario())
+
+
+def test_a_call_before_the_first_listing_waits_for_one_and_never_lists_twice(watcher, chats):
+    chats.listings = [([chat("machine-one", "alpha")], []), ([chat("machine-one", "alpha"), chat("machine-one", "beta")], [])]
+    asyncio.run(watcher.listed())
+    assert sorted(watcher.rows()) == ["machine-one:alpha"]
+    asyncio.run(watcher.listed())
+    assert sorted(watcher.rows()) == ["machine-one:alpha"]

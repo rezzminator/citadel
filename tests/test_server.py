@@ -16,6 +16,9 @@ class FakeFleet:
     def snapshot(self):
         pass
 
+    async def listed(self):
+        pass
+
     async def run(self):
         await asyncio.Event().wait()
 
@@ -29,7 +32,7 @@ class FakeFleet:
 class FakeLedger:
     state = {"orders": [], "notes": [], "storylines": {}, "watches": [], "last_turns": []}
 
-    def wake(self, rows, budget, history=True):
+    def wake(self, rows, budget, history=True, closing=False):
         return "The fleet is quiet."
 
 
@@ -223,3 +226,10 @@ def test_settings_naming_an_adapter_that_does_not_load_are_refused_with_its_erro
         "the voice adapter 'broken' failed to load: module 'fake_adapter' has no attribute 'Nobody'",
     )
     assert engine.settings["adapter"] == "fake"
+
+
+def test_the_restart_mark_is_taken_once(tmp_path):
+    from citadel.server import CARRY_ON, carry_on_take
+
+    (tmp_path / CARRY_ON).touch()
+    assert (carry_on_take(tmp_path), carry_on_take(tmp_path)) == (True, False)

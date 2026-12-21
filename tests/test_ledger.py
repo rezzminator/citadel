@@ -370,3 +370,22 @@ machine-one
 machine-two (could not be listed: timed out)
 Waiting on an answer he asked to hear: beta (since 06:56)
 Answered while no call was open: alpha (1 answer)""", text
+
+
+def test_a_wake_after_a_restart_carries_on_only_the_last_calls_closing_turns(journal, ledger, clock):
+    tell_a_story(journal, clock)
+    now = T0 + 400
+    text = ledger.wake(fleet_rows(now), 10_000, now=now, history=False, closing=True)
+    assert text == """CITADEL WAKE, Sunday 2025-12-21 07:00
+Standing orders, his words, binding:
+[1] Answer in one or two short sentences.
+[2] Say names first.
+The fleet now (2 chats on 2 machines):
+machine-one
+  alpha · working 4 min
+  beta · idle 2 h
+machine-two (could not be listed: timed out)
+Waiting on an answer he asked to hear: beta (since 06:56)
+Answered while no call was open: alpha (1 answer)
+The last call's closing turns, verbatim:
+You: Alpha finished the export and waits.""", text

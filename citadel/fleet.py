@@ -53,6 +53,15 @@ class Fleet:
     def failures(self) -> list[dict[str, str]]:
         return [{"machine": machine, "error": error} for machine, error in self._faults.items()]
 
+    async def listed(self) -> None:
+        """Lists once if no listing has come in yet: a call opened right after the engine starts sees the fleet."""
+        if self._started:
+            return
+        try:
+            await self.refresh()
+        except ChatError:
+            pass  # journaled once by refresh; the wake says the fleet could not be listed
+
     def snapshot(self) -> None:
         self._last_snapshot = self._clock()
         self.journal.append("fleet.snapshot", chats=list(self.rows().values()), failures=self.failures())

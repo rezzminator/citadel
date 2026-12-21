@@ -341,7 +341,8 @@ class Call:
 
     def _wake(self) -> str:
         rows = list(self.engine.fleet.rows().values())
-        return TOLD + self.engine.ledger.wake(rows, env_int("CITADEL_WAKE_CHARS", 24000), history=history_on())
+        closing, self.engine.carry_on = self.engine.carry_on, False  # only the first call after `citadel restart`
+        return TOLD + self.engine.ledger.wake(rows, env_int("CITADEL_WAKE_CHARS", 24000), history=history_on(), closing=closing)
 
     def _tools(self) -> ToolsSchema:
         from citadel import tools
@@ -444,6 +445,7 @@ class Call:
 
     async def _start(self, connection: Any) -> None:
         e, journal = self.engine, self.engine.journal
+        await e.fleet.listed()
         e.fleet.snapshot()
         wake = self._wake()
         self.llm = self.adapter.service(

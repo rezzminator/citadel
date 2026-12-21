@@ -246,9 +246,10 @@ class Ledger:
                     lines.append(f"  {row['name']} · {row['state']} {ago(now - row['since'])}" + (f" · {said}" if history else ""))
         return lines
 
-    def wake(self, rows: Any, budget_chars: int, now: float | None = None, history: bool = True) -> str:
+    def wake(self, rows: Any, budget_chars: int, now: float | None = None, history: bool = True, closing: bool = False) -> str:
         """The text the voice starts from; each section is cut from the bottom up to fit the budget. Without
-        `history` it holds no past call: no storylines, no closing turns, nothing the voice said before."""
+        `history` it holds no past call: no storylines, no closing turns, nothing the voice said before;
+        `closing` adds back only the last call's closing turns, so a call after a restart carries on that conversation."""
         now = time.time() if now is None else now
         with self._lock:
             state = copy.deepcopy(self.state)
@@ -271,10 +272,10 @@ class Ledger:
         ]
         label = "Answered while no call was open:"
         sections.append(([], [label + " " + ", ".join(heard)] if heard else [], label))
-        if history:
+        if history or closing:
             turns = [f"{'He' if t['who'] == 'owner' else 'You'}: {t['text']}" for t in state["last_turns"]]
             sections.append((["The last call's closing turns, verbatim:"], turns, ""))
-        return _fit(sections, budget_chars, oldest_first={len(sections) - 1} if history else set())
+        return _fit(sections, budget_chars, oldest_first={len(sections) - 1} if history or closing else set())
 
     @staticmethod
     def _storylines(state: dict[str, Any]) -> list[str]:

@@ -35,6 +35,7 @@ from citadel.quota import Quota
 PAGE = Path(__file__).parent.parent / "page"
 ASK_SECONDS = 180
 CHAT_CACHE_SECONDS = 5
+CARRY_ON = "carry-on"  # the mark `citadel restart` leaves in the state directory
 SAMPLE = "Good evening, my friend. I am {voice}, and the citadel is listening."
 NOT_BUILT = """<!doctype html><title>Citadel</title>
 <body style="font-family: sans-serif; padding: 2em">
@@ -50,6 +51,16 @@ def state_dir() -> Path:
 
 def engine_file(state: Path) -> Path:
     return state / "engine.json"
+
+
+def carry_on_take(state: Path) -> bool:
+    """Whether `citadel restart` asked this engine's first call to carry on the last call; the mark is used once."""
+    mark = state / CARRY_ON
+    try:
+        mark.unlink()
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def settings_load(state: Path) -> dict[str, str]:
@@ -107,6 +118,7 @@ class Engine:
         self.chats = chats or chat_door
         self.fleet = fleet or Fleet(self.chats, self.journal, self.ledger)
         self.token = token or secrets.token_urlsafe(24)
+        self.carry_on = carry_on_take(state)
         self.pointed: str | None = None
         self.call: voice.Call | None = None
         self._opening = asyncio.Lock()

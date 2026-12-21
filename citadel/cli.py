@@ -23,7 +23,7 @@ from typing import Any
 from citadel import adapter as adapters
 from citadel import key
 from citadel.quota import words
-from citadel.server import PAGE, engine_file, serve, settings_load, state_dir
+from citadel.server import CARRY_ON, PAGE, engine_file, serve, settings_load, state_dir
 
 START_SECONDS = 30
 STOP_SECONDS = 15
@@ -89,11 +89,37 @@ def page_open(url: str) -> None:
         webbrowser.open(url)
 
 
+# Every Brave window whose title starts with the page's title "Citadel"; their pages hold a dead engine's key.
+# shortcut: matched by title, so a Brave tab titled "Citadel…" by another site closes too; match the page URL if that bites.
+PAGE_CLOSE = """tell application "System Events"
+    set closed to 0
+    repeat with proc in (every process whose name starts with "Brave")
+        repeat while closed < 20 and (exists (first window of proc whose name starts with "Citadel"))
+            click (first button of (first window of proc whose name starts with "Citadel") whose subrole is "AXCloseButton")
+            set closed to closed + 1
+            delay 0.2
+        end repeat
+    end repeat
+    return closed
+end tell"""
+
+
+def page_close() -> None:
+    """Closes the pages of an engine that is gone: on macOS through System Events; elsewhere each page closes itself
+    once the new engine refuses its key."""
+    if sys.platform != "darwin":
+        return
+    done = subprocess.run(["osascript", "-e", PAGE_CLOSE], capture_output=True, text=True)
+    if done.returncode != 0:
+        print(f"the old Citadel windows could not be closed ({done.stderr.strip()}); close them by hand", file=sys.stderr)
+
+
 def up(state: Path) -> None:
     found = engine_found(state)
     if not found:
         key.load(state, adapters.load(settings_load(state)["adapter"]))  # a missing key is said here, not in a background log
         page_build()
+        page_close()  # a new engine: every open page holds the old key
         child = subprocess.Popen(
             [sys.executable, "-m", "citadel.cli", "serve"],
             stdin=subprocess.DEVNULL,
@@ -117,6 +143,14 @@ def up(state: Path) -> None:
             time.sleep(0.3)
     page_open(f"http://127.0.0.1:{found['port']}/#k={found['key']}")
     print(f"Citadel is up: pid {found['pid']}, port {found['port']}")
+
+
+def restart(state: Path) -> None:
+    """The development restart: the engine's first call carries on the last call's conversation, and the old page,
+    refused by the new engine's key, closes itself."""
+    stop(state)
+    (state / CARRY_ON).touch()
+    up(state)
 
 
 def stop(state: Path) -> None:
@@ -245,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         ("hangup", "close the open call"),
         ("status", "engine, call and fleet counts"),
         ("stop", "stop the engine"),
+        ("restart", "stop, start again and open a fresh page: the old page closes itself and the new call carries on the last one"),
         ("log", "follow the journal"),
         ("check", "the tools, the key, the chat layer and one session of the voice model"),
     ):
@@ -277,6 +312,8 @@ def main(argv: list[str] | None = None) -> int:
             status(state)
         elif verb == "stop":
             stop(state)
+        elif verb == "restart":
+            restart(state)
         elif verb == "log":
             follow(state)
         elif verb == "check":

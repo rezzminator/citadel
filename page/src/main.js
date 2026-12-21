@@ -194,7 +194,11 @@ async function start() {
     }
     live(store, api, (word, detail) => {
       hud.conn = { word, detail };
-      if (word === 'refused') hud.banner('The engine refused this page’s key: it was restarted since. Run `citadel` again to open a fresh page.');
+      if (word === 'refused') {
+        // A restart opened a fresh page with the new key: this one closes itself (a window the browser will not let close keeps the banner).
+        window.close();
+        hud.banner('The engine refused this page’s key: it was restarted since. Run `citadel` again to open a fresh page.');
+      }
       else if (word === 'down') hud.banner('The engine is not answering. Start it with `citadel`; this page reconnects by itself.');
       else if (word === 'live') {
         hud.banner(null);
