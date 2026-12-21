@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hmac
 import json
 import logging
 import os
 import re
 import secrets
+import socket
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -30,10 +33,11 @@ from citadel import adapter as adapters
 from citadel import ear, key, voice, window
 from citadel.app import head as build_commit
 from citadel.journal import Journal
+from citadel.keeper import lock, port
 from citadel.lanes import LaneError, Lanes
 from citadel.memory import SECTIONS
 from citadel.quota import Quota
-from citadel.state import PAGE, carry_on_take, engine_file, log_file, settings_load, state_dir, write_private
+from citadel.state import PAGE, carry_on_mark, carry_on_take, engine_file, log_file, settings_load, state_dir, write_private
 from citadel.told import Refused, Teller
 
 ASK_SECONDS = 180
@@ -123,6 +127,7 @@ class Engine:
         self._unsubscribe()
         self.quota.close()
         self.journal.append("engine.stop", reason=reason)
+        carry_on_mark(self.state, self.token)  # whatever ended it, the next one goes on from here; `citadel stop` removes it
         with contextlib.suppress(FileNotFoundError):
             engine_file(self.state).unlink()
 
@@ -692,6 +697,26 @@ def log_setup(path: Path) -> None:
     logging.basicConfig(handlers=[_ToLoguru()], level=logging.INFO, force=True)
 
 
+def port_bind(number: int) -> socket.socket:
+    """The engine's port, taken before anything is written, so an engine that cannot have it leaves no trace."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("127.0.0.1", number))
+    except OSError as error:
+        sock.close()
+        if error.errno != errno.EADDRINUSE:
+            raise
+        try:
+            told = subprocess.run(["lsof", "-nP", f"-iTCP:{number}", "-sTCP:LISTEN", "-Fpc"], capture_output=True, text=True).stdout
+        except FileNotFoundError:
+            told = ""
+        pid, name = re.search(r"^p(\d+)", told, re.M), re.search(r"^c(.+)", told, re.M)
+        who = f"{name[1]} (pid {pid[1]})" if pid and name else "another program"
+        raise RuntimeError(f"port {number} is taken by {who}: quit that program") from None
+    return sock
+
+
 def serve() -> None:
     import uvicorn
 
@@ -699,11 +724,14 @@ def serve() -> None:
     state.mkdir(parents=True, exist_ok=True)
     log_file().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     log_setup(log_file())
-    port = int(os.environ.get("CITADEL_PORT", "4711"))
+    held = lock(state / "engine.lock")
+    if not held:
+        raise RuntimeError(f"another engine already runs on {state}")
     try:
-        engine = Engine(state, port)
-        config = uvicorn.Config(app_make(engine), host="127.0.0.1", port=port, log_config=None, timeout_graceful_shutdown=1)
-        uvicorn.Server(config).run()
+        sock = port_bind(port())
+        engine = Engine(state, port())
+        config = uvicorn.Config(app_make(engine), log_config=None, timeout_graceful_shutdown=1)
+        uvicorn.Server(config).run(sockets=[sock])
     except Exception:
         logger.exception("the engine failed")
         raise

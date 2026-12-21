@@ -22,6 +22,8 @@
 - mcp.py      the tool tell_owner over MCP, beside each chat
 - state.py    where the state lives and what an engine leaves there
 - cli.py      the `citadel` command
+- keeper.py   what brings the engine and the hot reload back whenever they end, and says why when it cannot
+- launchd.py  the macOS agent that keeps the keeper itself running, from login on
 - dev.py      hot reload: the newest code of a checkout, live after each quiet moment
 - window.py   where the page's window sits, saved and restored
 - app.py      the Spotlight app: its bundle, icon, launcher and build decision
