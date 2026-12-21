@@ -24,6 +24,7 @@ from typing import Any
 
 SENT_KEPT, ANSWERED_KEPT, TURNS_KEPT = 20, 10, 12
 FLEET_GIST = 140
+TOLD = "[citadel] "  # voice.md: a message starting so comes from the command center, not from him
 SENT_SHOWN = 300
 _NOTES_SKIPPED = {"voice.words"}  # saved when the turn ends instead: a word at a time would rewrite the file per word (a non-final user.words too)
 
@@ -136,6 +137,16 @@ class Ledger:
             del story["answered"][:-ANSWERED_KEPT]
             if state["call"] is None:
                 story["unheard"] += 1
+        elif kind == "memory.reset":  # a conversation started over is not carried on into the next call
+            state["last_turns"], state["voice_turn"] = [], None
+        elif kind == "chat.renamed":
+            old, now = event["chat"], event["now"]
+            if old in state["storylines"]:
+                state["storylines"][now] = state["storylines"].pop(old)
+            for item in (*state["notes"], *state["watches"]):
+                if item["chat"] == old:
+                    item["chat"] = now
+            self._reads = [now if chat == old else chat for chat in self._reads]
         elif kind == "user.typed" or (kind == "user.words" and event["final"]):
             self._turn("owner", event["text"])
         elif kind == "voice.words":
@@ -246,10 +257,20 @@ class Ledger:
                     lines.append(f"  {row['name']} · {row['state']} {ago(now - row['since'])}" + (f" · {said}" if history else ""))
         return lines
 
-    def wake(self, rows: Any, budget_chars: int, now: float | None = None, history: bool = True, closing: bool = False) -> str:
+    def wake(
+        self,
+        rows: Any,
+        budget_chars: int,
+        now: float | None = None,
+        history: bool = True,
+        closing: bool = False,
+        frontier: list[str] = (),
+        turns: list[str] | None = None,
+    ) -> str:
         """The text the voice starts from; each section is cut from the bottom up to fit the budget. Without
         `history` it holds no past call: no storylines, no closing turns, nothing the voice said before;
-        `closing` adds back only the last call's closing turns, so a call after a restart carries on that conversation."""
+        `closing` adds back only the last call's closing turns, so a call after a restart carries on that conversation.
+        `frontier` is the lane's memory as lines, set after the standing orders; `turns` replaces the closing turns with a lane's own."""
         now = time.time() if now is None else now
         with self._lock:
             state = copy.deepcopy(self.state)
@@ -258,6 +279,7 @@ class Ledger:
             ([], [f"CITADEL WAKE, {stamp}"], "CITADEL WAKE:"),
             (["Standing orders, his words, binding:"], [f"[{o['n']}] {o['text']}" for o in state["orders"]], ""),
         ]
+        sections.append(([], list(frontier), ""))
         fleet = self.fleet_section(rows, now, history)
         sections.append(([], fleet, "The fleet now:"))
         if history:
@@ -273,7 +295,8 @@ class Ledger:
         label = "Answered while no call was open:"
         sections.append(([], [label + " " + ", ".join(heard)] if heard else [], label))
         if history or closing:
-            turns = [f"{'He' if t['who'] == 'owner' else 'You'}: {t['text']}" for t in state["last_turns"]]
+            if turns is None:
+                turns = [f"{'He' if t['who'] == 'owner' else 'You'}: {t['text']}" for t in state["last_turns"]]
             sections.append((["The last call's closing turns, verbatim:"], turns, ""))
         return _fit(sections, budget_chars, oldest_first={len(sections) - 1} if history or closing else set())
 

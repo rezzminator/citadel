@@ -58,8 +58,8 @@ def chat(machine, name, state="idle", prompt="p", dir="~/projects/x"):
     return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": dir, "last_prompt": prompt}
 
 
-def status(engine="cc", model="m1", size=100):
-    return {"engine": engine, "model": model, "bytes": size}
+def status(engine="cc", model="m1", size=100, idle=None):
+    return {"engine": engine, "model": model, "bytes": size} | ({"idle_seconds": idle} if idle is not None else {})
 
 
 @pytest.fixture
@@ -95,19 +95,21 @@ async def step(watcher, listing, chats=None):
 
 
 def test_the_first_listing_is_one_snapshot_then_each_new_chat_gets_its_status_once(watcher, chats, journal):
-    chats.statuses = {"machine-one:alpha": status(size=48211), "machine-two:beta": ChatError("unreachable")}
-    one, two = chat("machine-one", "alpha", "working"), chat("machine-two", "beta")
-    asyncio.run(step(watcher, ([one, two], [])))
+    chats.statuses = {"machine-one:alpha": status(size=48211, idle=0), "machine-two:beta": ChatError("unreachable"), "machine-two:gamma": status(idle=300)}
+    one, two, three = chat("machine-one", "alpha", "working"), chat("machine-two", "beta"), chat("machine-two", "gamma")
+    asyncio.run(step(watcher, ([one, two, three], [])))
     first = {**one, "engine": None, "model": None, "since": T0, "work": None}
     second = {**two, "engine": None, "model": None, "since": T0, "work": None}
+    third = {**three, "engine": None, "model": None, "since": T0, "work": None}
     assert events(journal) == [
-        {"kind": "fleet.snapshot", "chats": [first, second], "failures": []},
+        {"kind": "fleet.snapshot", "chats": [first, second, third], "failures": []},
         {"kind": "fleet.change", "chat": "machine-one:alpha", "row": {**first, "engine": "cc", "model": "m1", "work": 48211}, "changed": ["engine", "model", "work"]},
+        {"kind": "fleet.change", "chat": "machine-two:gamma", "row": {**third, "engine": "cc", "model": "m1", "work": 100, "since": T0 - 300}, "changed": ["engine", "model", "work", "since"]},
     ]
-    assert watcher.rows() == {"machine-one:alpha": {**first, "engine": "cc", "model": "m1", "work": 48211}, "machine-two:beta": second}
-    asyncio.run(step(watcher, ([one, two], [])))
-    assert sorted(chats.read) == [("status", "machine-one:alpha"), ("status", "machine-two:beta")]  # no second read; no new event
-    assert len(events(journal)) == 2
+    assert watcher.rows() == {"machine-one:alpha": {**first, "engine": "cc", "model": "m1", "work": 48211}, "machine-two:beta": second, "machine-two:gamma": {**third, "engine": "cc", "model": "m1", "work": 100, "since": T0 - 300}}
+    asyncio.run(step(watcher, ([one, two, three], [])))
+    assert sorted(chats.read) == [("status", "machine-one:alpha"), ("status", "machine-two:beta"), ("status", "machine-two:gamma")]  # no second read; no new event
+    assert len(events(journal)) == 3
 
 
 def test_a_chat_that_appears_changes_or_leaves_is_one_change_event(watcher, chats, journal, clock):

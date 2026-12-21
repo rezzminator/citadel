@@ -33,10 +33,12 @@ per-run token in the URL.
 | --- | --- |
 | `up` | Build, start in the background, open the page |
 | `serve` | Run the engine in the foreground |
+| `app` | Install `~/Applications/Citadel.app` (`--dir` picks another folder); Spotlight finds it |
+| `launch` | What the app runs: raise the window, or build what changed and restart |
 | `ask TEXT` | Type a line; print what the voice answered and did |
 | `say TEXT` | Type a line to the voice |
 | `tell TEXT` | Have the voice tell the owner something; any chat or script can reach him this way |
-| `hangup` | End the current call |
+| `hangup` | Mute: end the current call and keep it ended |
 | `status` | Show whether the engine runs |
 | `stop` | Stop the engine |
 | `log` | Follow the journal |
@@ -44,9 +46,17 @@ per-run token in the URL.
 
 In the page:
 
-- Opening the page starts a call at once; there is no button. If the browser
-  blocks sound, the page says "Click anywhere to hear Citadel".
-- The page shows only the open call; earlier calls are under Past calls.
+- Opening the page starts the focused tab's call at once, unless Mute was left
+  on. Mute (or `M`) ends the call and keeps it ended across reloads and
+  restarts. If the browser blocks sound, the page says "Click anywhere to hear
+  Citadel".
+- Tabs are separate conversations, each with its own memory; only the focused
+  tab hears the mic and speaks. `Alt+1`…`9` focus a tab, `+` adds one, a
+  double-click renames it, `×` closes it (its calls stay under Past calls).
+  What lands for another tab waits under its badge and is spoken when you
+  return to it. `/api/ask` takes a `lane` to type into one tab.
+- The page shows only the focused tab's open call; earlier calls are under
+  Past calls, by tab.
 - The text box types to the voice.
 - A click on a tower holds that chat ("this chat").
 - Space plays or pauses a replay.
@@ -56,6 +66,24 @@ In the page:
   sample of it, made on first click and then kept on disk under
   `{state}/voices/{adapter}/`.
 - The Limit button opens the limit meter (see The limit meter).
+
+## The window and the app
+
+- The window reopens where it was: position, size, display and macOS full
+  screen. The page reports its bounds to the engine (`POST /api/window`, kept in
+  `{state}/window.json`); `citadel up` and `restart` read the open window's real
+  bounds through System Events before closing it, then place the new window
+  there (System Events sets position, size and full screen once it exists,
+  because Brave ignores `--window-position` when it hands the window to a
+  running Brave). A display that is gone means Brave's default placement.
+  macOS asks once to let the terminal control System Events.
+- `uv run citadel app` writes `Citadel.app` with its icon (drawn by
+  `citadel/assets/icon.py`). Its launcher always runs the main checkout, not the
+  checkout `app` was run from: when the engine already runs that checkout's HEAD
+  commit (recorded in `engine.json`) it raises the window; otherwise it runs
+  `uv sync` if `uv.lock` or `pyproject.toml` changed and `bun run build` if
+  the page sources changed since the engine's commit, then restarts the engine
+  (a call carries on) or starts one. The launcher logs to `{state}/app.log`.
 
 ## What the voice can do
 
@@ -80,6 +108,7 @@ Environment variables:
 | `CITADEL_PFM` | `pfm` | Chat layer command |
 | `CITADEL_FLEET_SECONDS` | `3` | Rest between fleet listings |
 | `CITADEL_READ_CAP` | `20000` | Characters of any tool answer handed to the voice |
+| `CITADEL_TOOL_SEARCH` | off | `1` puts the tools behind `tool_search` and `tool_run`: about 900 tokens less a turn, but `tests/exam.py` showed slower and missing answers |
 | `CITADEL_WINDOW_TOKENS` | Google's default | The model's compression trigger |
 | `CITADEL_SILENCE_MS` | `600` | Silence that ends his turn |
 | `CITADEL_WAKE_HISTORY` | off | `1` lets a call start with past calls (storylines, the last call's closing turns); by default every call starts fresh |
@@ -119,6 +148,10 @@ other model writes summaries. `recall` searches the journal of earlier calls.
   the model called a tool twice and answered several times. `watch`, `note` and
   `order` are the exception: non-blocking, their answer waits until the voice is
   idle, so it never speaks over him.
+- Switching tabs keeps the page's audio connection: the engine swaps the voice
+  session behind it, resuming the tab's conversation from its saved resumption
+  handle (younger than 2 hours, same model) or starting it fresh from the
+  tab's memory and its last call's closing turns.
 - A send whose arrival the chat layer cannot confirm is reported as unconfirmed,
   never as failed, so the voice does not resend blindly.
 - Every `/api` route needs the per-run page token (header `X-Citadel-Key` or

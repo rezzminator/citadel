@@ -3,7 +3,7 @@
 
 import { h, clock, span, count, parts } from './dom.js';
 
-const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', note: '✎', order: '§', watch: '◉', recall: '↺' };
+const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', note: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅' };
 
 // What a deed is, in words: [while it runs, once it is done].
 function phrase(deed, name) {
@@ -37,6 +37,10 @@ function phrase(deed, name) {
       return [['taking a standing order'], ['took a standing order']];
     case 'watch':
       return a.on === false ? [['letting go of ', who], ['stopped watching ', who]] : [['watching ', who], ['watching ', who, ' for its next answer']];
+    case 'stop_talking':
+      return [['going silent'], ['silent until you speak']];
+    case 'tool_search':
+      return [[`looking for a tool: “${a.words ?? ''}”`], [`looked for a tool: “${a.words ?? ''}”`]];
     case 'recall':
       return [[`looking back for “${a.query ?? ''}”`], [`looked back for “${a.query ?? ''}”`]];
     default:
@@ -77,7 +81,7 @@ export class Chronicle {
       this.list.replaceChildren();
       this.els.clear();
       this.done = 0;
-      if (state.lines.length === 0) this.list.append(h('div', { class: 'line empty' }, 'No call yet. Press Call and speak, or type below.'));
+      if (state.lines.length === 0) this.list.append(h('div', { class: 'line empty' }, 'No call in this tab yet. Speak once it opens (Unmute first when muted), or type below.'));
     }
     const touched = { 'user.words': 'u', 'user.typed': 'u', 'voice.words': 'v', interrupt: 'v', 'memory.gist': 'v' }[ev.kind];
     if (touched) this.patch(state.byId.get(`${touched}:${ev.call}:${ev.turn}`), live);
@@ -108,7 +112,7 @@ export class Chronicle {
     switch (it.kind) {
       case 'user':
       case 'voice': {
-        const el = h('div', { class: `line said ${it.kind}` }, h('header', {}, h('i', {}, it.kind === 'user' ? (it.typed ? 'you, typed' : 'you') : 'citadel'), at, h('span', { class: 'lag' })), h('p', {}));
+        const el = h('div', { class: `line said ${it.kind}` }, h('header', {}, h('i', {}, it.kind === 'user' ? (it.typed ? 'you, typed' : 'you') : 'power agent'), at, h('span', { class: 'lag' })), h('p', {}));
         el.text = '';
         this.words(el, it, false);
         return el;
@@ -123,7 +127,7 @@ export class Chronicle {
       case 'answered':
         return h('div', { class: `line answered${it.watched ? ' watched' : ''}`, onclick: () => this.onChat(it.chat) }, h('header', {}, h('i', {}, '◆'), this.name(it.chat), ' answered', h('span', { class: 'meta' }, `${parts(it.chat)[0]} · ${count(it.chars)} characters${it.seconds ? ` · worked ${span(it.seconds)}` : ''}`), at), h('p', {}, it.head));
       case 'told':
-        return h('div', { class: 'line told' }, h('header', {}, h('i', {}, '✉'), h('b', {}, it.sender), ' asks Citadel to tell you', at), h('p', {}, it.text));
+        return h('div', { class: 'line told' }, h('header', {}, h('i', {}, '✉'), h('b', {}, it.sender), ' asks Power Agent to tell you', at), h('p', {}, it.text));
       case 'error':
         return h('div', { class: 'line error' }, h('header', {}, h('i', {}, '!'), `failed: ${it.where}`, at), h('p', {}, it.text));
       case 'fault':
@@ -132,6 +136,8 @@ export class Chronicle {
         const did = { add: it.what === 'order' ? 'standing order' : 'noted', edit: `${it.what} changed`, remove: `${it.what} dropped` }[it.op];
         return h('div', { class: 'line memory' }, h('header', {}, h('i', {}, it.what === 'order' ? '§' : '✎'), `${did} [${it.n}]`, it.chat ? [' on ', this.name(it.chat)] : null, at), it.text ? h('p', {}, it.text) : null);
       }
+      case 'compact':
+        return h('div', { class: 'line small compact' }, `memory compacted · ${it.window == null ? '—' : count(it.window)} tokens → ${count(it.chars)} characters · +${it.add} ✎${it.edit} −${it.remove}`, at);
       case 'anchor': {
         const why = { start: 'the voice is given its starting memory', window: 'the oldest turns dropped out of the voice’s window, so its memory was given to it again', manual: 'memory given to the voice again, on request' }[it.reason];
         return h('div', { class: 'line small anchor' }, `${why} · ${count(it.chars)} characters`, at);

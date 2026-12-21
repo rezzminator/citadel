@@ -2,8 +2,8 @@
 // looking back must equal folding only that far, and every chat must get a place on the wall.
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { Store, blank, fold, context, gone, heeded, meter, tightest } from './store.js';
-import { arrange, R_IN, R_OUT } from './towers.js';
+import { Store, blank, fold, context, frontierOf, gone, heeded, meter, seed, tightest, laneChain, byLane } from './store.js';
+import { arrange, radiusOf, staleOf, R_OUT } from './towers.js';
 
 const path = new URL('../fixtures/journal.jsonl', import.meta.url).pathname;
 const events = readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -83,7 +83,7 @@ test('returning to now lays the engine state at its own moment and folds the new
 
 test('every chat gets a place inside its own machine’s stretch of the wall', () => {
   const rows = [...loaded(events).state.rows.values()];
-  const { places, stretches } = arrange(rows);
+  const { places, stretches } = arrange(rows, 1e6);
   expect(stretches.map((s) => [s.name, s.rows.length])).toEqual([['here', 10], ['machine-two', 20]]);
   expect(stretches[0].a1).toBeLessThan(stretches[1].a0);
   expect(places.size).toBe(30);
@@ -94,16 +94,21 @@ test('every chat gets a place inside its own machine’s stretch of the wall', (
     expect(place.a).toBeGreaterThan(stretch.a0);
     expect(place.a).toBeLessThan(stretch.a1);
     if (gone(row.state)) expect(place.r).toBe(R_OUT);
-    else expect(Math.abs(place.r - R_IN)).toBeLessThanOrEqual(0.95);
   }
   const angles = rows.filter((r) => !gone(r.state)).map((r) => places.get(r.id).a);
   expect(new Set(angles).size).toBe(angles.length);
 });
 
 test('one chat alone stands in the middle of its stretch', () => {
-  const row = { id: 'here:solo', machine: 'here', name: 'solo', state: 'idle', work: 1 };
-  const { places, stretches } = arrange([row]);
-  expect(places.get('here:solo')).toEqual({ a: (stretches[0].a0 + stretches[0].a1) / 2, r: R_IN, machine: 'here' });
+  const row = { id: 'here:solo', machine: 'here', name: 'solo', state: 'idle', since: 1e6 - 3600, work: 1 };
+  const { places, stretches } = arrange([row], 1e6);
+  expect(places.get('here:solo')).toEqual({ a: (stretches[0].a0 + stretches[0].a1) / 2, r: 16, machine: 'here' });
+});
+
+test('a chat stands farther out the longer ago it last did anything, working nearest and gone on the outer wall', () => {
+  const at = (state, quiet) => Number(radiusOf({ state, since: 1e6 - quiet }, 1e6).toFixed(2));
+  expect([at('working', 90000), at('idle', 10), at('idle', 30), at('idle', 300), at('idle', 600), at('waiting', 1800), at('idle', 3600), at('idle', 86400), at('idle', 604800), at('idle', 6048000), at('dead', 10)])
+    .toEqual([4.2, 4.2, 4.2, 7.89, 9, 13.29, 16, 22, 25, 25, 27]);
 });
 
 // m: used and steps as the engine wrote them at t = 100; line 1000
@@ -183,6 +188,15 @@ test.each([
   expect(state.answers.get('here:a').head).toBe('h'); // its tower hears of it either way
 });
 
+test('a voice picked on the open call becomes the call’s voice, and another call’s pick changes nothing', () => {
+  const state = blank();
+  fold(state, { kind: 'call.start', call: 'c-1', mode: 'audio', model: 'm', voice: 'Puck', t: 1 });
+  fold(state, { kind: 'call.voice', call: 'c-0', voice: 'Kore', t: 2 });
+  expect(state.call.voice).toBe('Puck');
+  fold(state, { kind: 'call.voice', call: 'c-1', voice: 'Zephyr', t: 3 });
+  expect(state.call.voice).toBe('Zephyr');
+});
+
 test('a new call forgets which chats the voice touched', () => {
   const state = blank();
   fold(state, { kind: 'call.start', call: 'c-1', mode: 'audio', model: 'm', voice: 'v', t: 1 });
@@ -199,4 +213,72 @@ test('the engine’s limits and settings are laid over the state', () => {
   expect(store.state.quota).toEqual(api.quota);
   expect(store.state.settings).toEqual({ label: 'L' });
   expect(state.quota).toBe(null);
+});
+
+test('the frontier folds per lane from its events, seeds from the engine and a compaction is one quiet line', () => {
+  const state = blank();
+  const kept = (op, section, n, title, text, lane = 'main') => ({ seq: n, t: 1, kind: 'memory.frontier', lane, op, section, n, title, text, by: 'voice' });
+  for (const ev of [
+    kept('add', 'goals', 1, 'Split export', 'By month.'),
+    kept('add', 'findings', 2, 'Row count', '412 rows, from alpha.'),
+    kept('edit', 'goals', 1, 'Split export', 'By month and year.'),
+    kept('remove', 'findings', 2, null, null),
+    kept('next', 'next', 0, null, 'Read alpha.'),
+    kept('add', 'goals', 1, 'Other lane', 'Elsewhere.', 'l-2'),
+    { seq: 9, t: 2, kind: 'memory.compact', lane: 'main', call: 'c-1', add: 3, edit: 2, remove: 1, window: 92400, chars: 9800 },
+    { seq: 10, t: 3, kind: 'memory.compact', lane: 'main', call: 'c-1', add: 0, edit: 0, remove: 0, window: 92400, chars: 9800 },
+  ]) fold(state, ev);
+  expect([[...frontierOf(state, 'main').goals], [...frontierOf(state, 'main').findings], frontierOf(state, 'main').next]).toEqual([[[1, { title: 'Split export', text: 'By month and year.', by: 'voice' }]], [], 'Read alpha.']);
+  expect(state.lines.filter((l) => l.kind === 'compact').map((l) => l.id)).toEqual(['k:9']);
+  expect(frontierOf(state, 'l-2').goals.get(1).title).toBe('Other lane');
+  expect(state.lines.at(-1)).toMatchObject({ id: 'k:9', kind: 'compact', add: 3, edit: 2, remove: 1, window: 92400, chars: 9800 });
+  const seeded = seed(blank(), { frontier: { main: { goals: [{ n: 4, title: 'T', text: 'x', by: 'compaction' }], done: [], next: { text: 'Go.' } } } });
+  expect([[...frontierOf(seeded, 'main').goals], frontierOf(seeded, 'main').next]).toEqual([[[4, { title: 'T', text: 'x', by: 'compaction' }]], 'Go.']);
+});
+
+test('a chat fades with how long it sat quiet: none within ten minutes, all at a day, never while working or gone', () => {
+  const at = (state, quiet) => staleOf({ state, since: 1e6 - quiet }, 1e6);
+  expect([at('idle', 599), at('idle', 600), at('idle', 601) > 0, at('waiting', 86400), at('idle', 864000), at('working', 864000), at('dead', 864000)]).toEqual([0, 0, true, 1, 1, 0, 0]);
+  expect(at('idle', 600 * 12).toFixed(3)).toBe('0.500');
+});
+
+test('the tabs follow the engine: seeded from its state, then each lanes event, and a call knows its lane', () => {
+  const state = blank();
+  seed(state, { lanes: { lanes: [{ id: 'main', name: 'Citadel', waiting: 0, memory: 2 }], focused: 'main', muted: true } });
+  const seeded = structuredClone(state.lanes);
+  fold(state, { seq: 1, t: 1, kind: 'lanes', lanes: [{ id: 'main', name: 'Citadel', waiting: 0, memory: 2 }, { id: 'l-1', name: 'Builds', waiting: 3, memory: 0 }], focused: 'l-1', muted: false });
+  fold(state, { seq: 2, t: 2, kind: 'call.start', call: 'c-2', lane: 'l-1', mode: 'audio', model: 'm', voice: 'v', adapter: 'a', context: 1, trigger: 1 });
+  fold(state, { seq: 3, t: 3, kind: 'call.start', call: 'c-3', mode: 'audio', model: 'm', voice: 'v', adapter: 'a', context: 1, trigger: 1 });
+  expect(seeded).toEqual({ lanes: [{ id: 'main', name: 'Citadel', waiting: 0, memory: 2 }], focused: 'main', muted: true });
+  expect(state.lanes).toEqual({ lanes: [{ id: 'main', name: 'Citadel', waiting: 0, memory: 2 }, { id: 'l-1', name: 'Builds', waiting: 3, memory: 0 }], focused: 'l-1', muted: false });
+  expect([state.call.id, state.call.lane]).toEqual(['c-3', 'main']); // a call from before lanes is main's
+});
+
+// GET /api/calls rows, newest first
+const CALLS = [
+  { call: 'c-6', lane: 'main', reason: null },
+  { call: 'c-5', lane: 'l-1', reason: 'switched' },
+  { call: 'c-4', lane: 'main', reason: 'switched' },
+  { call: 'c-3', lane: 'l-1', reason: 'switched' },
+  { call: 'c-2', lane: 'main', reason: 'switched' },
+  { call: 'c-1', lane: 'main', reason: 'hangup' },
+  { call: 'c-0', lane: 'gone', reason: 'idle' },
+];
+
+test.each([
+  ['main', 'c-6', ['c-2', 'c-4', 'c-6']], // back and forth: every stretch since he last hung up
+  ['l-1', 'c-5', ['c-3', 'c-5']],
+  ['main', 'c-1', ['c-1']],
+  ['main', 'c-9', []], // a call the list does not hold yet
+])('a lane’s conversation is its open call and the calls a switch left before it (%s %s)', (lane, current, chain) => {
+  expect(laneChain(CALLS, lane, current)).toEqual(chain);
+});
+
+test('past calls group by tab in tab order, a closed tab’s calls last', () => {
+  const groups = byLane(CALLS, [{ id: 'l-1', name: 'Builds' }, { id: 'main', name: 'Citadel' }, { id: 'l-2', name: 'Empty' }]);
+  expect(groups.map((g) => [g.name, g.calls.map((c) => c.call)])).toEqual([
+    ['Builds', ['c-5', 'c-3']],
+    ['Citadel', ['c-6', 'c-4', 'c-2', 'c-1']],
+    ['gone (closed)', ['c-0']],
+  ]);
 });

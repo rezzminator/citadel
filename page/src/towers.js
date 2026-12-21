@@ -1,17 +1,27 @@
 // The fleet: one tower per chat, standing on its machine's stretch of the wall.
 //
-// - arrange(rows): where every chat stands (pure: the test's subject).
+// - radiusOf(row, clock): how far from the Keep a chat stands, by how long ago it last did anything.
+// - arrange(rows, clock): where every chat stands (pure: the test's subject).
 // - Towers: the towers, their beacons, their rings and their name tags.
 //
 // What a tower says: height = the chat's transcript size (hatched when the size cannot be read);
 // lit windows and a teal beacon = working; an amber pulsing beacon = waits on the owner;
 // a pale steady beacon = idle; a grey stub on the outer wall = dead, lost or killed.
+// distance from the Keep = time since its last activity: working stands nearest, a week-old chat farthest;
+// RINGS are the marks on the ground that say so.
 
 import * as THREE from 'three';
 import { gone } from './store.js';
 
-export const R_IN = 11;
-export const R_OUT = 15.6;
+export const R_NEAR = 4.2;
+export const R_OUT = 27;
+// The ground's marks: seconds since the last activity, the distance they stand at, their words.
+export const RINGS = [
+  { quiet: 600, r: 9, label: '10 min ago' },
+  { quiet: 3600, r: 16, label: '1 hour ago' },
+  { quiet: 86400, r: 22, label: '1 day ago' },
+];
+const SCALE = [{ quiet: 30, r: R_NEAR }, ...RINGS, { quiet: 604800, r: 25 }];
 const GATE = (56 * Math.PI) / 180; // the open stretch facing the owner
 const CAP = 256;
 
@@ -24,6 +34,28 @@ const COLORS = [
   [0.25, 0.29, 0.35], // gone
 ];
 
+// Between two marks the distance grows with the logarithm of the time, so minutes stay apart as days do.
+export function radiusOf(row, clock) {
+  if (gone(row.state)) return R_OUT;
+  const quiet = row.state === 'working' ? 0 : clock - row.since;
+  if (!(quiet > SCALE[0].quiet)) return R_NEAR;
+  const k = SCALE.findIndex((mark) => quiet <= mark.quiet);
+  if (k === -1) return SCALE.at(-1).r;
+  const [a, b] = [SCALE[k - 1], SCALE[k]];
+  return a.r + ((b.r - a.r) * Math.log(quiet / a.quiet)) / Math.log(b.quiet / a.quiet);
+}
+
+// How long a chat has sat quiet, 0 to 1: 0 within the last ten minutes, 1 at a day or more (log scale), so old
+// sessions fade toward the gone grey while working and fresh ones stay bright. Working and gone chats never fade.
+const FRESH = 600;
+const OLD = 86400;
+export function staleOf(row, clock) {
+  if (row.state === 'working' || gone(row.state)) return 0;
+  const quiet = clock - row.since;
+  if (!(quiet > FRESH)) return 0;
+  return Math.min(1, Math.log(quiet / FRESH) / Math.log(OLD / FRESH));
+}
+
 export function heightOf(row) {
   if (row.state === 'killed') return 0.22;
   const full = row.work == null ? 1.7 : 1 + 3.4 * Math.min(1, Math.max(0, Math.log(row.work / 3e4) / Math.log(1e3)));
@@ -32,7 +64,7 @@ export function heightOf(row) {
 
 // Every chat's place: {id -> {a, r, machine}} and each machine's stretch {name, a0, a1, rows}.
 // The machine whose transcripts can be read (this one) stands first, to the owner's left.
-export function arrange(rows) {
+export function arrange(rows, clock) {
   const by = new Map();
   for (const row of rows) {
     if (!by.has(row.machine)) by.set(row.machine, []);
@@ -53,16 +85,13 @@ export function arrange(rows) {
     const a0 = a + pad / 2;
     const a1 = a + width - pad / 2;
     a += width;
-    const spread = (items, r, stagger) => {
+    // A chat keeps its bearing (by name) while its distance follows its last activity.
+    const spread = (items) => {
       items.sort((x, y) => x.name.localeCompare(y.name));
-      const tight = stagger && items.length > 1 && ((a1 - a0) * r) / items.length < 2.0;
-      items.forEach((row, k) => {
-        const at = a0 + ((a1 - a0) * (k + 0.5)) / items.length;
-        places.set(row.id, { a: at, r: r + (tight ? (k % 2 ? 0.95 : -0.95) : 0), machine: name });
-      });
+      items.forEach((row, k) => places.set(row.id, { a: a0 + ((a1 - a0) * (k + 0.5)) / items.length, r: radiusOf(row, clock), machine: name }));
     };
-    spread(live(list), R_IN, true);
-    spread(list.filter((r) => gone(r.state)), R_OUT, false);
+    spread(live(list));
+    spread(list.filter((r) => gone(r.state)));
     stretches.push({ name, a0, a1, rows: list });
   });
   return { places, stretches };
@@ -200,6 +229,14 @@ export class Towers {
     this.wide = new THREE.Vector3(1.15, 1.15, 1);
     this.unlisted = [];
     this.placed = 0;
+    this.reach = RINGS[1].r; // how far out the farthest living chat stands: what the camera must hold
+    this.marks = RINGS.map((ring) => {
+      const el = document.createElement('div');
+      el.className = 'mark';
+      el.textContent = ring.label;
+      tagRoot.append(el);
+      return el;
+    });
   }
 
   spot(place) {
@@ -207,9 +244,9 @@ export class Towers {
   }
 
   // The fleet as the state holds it now.
-  sync(state, now) {
+  sync(state, now, clock) {
     const rows = [...state.rows.values()].slice(0, CAP);
-    const { places, stretches } = arrange(rows);
+    const { places, stretches } = arrange(rows, clock);
     this.stretches = stretches;
     const seen = new Set();
     for (const row of rows) {
@@ -321,9 +358,11 @@ export class Towers {
       this.mesh.setMatrixAt(i, this.m);
       this.m.compose(this.v.set(it.pos.x, 0.03, it.pos.z), this.flat, this.wide);
       this.rings.setMatrixAt(i, this.m);
-      const c = COLORS[it.kind];
+      it.stale = staleOf(it.row, clock);
+      const fade = it.stale * 0.75;
+      const c = COLORS[it.kind].map((v, k) => v + (COLORS[3][k] - v) * fade);
       this.aCol.setXYZ(i, c[0], c[1], c[2]);
-      this.aA.setXYZW(i, it.h, [0.1, 0.5, 0.22, 0][it.kind], it.phase, it.kind);
+      this.aA.setXYZW(i, it.h, [0.1, 0.5, 0.22, 0][it.kind] * (1 - fade), it.phase, it.kind);
       this.aB.setXYZW(i, it.row.work == null && it.kind !== 3 ? 1 : 0, it.pointed || hover === id ? 1 : 0, it.flash, 0);
       this.aRing.setXY(i, it.watched ? 1 : 0, it.pointed ? 1 : 0);
       this.bPos.setXYZ(i, it.pos.x, it.h + 0.28, it.pos.z);
@@ -337,6 +376,18 @@ export class Towers {
   tags(view, clock, hover, time) {
     const replace = time - this.placed > 0.5;
     const boxes = [];
+    // Time moves a quiet chat outward though nothing happens to it.
+    if (replace) {
+      for (const it of this.items.values()) {
+        it.place.r = radiusOf(it.row, clock);
+        it.to = this.spot(it.place);
+      }
+      this.reach = Math.max(RINGS[1].r, ...[...this.items.values()].filter((it) => it.kind !== 3).map((it) => it.place.r));
+    }
+    RINGS.forEach((ring, i) => {
+      const at = view.project(this.v.set(0, 0, ring.r));
+      this.marks[i].style.transform = `translate(${at.x.toFixed(1)}px, ${at.y.toFixed(1)}px) translate(-50%, -50%)`;
+    });
     // Machine names stand outside the wall, pushed away from the Keep by their own size and kept
     // inside the free part of the screen; chat names then keep clear of them.
     const free = view.free();
@@ -344,7 +395,7 @@ export class Towers {
     for (const s of this.stretches) {
       const el = this.bastions.get(s.name);
       const mid = (s.a0 + s.a1) / 2;
-      const at = view.project(this.v.set(Math.cos(mid) * (R_OUT + 2.6) * this.kx, 0, Math.sin(mid) * (R_OUT + 2.6)));
+      const at = view.project(this.v.set(Math.cos(mid) * (this.reach + 3) * this.kx, 0, Math.sin(mid) * (this.reach + 3)));
       if (replace || !el.box) el.box = { w: el.offsetWidth || 240, h: el.offsetHeight || 40 };
       const { w, h } = el.box;
       const far = Math.hypot(at.x - keep.x, at.y - keep.y) || 1;
@@ -359,8 +410,8 @@ export class Towers {
       const footAt = view.project(this.v.set(it.pos.x, 0, it.pos.z));
       it.screen = topAt;
       if (replace) {
-        const sub = it.kind === 1 || it.kind === 2 || it.pointed || hover === id;
-        it.el.children[2].textContent = sub ? `${it.row.state} ${age(clock - it.row.since)}` : '';
+        const ago = age(clock - it.row.since);
+        it.el.children[2].textContent = it.kind === 0 ? ago : it.kind === 3 ? it.row.state : `${it.row.state} ${ago}`;
         if (!it.w) it.w = it.el.offsetWidth || 60;
         const w = it.w;
         const fits = (x, y) => {
@@ -378,16 +429,17 @@ export class Towers {
       const at = it.side === 1 ? { x: footAt.x, y: footAt.y + 6 } : { x: topAt.x, y: topAt.y - 20 };
       it.el.style.transform = `translate(${at.x.toFixed(1)}px, ${at.y.toFixed(1)}px) translateX(-50%)`;
       it.el.classList.toggle('off', it.side === -1);
+      it.el.style.setProperty('--stale', (it.stale ?? 0).toFixed(2));
     }
     if (replace) this.placed = time;
     this.unlisted.forEach((machine, i) => {
-      const at = view.project(this.v.set((i - (this.unlisted.length - 1) / 2) * 9, 0, -(R_OUT + 5)));
+      const at = view.project(this.v.set((i - (this.unlisted.length - 1) / 2) * 9, 0, -(this.reach + 5)));
       this.bastions.get(machine).style.transform = `translate(${at.x.toFixed(1)}px, ${at.y.toFixed(1)}px) translate(-50%, -50%)`;
     });
   }
 
   rank(it, hovered) {
     if (it.pointed || hovered) return 0;
-    return [4, 2, 1, 9][it.kind] - (it.watched ? 1 : 0) - (it.unheard ? 1 : 0);
+    return [4, 2, 1, 9][it.kind] - (it.watched ? 1 : 0) - (it.unheard ? 1 : 0) + (it.stale ?? 0); // the freshest names first
   }
 }

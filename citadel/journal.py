@@ -125,8 +125,10 @@ class Journal:
                 if kind == "call.start":
                     found[call] = {
                         "call": call,
+                        "lane": event.get("lane", "main"),
                         "start": event["t"],
                         "end": None,
+                        "reason": None,
                         "mode": event["mode"],
                         "turns": 0,
                         "deeds": 0,
@@ -135,7 +137,7 @@ class Journal:
                     }
                 elif call in found:
                     if kind == "call.end":
-                        found[call]["end"], found[call]["last_seq"] = event["t"], event["seq"]
+                        found[call]["end"], found[call]["reason"], found[call]["last_seq"] = event["t"], event["reason"], event["seq"]
                     elif kind == "deed.start":
                         found[call]["deeds"] += 1
                     else:

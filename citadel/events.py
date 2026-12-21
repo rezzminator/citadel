@@ -28,8 +28,9 @@ _SN, _IN, _NN = (str, NULL), (int, NULL), (int, float, NULL)
 KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "engine.start": {"version": _S, "pid": _I, "port": _I},
     "engine.stop": {"reason": _S},
-    "call.start": {"call": _S, "adapter": _S, "mode": _S, "model": _S, "voice": _S, "context": _I, "trigger": _I},
+    "call.start": {"call": _S, "lane": _S, "adapter": _S, "mode": _S, "model": _S, "voice": _S, "context": _I, "trigger": _I},
     "call.end": {"call": _S, "reason": _S},
+    "call.voice": {"call": _S, "voice": _S},
     "session.state": {"call": _S, "state": _S, "detail": _SN},
     "user.speaking": {"call": _S, "on": _B},
     "user.words": {"call": _S, "turn": _I, "text": _S, "add": _S, "final": _B},
@@ -63,12 +64,17 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "memory.note": {"op": _S, "n": _I, "chat": _SN, "text": _SN},
     "memory.gist": {"chat": _S, "text": _S, "call": _S, "turn": _I, "shared": _B},
     "memory.anchor": {"call": _S, "reason": _S, "chars": _I, "window": _IN},
+    "memory.frontier": {"lane": _S, "op": _S, "section": _S, "n": _I, "title": _SN, "text": _SN, "by": _S},
+    "memory.compact": {"lane": _S, "call": _SN, "add": _I, "edit": _I, "remove": _I, "window": _IN, "chars": _I},
+    "lanes": {"lanes": (list,), "focused": _S, "muted": _B},
+    "memory.reset": {"lane": _S, "items": _I},  # he started the lane over: its frontier emptied, `items` set aside
     "watch": {"chat": _S, "on": _B, "by": _S},
     "point": {"chat": _SN},
     "fleet.snapshot": {"chats": (list,), "failures": (list,)},
     "fleet.change": {"chat": _S, "row": (dict, NULL), "changed": (list,)},
     "fleet.fault": {"machine": _S, "error": _SN},
     "chat.answered": {"chat": _S, "head": _S, "chars": _I, "seconds": _NN, "watched": _B},
+    "chat.renamed": {"chat": _S, "now": _S},  # both machine:name
     "chat.told": {"sender": _S, "text": _S},
     "error": {"where": _S, "text": _S},
     "quota": {"adapter": _S, "provider": _S, "model": _S, "meters": (list,)},
@@ -80,7 +86,10 @@ CHOICES: dict[tuple[str, str], set[str]] = {
     ("session.state", "state"): {"connecting", "ready", "reconnecting", "lost"},
     ("memory.order", "op"): _OPS,
     ("memory.note", "op"): _OPS,
-    ("memory.anchor", "reason"): {"start", "window", "manual"},
+    ("memory.anchor", "reason"): {"start", "window", "manual", "fresh"},  # fresh: a session started anew behind an open call (a lane switch, a compaction)
+    ("memory.frontier", "op"): _OPS | {"next"},
+    ("memory.frontier", "section"): {"goals", "decisions", "findings", "done", "waiting", "next"},
+    ("memory.frontier", "by"): {"voice", "compaction"},
     ("watch", "by"): {"voice", "page", "engine"},
 }
 
@@ -117,6 +126,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
     "engine.stop": {"reason": "stop"},
     "call.start": {
         "call": "c-1",
+        "lane": "main",
         "adapter": "some-adapter",
         "mode": "audio",
         "model": "models/some-live",
@@ -125,6 +135,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "trigger": 104857,
     },
     "call.end": {"call": "c-1", "reason": "hangup"},
+    "call.voice": {"call": "c-1", "voice": "Calm"},
     "session.state": {"call": "c-1", "state": "ready", "detail": None},
     "user.speaking": {"call": "c-1", "on": True},
     "user.words": {"call": "c-1", "turn": 1, "text": "which chats", "add": " chats", "final": False},
@@ -170,6 +181,10 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "shared": False,
     },
     "memory.anchor": {"call": "c-1", "reason": "start", "chars": 5200, "window": None},
+    "memory.frontier": {"lane": "main", "op": "add", "section": "goals", "n": 1, "title": "Export by month", "text": "Split the export by month.", "by": "voice"},
+    "memory.compact": {"lane": "main", "call": "c-1", "add": 3, "edit": 2, "remove": 1, "window": 92400, "chars": 9800},
+    "lanes": {"lanes": [{"id": "main", "name": "Citadel", "waiting": 0, "memory": 3}], "focused": "main", "muted": False},
+    "memory.reset": {"lane": "main", "items": 7},
     "watch": {"chat": "mac:alpha", "on": True, "by": "voice"},
     "point": {"chat": None},
     "fleet.snapshot": {
@@ -185,6 +200,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "seconds": 95.0,
         "watched": True,
     },
+    "chat.renamed": {"chat": "mac:alpha", "now": "mac:exports"},
     "chat.told": {"sender": "alpha", "text": "The deploy needs your go."},
     "error": {"where": "fleet", "text": "The chat list could not be read: timed out."},
     "quota": {
@@ -262,6 +278,8 @@ def text_of(event: dict[str, Any]) -> str | None:
         return event["text"]
     if kind in ("memory.order", "memory.note"):
         return event["text"]
+    if kind == "memory.frontier":
+        return event["text"] and f"{event['title']}: {event['text']}"
     if kind == "deed.start":
         return f"{event['tool']} {json.dumps(event['args'], ensure_ascii=False)}"
     if kind == "deed.end":

@@ -11,6 +11,8 @@ dependencies = [
     "pipecat-ai[google,webrtc]==1.19.0",
     "fastapi>=0.115.6,<1",
     "uvicorn>=0.32,<1",
+    "sherpa-onnx>=2.0.4,<3",
+    "sentencepiece>=0.2,<1",
 ]
 
 [project.scripts]
@@ -20,7 +22,10 @@ citadel = "citadel.cli:main"
 gemini = "citadel.adapter.gemini:Gemini"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.17.8",
+]
 
 [tool.hatch.version]
 path = "VERSION"
@@ -28,6 +33,12 @@ pattern = "(?P<version>[^\\s]+)"
 
 [tool.hatch.build.targets.wheel]
 packages = ["citadel"]
+
+[tool.ruff.lint]
+select = ["F"]  # names that do not exist, imports nobody uses
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["F811"]  # a fixture imported from another test module
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

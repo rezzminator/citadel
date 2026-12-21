@@ -5,6 +5,7 @@
 // - fold(state, event): the one place an event changes the state.
 // - seed(state, api): the engine's GET /api/state laid over the state (fleet, memory, limits and settings as they are now).
 // - context(state), meter(m, now), tightest(quota, now), heeded(state, ev): what the page reads out of the state.
+// - laneChain(calls, lane, current), byLane(calls, lanes): which calls make a lane's conversation, and Past calls by lane.
 
 const GONE = new Set(['dead', 'lost', 'killed', 'exited', 'stopped', 'ended']);
 export const gone = (state) => GONE.has(state);
@@ -14,7 +15,8 @@ export function blank() {
     seq: 0,
     t: 0,
     engine: null,
-    call: null, // {id, mode, model, voice, adapter, context, trigger, start, end, reason, session, detail}
+    call: null, // {id, lane, mode, model, voice, adapter, context, trigger, start, end, reason, session, detail}
+    lanes: { lanes: [{ id: 'main', name: 'Citadel', waiting: 0, memory: 0 }], focused: 'main', muted: false }, // the tabs, as GET /api/lanes gives them
     quota: null, // the last `quota` event: {adapter, provider, model, meters}
     settings: null, // the engine's adapter, models and voices (from /api/state)
     touched: new Set(), // chats the voice read, checked or sent to on this call
@@ -26,6 +28,7 @@ export function blank() {
     usages: [], // {t, window} per turn, for the memory trace
     rows: new Map(), // chat id -> fleet row
     failures: new Map(), // machine -> error text
+    frontier: new Map(), // lane -> {goals: Map(n -> item), decisions, findings, done, waiting, next: string | null}
     orders: new Map(), // n -> text
     notes: new Map(), // n -> {chat, text}
     gists: new Map(), // chat -> {text, t, shared}
@@ -44,6 +47,14 @@ function line(state, id, fields) {
   state.lines.push(made);
   state.byId.set(id, made);
   return made;
+}
+
+export const SECTIONS = ['goals', 'decisions', 'findings', 'done', 'waiting'];
+
+// A lane's frontier: its sections as maps of number -> {title, text, by}, kept in the state.
+export function frontierOf(state, lane) {
+  if (!state.frontier.has(lane)) state.frontier.set(lane, { ...Object.fromEntries(SECTIONS.map((s) => [s, new Map()])), next: null });
+  return state.frontier.get(lane);
 }
 
 const TOUCH = new Set(['chat_read', 'chat_status', 'chat_send']);
@@ -102,12 +113,15 @@ export function fold(state, ev) {
       state.engine = null;
       break;
     case 'call.start':
-      state.call = { id: c, mode: ev.mode, model: ev.model, voice: ev.voice, adapter: ev.adapter, context: ev.context, trigger: ev.trigger, start: ev.t, end: null, reason: null, session: 'connecting', detail: null };
+      state.call = { id: c, lane: ev.lane ?? 'main', mode: ev.mode, model: ev.model, voice: ev.voice, adapter: ev.adapter, context: ev.context, trigger: ev.trigger, start: ev.t, end: null, reason: null, session: 'connecting', detail: null };
       state.speaking = { user: false, voice: false };
       state.usage = null;
       state.usages = [];
       state.touched = new Set();
       line(state, `c:${c}`, { kind: 'call', t: ev.t, on: true, mode: ev.mode, model: ev.model, voice: ev.voice });
+      break;
+    case 'call.voice':
+      if (state.call && state.call.id === c) state.call.voice = ev.voice;
       break;
     case 'call.end':
       if (state.call && state.call.id === c) {
@@ -187,6 +201,9 @@ export function fold(state, ev) {
       state.usage = { prompt: ev.prompt, completion: ev.completion, reasoning: ev.reasoning, audio_in: ev.audio_in, audio_out: ev.audio_out, window: ev.window };
       state.usages.push({ t: ev.t, window: ev.window });
       break;
+    case 'lanes':
+      state.lanes = { lanes: ev.lanes, focused: ev.focused, muted: ev.muted };
+      break;
     case 'memory.order':
       if (ev.op === 'remove') state.orders.delete(ev.n);
       else state.orders.set(ev.n, ev.text);
@@ -203,10 +220,37 @@ export function fold(state, ev) {
       if (said && !said.gists.includes(ev.chat)) said.gists.push(ev.chat);
       break;
     }
+    case 'memory.frontier': {
+      const kept = frontierOf(state, ev.lane);
+      if (ev.op === 'next') kept.next = ev.text;
+      else if (ev.op === 'remove') kept[ev.section].delete(ev.n);
+      else kept[ev.section].set(ev.n, { title: ev.title, text: ev.text, by: ev.by });
+      break;
+    }
+    case 'memory.compact':
+      if (ev.add + ev.edit + ev.remove === 0) break; // a compaction that changed nothing leaves no line
+      line(state, `k:${ev.seq}`, { kind: 'compact', t: ev.t, lane: ev.lane, add: ev.add, edit: ev.edit, remove: ev.remove, window: ev.window, chars: ev.chars });
+      break;
     case 'memory.anchor':
       state.anchors += 1;
       line(state, `a:${ev.seq}`, { kind: 'anchor', t: ev.t, reason: ev.reason, chars: ev.chars, window: ev.window });
       break;
+    case 'memory.reset': {
+      state.frontier.delete(ev.lane);
+      line(state, `z:${ev.seq}`, { kind: 'reset', t: ev.t, lane: ev.lane });
+      break;
+    }
+    case 'chat.renamed': {
+      for (const kept of [state.gists, state.sent, state.answers, state.unheard]) {
+        if (!kept.has(ev.chat)) continue;
+        kept.set(ev.now, kept.get(ev.chat));
+        kept.delete(ev.chat);
+      }
+      for (const kept of [state.watches, state.touched]) if (kept.delete(ev.chat)) kept.add(ev.now);
+      for (const note of state.notes.values()) if (note.chat === ev.chat) note.chat = ev.now;
+      if (state.point === ev.chat) state.point = ev.now;
+      break;
+    }
     case 'watch':
       if (ev.on) state.watches.add(ev.chat);
       else state.watches.delete(ev.chat);
@@ -268,10 +312,40 @@ export function seed(state, api) {
       if (last) state.answers.set(chat, { t: last.t, head: last.head, chars: last.chars, seconds: null });
     }
   }
+  for (const [lane, view] of Object.entries(api.frontier ?? {})) {
+    const kept = frontierOf(state, lane);
+    for (const section of SECTIONS) kept[section] = new Map((view[section] ?? []).map((i) => [i.n, { title: i.title, text: i.text, by: i.by }]));
+    kept.next = view.next?.text ?? null;
+  }
+  if (api.lanes) state.lanes = api.lanes;
   if (api.quota) state.quota = api.quota;
   if (api.settings) state.settings = api.settings;
   if (typeof api.seq === 'number') state.seq = Math.max(state.seq, api.seq);
   return state;
+}
+
+// The calls that make `lane`'s conversation up to `current` (GET /api/calls rows, newest first): `current`, then
+// each older call of the lane for as long as the one after it was entered by a switch back to the lane; oldest first.
+export function laneChain(calls, lane, current) {
+  const own = calls.filter((c) => c.lane === lane);
+  const at = own.findIndex((c) => c.call === current);
+  if (at < 0) return [];
+  const chain = [own[at]];
+  for (const older of own.slice(at + 1)) {
+    if (older.reason !== 'switched') break;
+    chain.push(older);
+  }
+  return chain.reverse().map((c) => c.call);
+}
+
+// Past calls grouped by lane, in tab order; a closed lane's calls follow under its id. Each group: {lane, name, calls}.
+export function byLane(calls, lanes) {
+  const groups = new Map(lanes.map((l) => [l.id, { lane: l.id, name: l.name, calls: [] }]));
+  for (const c of calls) {
+    if (!groups.has(c.lane)) groups.set(c.lane, { lane: c.lane, name: `${c.lane} (closed)`, calls: [] });
+    groups.get(c.lane).calls.push(c);
+  }
+  return [...groups.values()].filter((g) => g.calls.length);
 }
 
 export class Store {

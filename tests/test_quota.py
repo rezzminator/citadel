@@ -26,7 +26,7 @@ def journal(tmp_path):
 
 
 def start(journal, call="c-1", model="fake-1"):
-    journal.append("call.start", call=call, adapter="fake", mode="text", model=model, voice="Alto", context=4000, trigger=3200)
+    journal.append("call.start", call=call, lane="main", adapter="fake", mode="text", model=model, voice="Alto", context=4000, trigger=3200)
 
 
 def spend(journal, tokens, call="c-1", at=None):
@@ -152,7 +152,7 @@ def test_each_model_keeps_its_own_meters_and_the_view_follows_the_model_in_use(j
 
 def test_a_call_on_an_adapter_this_install_lacks_counts_against_nothing(journal, adapter_fake):
     quota = Quota(journal, adapter_fake, "fake-1")
-    journal.append("call.start", call="c-1", adapter="gone", mode="text", model="m", voice="v", context=4000, trigger=3200)
+    journal.append("call.start", call="c-1", lane="main", adapter="gone", mode="text", model="m", voice="v", context=4000, trigger=3200)
     spend(journal, 1240)
     assert [m["used"] for m in quota.view(T0 + 1)["meters"]] == [0, 0]
     assert [e["meters"] for e in journal.read() if e["kind"] == "quota" and e["adapter"] == "gone"] == [[], []]

@@ -15,6 +15,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
 
+from citadel import voice
 from citadel.journal import Journal
 from citadel.tools import Result
 from citadel.voice import DOWN, UP, Reply, Tap, deed, finish, window_slid
@@ -245,7 +246,7 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
 
         journal = Journal(tmp_path)
         engine = SimpleNamespace(
-            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None, quota=None
+            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None, quota=None, memory=None
         )
         call = Call(engine, "audio")
 
@@ -285,10 +286,38 @@ def test_an_open_call_takes_another_voice_now_and_another_model_from_the_next_ca
 
     engine = SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path))
     call = Call(engine, "audio")
-    call.llm = adapter_fake.service(key="k", model="fake-1", voice="Alto", instruction="", tools=None, trigger=None, vocabulary=[], on_state=None)
+    call.llm = adapter_fake.service(key="k", model="fake-1", voice="Alto", instruction="", tools=None, trigger=None, vocabulary=[], on_state=None, on_expired=None)
     with pytest.raises(NextCall) as told:
         asyncio.run(call.apply("fake-2", "Bass"))
     assert (str(told.value), call.model, call.voice, call.llm.voice) == ("fake-2 answers from the next call", "fake-1", "Bass", "Bass")
+    assert [(e["kind"], e["call"], e["voice"]) for e in engine.journal.read(since=0) if e["kind"] == "call.voice"] == [("call.voice", call.id, "Bass")]
+
+
+def test_voice_picks_made_during_a_swap_reconnect_once_for_the_last_one(tmp_path, adapter_fake, monkeypatch):
+    from types import SimpleNamespace
+
+    from citadel.voice import Call
+
+    engine = SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path))
+    call = Call(engine, "audio")
+    call.llm = adapter_fake.service(key="k", model="fake-1", voice="Alto", instruction="", tools=None, trigger=None, vocabulary=[], on_state=None, on_expired=None)
+    call.llm.seeded.set()  # the opening session takes input
+    swaps = []
+
+    async def slow(service, model, voice):  # a reconnect whose session takes input a moment later, in which more picks arrive
+        swaps.append((voice, service.seeded.is_set()))  # a swap starting while the last session is not ready would overlap it
+        service.seeded.clear()
+        service.voice = voice
+        asyncio.get_running_loop().call_later(0.05, service.seeded.set)
+
+    monkeypatch.setattr(adapter_fake, "reconfigure", slow)
+
+    async def picks():
+        await asyncio.gather(call.apply(None, "Bass"), *[call.apply(None, v) for v in ("Zed", "Alto", "Bass2", "Final")])
+
+    asyncio.run(picks())
+    assert (swaps, call.voice, call.llm.voice) == ([("Bass", True), ("Final", True)], "Final", "Final")
+    assert [e["voice"] for e in engine.journal.read(since=0) if e["kind"] == "call.voice"] == ["Bass", "Final"]
 
 
 def test_calls_opened_within_one_second_have_their_own_ids(monkeypatch):
@@ -331,12 +360,99 @@ def test_the_vocabulary_is_cut_at_a_hundred_terms_and_off_when_the_env_says_zero
     assert _call(adapter_fake, many, Journal(tmp_path))._vocabulary() == []
 
 
-def test_only_watch_note_and_order_register_in_the_background(adapter_fake, tmp_path):
+ALL = {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "note", "order", "memory", "watch", "recall", "limit"}
+
+
+@pytest.mark.parametrize(
+    ("search", "every", "background"),
+    [("1", {"stop_talking", "mute", "tool_search", "tool_run"}, {"stop_talking", "mute"}), ("", ALL | {"stop_talking", "mute"}, {"stop_talking", "mute"})],
+)
+def test_a_call_offers_the_stop_the_mute_and_the_two_doors_or_every_tool_directly(adapter_fake, tmp_path, monkeypatch, search, every, background):
     from types import SimpleNamespace
 
+    monkeypatch.setenv("CITADEL_TOOL_SEARCH", search)
     registered = {}
     call = _call(adapter_fake, {}, Journal(tmp_path))
     call.llm = SimpleNamespace(register_function=lambda name, run, cancel_on_interruption: registered.update({name: cancel_on_interruption}))
     call._handlers()
-    assert {name for name, cancel in registered.items() if not cancel} == {"watch", "note", "order"}
-    assert set(registered) == {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_status", "note", "order", "watch", "recall", "limit"}
+    assert {name for name, cancel in registered.items() if not cancel} == background
+    assert (set(registered), {s.name for s in call._tools().standard_tools}) == (every, every)
+    assert ("\n  - `watch(chat, on: true|false)`\n" in voice.instruction([])) == (search == "1")
+
+
+@pytest.mark.parametrize(("switched", "answered", "waiting"), [(False, ["Sent to newborn."], []), (True, [], [("main", "chat_send: Sent to newborn.")])])
+def test_a_deed_that_ends_after_he_left_its_lane_waits_in_that_lane(tmp_path, adapter_fake, switched, answered, waiting):
+    from types import SimpleNamespace
+
+    from citadel import tools
+    from citadel.voice import Call
+
+    born = {"id": "machine-one:newborn", "machine": "machine-one", "name": "newborn", "state": "idle"}
+
+    async def scene():
+        gate = asyncio.Event()
+
+        class Chats:
+            async def send(self, chat, text):
+                await gate.wait()
+
+        held = []
+        fleet = SimpleNamespace(rows=lambda: {born["id"]: born})
+        lanes = SimpleNamespace(wait=lambda lane, text: held.append((lane, text)))
+        engine = SimpleNamespace(
+            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path), chats=Chats(), fleet=fleet, ledger=None, pointed=None, quota=None, memory=None, lanes=lanes
+        )
+        call = Call(engine, "audio")
+        got = []
+
+        async def result_callback(text):
+            got.append(text)
+
+        params = SimpleNamespace(arguments={"chat": "newborn", "prompt": "go"}, result_callback=result_callback)
+        runner = asyncio.ensure_future(call._runner_of(next(t for t in tools.TOOLS if t.name == "chat_send"))(params))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        if switched:
+            call.lane, call.id = "l-20261221-120000", "c-after-the-switch"
+        gate.set()
+        await runner
+        return got, held
+
+    assert asyncio.run(scene()) == (answered, waiting)
+
+
+@pytest.mark.parametrize(
+    ("windows", "failed_ago", "due"),
+    [
+        ([1200, 1200, 1200], None, True),
+        ([1199, 1200, 1200], None, False),  # one report under the line: a transient spike, not the context
+        ([1200, 1200], None, False),
+        ([1200, 1200, 1200], 59, False),
+        ([1200, 1200, 1200], 60, True),
+    ],
+)
+def test_compaction_is_due_when_three_reports_in_a_row_reach_the_line(adapter_fake, monkeypatch, windows, failed_ago, due):
+    import time
+    from types import SimpleNamespace
+
+    from citadel.voice import Call
+
+    monkeypatch.setenv("CITADEL_COMPACT_AT", "1200")
+    call = Call(SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=None), "audio")
+    call.windows.extend(windows)
+    if failed_ago is not None:
+        call._compact_failed = time.time() - failed_ago
+    assert call._compact_due() is due
+
+
+def test_the_compaction_line_defaults_to_seventy_percent_of_the_context(adapter_fake, monkeypatch):
+    from types import SimpleNamespace
+
+    from citadel.voice import Call
+
+    monkeypatch.delenv("CITADEL_COMPACT_AT", raising=False)
+    call = Call(SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=None), "audio")
+    call.windows.extend([2799, 2800, 2800])  # fake-1's context is 4000
+    below = call._compact_due()
+    call.windows.append(2800)
+    assert (below, call._compact_due()) == (False, True)

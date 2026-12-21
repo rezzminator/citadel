@@ -1,0 +1,120 @@
+"""The call as the owner has it: a real engine on a port, a real WebRTC line, recorded speech."""
+
+import asyncio
+import contextlib
+import socket
+from pathlib import Path
+
+import httpx
+import uvicorn
+from microphone import Microphone
+from test_server import TOKEN, FakeFleet, FakeLedger
+
+from citadel.server import Engine, app_make
+
+SPEECH = Path(__file__).parent / "fixtures" / "speech.wav"
+
+
+@contextlib.asynccontextmanager
+async def served(state):
+    """An engine serving `state` on a free port, a client with its page key, and what stops the engine."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    engine = Engine(state, port, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger())
+    server = uvicorn.Server(uvicorn.Config(app_make(engine), host="127.0.0.1", port=port, log_config=None, timeout_graceful_shutdown=1))
+    running = asyncio.ensure_future(server.serve())
+
+    async def stop():
+        server.should_exit = True
+        await running
+
+    await until(lambda: server.started, "the engine serving", engine)
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", headers={"X-Citadel-Key": TOKEN}, timeout=20) as http:
+        try:
+            yield engine, http, stop
+        finally:
+            await stop()
+
+
+async def until(holds, what, engine, seconds=15.0):
+    deadline = asyncio.get_running_loop().time() + seconds
+    while not holds():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError(f"{what} did not happen within {seconds} s; the journal: {[(e['kind'], e.get('reason')) for e in engine.journal.read()][-12:]}")
+        await asyncio.sleep(0.02)
+
+
+def heard(engine):
+    """Each spoken turn the voice answered: (its lane, his words, the voice's words)."""
+    lanes, said, turns = {}, {}, []
+    for event in engine.journal.read():
+        if event["kind"] == "call.start":
+            lanes[event["call"]] = event["lane"]
+        elif event["kind"] == "user.words" and event["final"]:
+            said[event["call"]] = event["text"]
+        elif event["kind"] == "voice.words":
+            turns.append((lanes[event["call"]], said.pop(event["call"], None), event["text"]))
+    return turns
+
+
+class Word:
+    """The spotter's seam: hears the word in the first piece that comes after `said` is set."""
+
+    said = False
+
+    def reset(self):
+        pass
+
+    def hears(self, pcm):
+        heard, self.said = self.said, False
+        return heard
+
+
+def test_his_speech_is_heard_and_answered_in_every_tab_through_switches_a_reset_mutes_and_restarts_and_never_while_muted(tmp_path, monkeypatch, adapter_fake):
+    monkeypatch.setenv("CITADEL_ADAPTER", "fake")
+    turn = ("his words", "Heard: his words")
+
+    async def speak(engine, microphone, word=False):
+        before, played = len(heard(engine)), microphone.heard
+        if word:  # muted: what he says goes nowhere, until the word
+            await until(lambda: engine.asleep, "the line sleeping", engine)
+            await microphone.say(SPEECH)
+            assert (engine.call, len(heard(engine))) == (None, before)
+            engine.spotter.said = True
+        await microphone.say(SPEECH)
+        await until(lambda: len(heard(engine)) > before and not engine.call.voice_on, "an answer to his speech", engine)
+        await until(lambda: microphone.heard > played, "the answer's audio reaching the page", engine)
+
+    async def scene():
+        async with served(tmp_path) as (engine, http, _):
+            engine.spotter = Word()
+            async with Microphone(http) as microphone:
+                await until(lambda: engine.call, "the call opening", engine)
+                await speak(engine, microphone)
+                lane = (await http.post("/api/lanes", json={"name": "Builds"})).json()["focused"]
+                await http.post("/api/focus", json={"lane": "main"})
+                await http.post("/api/focus", json={"lane": lane})  # three switches at once, as a drag past a tab makes them
+                await speak(engine, microphone)
+                await http.post(f"/api/lanes/{lane}/reset")
+                await speak(engine, microphone)
+                await http.post("/api/mute", json={"muted": True})
+                await speak(engine, microphone, word=True)
+                await http.post("/api/mute", json={"muted": True})
+                await http.post("/api/focus", json={"lane": "main"})
+                await http.post("/api/mute", json={"muted": False})  # the button, on the other tab
+                await speak(engine, microphone)
+                await http.post("/api/mute", json={"muted": True})
+            async with Microphone(http) as microphone:  # a page opened while muted
+                await speak(engine, microphone, word=True)
+                await http.post("/api/mute", json={"muted": True})
+        async with served(tmp_path) as (engine, http, stop), Microphone(http) as microphone:  # a restart while muted
+            engine.spotter = Word()
+            await speak(engine, microphone, word=True)
+            await stop()  # with the page's line still open
+            return lane, heard(engine), [e["reason"] for e in engine.journal.read() if e["kind"] == "call.end"], [e["text"] for e in engine.journal.read() if e["kind"] == "error"]
+
+    lane, turns, ends, errors = asyncio.run(scene())
+    assert turns == [("main", *turn), (lane, *turn), (lane, *turn), (lane, *turn), ("main", *turn), ("main", *turn), ("main", *turn)]
+    assert ends == ["switched", "switched", "switched", "reset", "muted", "muted", "muted", "muted", "engine stop"]
+    assert errors == []

@@ -93,7 +93,6 @@ export class Line {
     this.ctx = ctx;
     this.onState = onState;
     this.client = null;
-    this.muted = false;
     this.speaker = new Audio();
     this.speaker.autoplay = true;
   }
@@ -104,7 +103,6 @@ export class Line {
 
   async start() {
     if (this.client) return;
-    this.muted = false;
     this.onState('opening');
     const transport = new SmallWebRTCTransport({ webrtcRequestParams: { endpoint: `${this.api.origin}/api/offer`, headers: this.api.headers() } });
     const client = new PipecatClient({
@@ -137,7 +135,7 @@ export class Line {
     } catch (err) {
       if (this.client !== client) return;
       const denied = err?.name === 'NotAllowedError' || /permission|denied/i.test(String(err?.message));
-      this.ended('failed', denied ? 'The browser refused the microphone. Allow it for this page (the icon left of the address), then press Call again.' : `The call could not be opened: ${err?.message ?? err}`);
+      this.ended('failed', denied ? 'The browser refused the microphone. Allow it for this page (the icon left of the address), then reload the page.' : `The call could not be opened: ${err?.message ?? err}`);
     }
   }
 
@@ -155,9 +153,4 @@ export class Line {
     if (this.client) this.ended('closed');
   }
 
-  // Microphone off or on; the call stays open.
-  mute(on) {
-    this.muted = on;
-    this.client?.enableMic(!on);
-  }
 }

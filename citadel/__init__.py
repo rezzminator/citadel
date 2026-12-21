@@ -9,9 +9,14 @@
 - fleet.py    the fleet watcher: listings become fleet events, a finished answer becomes chat.answered
 - ledger.py   memory: standing orders, storylines, notes, watches, and the wake a call starts from
 - tools.py    the tools the voice holds
+- lanes.py    the tabs: separate conversations, the focused one, mute, each lane's handle and waiting news
 - voice.py    one call: the voice pipeline, and its frames turned into events
+- ear.py      the wake word: what listens on this machine while Citadel is muted
 - server.py   the local HTTP server: the page, the audio connection, the events socket
 - cli.py      the `citadel` command
+- dev.py      hot reload: the newest code of a checkout, live after each quiet moment
+- window.py   where the page's window sits, saved and restored
+- app.py      the Spotlight app: its bundle, icon, launcher and build decision
 """
 
 from importlib.metadata import version

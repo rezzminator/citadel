@@ -45,9 +45,21 @@ def _settings(monkeypatch, silence=None):
         monkeypatch.delenv("CITADEL_SILENCE_MS", raising=False)
     else:
         monkeypatch.setenv("CITADEL_SILENCE_MS", silence)
-    service = Gemini().service(key="k", model="models/gemini-4-live", voice="Charon", instruction="", tools=None, trigger=None, vocabulary=["alpha"], on_state=lambda *a: None)
+    service = Gemini().service(key="k", model="models/gemini-4-live", voice="Charon", instruction="", tools=None, trigger=None, vocabulary=["alpha"], on_state=lambda *a: None, on_expired=lambda: None)
     assert isinstance(service, gemini.Live)
     return service
+
+
+def test_a_non_blocking_tool_adds_no_words_to_the_instruction():
+    service = Gemini().service(key="k", model="models/gemini-4-live", voice="Charon", instruction="Be brief.", tools=None, trigger=None, vocabulary=[], on_state=lambda *a: None, on_expired=lambda: None)
+
+    async def run(params):
+        return None
+
+    service.register_function("stop_talking", run, cancel_on_interruption=False)
+    service._sync_extension_tools()
+    service._compose_system_instruction()
+    assert (service._settings.system_instruction, service._function_is_async("stop_talking")) == ("Be brief.", True)
 
 
 @pytest.mark.parametrize(("silence", "ms"), [(None, 600), ("900", 900), ("", 600)])
@@ -79,3 +91,114 @@ def test_the_vocabulary_biases_the_input_transcription_and_none_leaves_pipecats_
     config = LiveConnectConfig(input_audio_transcription=AudioTranscriptionConfig())
     asyncio.run(service._connection_task_handler(config))
     assert [t.custom_vocabulary for t in seen] == [sent]
+
+
+@pytest.mark.parametrize(
+    ("error", "handle", "waits", "expired"),
+    [
+        ("1006 None. abnormal closure [internal]", "h-1", [], 0),
+        ("1008 None. BidiGenerateContent session is already connected to an existing client", None, [3.0], 1),
+        ("1008 None. BidiGenerateContent session not found or expired", None, [], 1),
+    ],
+)
+def test_a_handle_google_refuses_is_given_up_at_once_while_other_drops_resume_with_it(monkeypatch, error, handle, waits, expired):
+    import asyncio
+
+    from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+
+    from citadel.adapter import gemini
+
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    async def base(self, error):
+        return True
+
+    monkeypatch.setattr(gemini.asyncio, "sleep", sleep)
+    monkeypatch.setattr(GeminiLiveLLMService, "_handle_connection_error", base)
+    service = _settings(monkeypatch)
+    service._session_resumption_handle = "h-1"
+    told = []
+    service._on_expired = lambda: told.append(service._session_resumption_handle)
+    again = asyncio.run(service._handle_connection_error(Exception(error)))
+    assert (again, service._session_resumption_handle, slept, told) == (not expired, handle, waits, [None] * expired)
+
+
+def test_a_turn_google_ends_early_is_logged_with_its_reason(monkeypatch):
+    import asyncio
+
+    from google.genai.types import LiveServerContent, LiveServerMessage, TurnCompleteReason
+    from loguru import logger
+
+    lines = []
+    sink = logger.add(lambda line: lines.append(line.record["message"]))
+    message = LiveServerMessage(server_content=LiveServerContent(turn_complete_reason=TurnCompleteReason.MALFORMED_FUNCTION_CALL))
+    asyncio.run(_settings(monkeypatch)._handle_server_message(message))
+    logger.remove(sink)
+    assert [line for line in lines if "ended early" in line] == [f"the turn ended early: {TurnCompleteReason.MALFORMED_FUNCTION_CALL}"]
+
+
+class _Models:
+    def __init__(self, text):
+        self.text, self.asked = text, []
+
+    async def generate_content(self, *, model, contents, config):
+        self.asked.append((model, contents, config.system_instruction, config.response_json_schema, config.response_mime_type))
+        return type("Answer", (), {"text": self.text})()
+
+
+def _client(monkeypatch, text):
+    models = _Models(text)
+    monkeypatch.setattr("google.genai.Client", lambda api_key: type("Client", (), {"aio": type("Aio", (), {"models": models})()})())
+    return models
+
+
+@pytest.mark.parametrize(("model_env", "model"), [(None, "models/gemini-3.5-flash-lite"), ("models/other", "models/other")])
+def test_text_asks_the_cheap_model_for_json_by_schema_and_parses_the_answer(monkeypatch, model_env, model):
+    import asyncio
+
+    monkeypatch.delenv("CITADEL_COMPACT_MODEL", raising=False)
+    if model_env:
+        monkeypatch.setenv("CITADEL_COMPACT_MODEL", model_env)
+    models = _client(monkeypatch, '{"add": []}')
+    schema = {"type": "object"}
+    assert asyncio.run(Gemini().text("k", "be brief", "the transcript", schema)) == {"add": []}
+    assert models.asked == [(model, "the transcript", "be brief", schema, "application/json")]
+
+
+@pytest.mark.parametrize(("text", "message"), [("no json", "did not answer JSON: 'no json'"), ("[1]", "answered list, not an object"), (None, "did not answer JSON: ''")])
+def test_text_that_is_not_a_json_object_is_an_error_naming_the_model(monkeypatch, text, message):
+    import asyncio
+
+    _client(monkeypatch, text)
+    with pytest.raises(RuntimeError, match=message):
+        asyncio.run(Gemini().text("k", "s", "u", {}))
+
+
+def test_another_voice_takes_a_fresh_session_seeded_from_the_context_never_the_resumption_handle():
+    import asyncio
+    from types import SimpleNamespace
+
+    from citadel.adapter.gemini import Gemini
+
+    steps = []
+
+    class Live:
+        seeded = asyncio.Event()
+        Settings = SimpleNamespace
+        _sent_system_instruction = "be brief"
+        _session_resumption_handle = "h-old"
+
+        async def _update_settings(self, delta):
+            steps.append(("settings", getattr(delta, "voice", None), getattr(delta, "system_instruction", None)))
+
+        async def _reconnect(self):
+            steps.append(("reconnect", self._session_resumption_handle))
+
+        async def _process_completed_function_calls(self, send_new_results):
+            steps.append(("calls", send_new_results))
+
+    asyncio.run(Gemini().reconfigure(Live(), None, "Zephyr"))
+    assert steps == [("settings", "Zephyr", None), ("settings", None, "be brief"), ("reconnect", None), ("calls", False)]

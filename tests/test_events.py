@@ -38,7 +38,7 @@ def test_every_field_of_every_kind_is_required():
         ("point", {"chat": 7}, "point.chat: int is not str or NoneType"),
         (
             "call.start",
-            {"call": "c-1", "adapter": "a", "mode": "video", "model": "m", "voice": "v", "context": 4000, "trigger": 3200},
+            {"call": "c-1", "lane": "main", "adapter": "a", "mode": "video", "model": "m", "voice": "v", "context": 4000, "trigger": 3200},
             "call.start.mode: 'video' is not one of ['audio', 'text']",
         ),
         (
@@ -82,6 +82,8 @@ def test_a_chat_that_left_the_fleet_is_a_change_with_no_row():
         ("chat.answered", {}, "The export is split by month."),
         ("memory.note", {}, "He wants it split by month."),
         ("memory.note", {"op": "remove", "text": None}, None),
+        ("memory.frontier", {}, "Export by month: Split the export by month."),
+        ("memory.frontier", {"op": "remove", "title": None, "text": None}, None),
         ("chat.told", {}, "The deploy needs your go."),
         ("usage", {}, None),
         ("fleet.fault", {}, None),

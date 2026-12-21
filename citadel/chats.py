@@ -165,6 +165,11 @@ async def new(name: str, folder: str, prompt: str = "") -> str:
     return (await _run("new", "--name", name, "--cwd", folder, *([prompt] if prompt else []), timeout=NEW_TIMEOUT)).strip()
 
 
+async def rename(chat_id: str, name: str) -> str:
+    """Gives the chat another name; pfm's words."""
+    return (await _run("name", await address(chat_id), name)).strip()
+
+
 def work(status_object: dict[str, Any]) -> int | None:
     """Bytes of the chat's transcript, found as `{session_id}.jsonl` under CITADEL_TRANSCRIPTS; else None."""
     session = status_object.get("session_id")

@@ -1,6 +1,9 @@
 """The voice's tools: each a schema the model sees and a handler that answers in plain words.
 
 - TOOLS: the list; Tool, Result, Ctx: the shapes the call wrapper uses.
+- offered: the tools the model holds in every turn; STOP, MUTE and all of TOOLS; with CITADEL_TOOL_SEARCH=1, STOP,
+  MUTE and the two DOORS, `tool_search` and `tool_run`, which reach the rest of TOOLS.
+- picked: the tool a `tool_run` call names, with its checked arguments.
 - cut: the one rule that keeps a long text inside CITADEL_READ_CAP; every tool's answer passes it.
 - resolve: the spoken chat name -> its id, with one fresh listing for a name no row carries yet.
 
@@ -10,7 +13,10 @@ A handler raises nothing: a failure is a Result with ok False whose text says wh
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import os
+import re
 import time
 from datetime import datetime
 from collections.abc import Awaitable, Callable
@@ -21,11 +27,13 @@ from typing import Any
 from loguru import logger
 
 from citadel import chats as chat_door
+from citadel import memory as memory_store
 from citadel.ledger import ago, history_on
 
 HISTORY_ENTRIES = 6
 OUTLINE_ENTRIES = 150
 OUTLINE_TEXT = 100  # characters of an entry an outline line shows
+FOUND = 3  # tools a tool_search shows whole when its words name none exactly
 TOOL_INPUT = 2000  # characters of a tool call's input an entries read shows
 SNIPPET = 240  # characters of an entry a search hit shows, around the first word found
 SEARCH_HITS = 30  # hits a one-chat search lists, newest first
@@ -37,8 +45,8 @@ STILL_WORKING = (
     "which may be a progress line, not a finished answer."
 )
 SENDER = (
-    "From Citadel, the owner's voice command center, written from what he said aloud. "
-    'Where it says "you" he may have meant Citadel.'
+    "From Power Agent (Citadel), the owner's voice command center, written from what he said aloud. "
+    'Where it says "you" he may have meant Power Agent.'
 )
 
 
@@ -59,6 +67,8 @@ class Ctx:
     call: str
     pointed: Any = None  # a chat id or None, or a function returning one
     quota: Any = None  # the engine's Quota, None where no engine runs
+    memory: Any = None  # the engine's frontier store (citadel.memory.Memory), None where no engine runs
+    lane: str = "main"  # the lane the call speaks in; its frontier is the one the `memory` tool keeps
 
     def point(self) -> str | None:
         return self.pointed() if callable(self.pointed) else self.pointed
@@ -308,6 +318,25 @@ async def chat_new(ctx: Ctx, name: str = "", folder: str = "", prompt: str = "")
 
 
 @_safe
+async def chat_rename(ctx: Ctx, chat: str = "", name: str = "") -> Result:
+    name = " ".join(name.split())
+    if not name:
+        return _failed("The chat needs its new name: nothing renamed.")
+    chat_id = await resolve(ctx, chat)
+    machine, old = chat_id.partition(":")[0], _name(chat_id)
+    if name == old:
+        return Result(f"It is already called {name}.", chat=chat_id)
+    await ctx.fleet.refresh()
+    if f"{machine}:{name}" in ctx.fleet.rows():
+        return _failed(f"Another chat on {machine} is already called {name}: nothing renamed.")
+    await ctx.chats.rename(chat_id, name)
+    now = f"{machine}:{name}"
+    ctx.journal.append("chat.renamed", chat=chat_id, now=now)  # his notes, its storyline and a watch follow the chat
+    await ctx.fleet.refresh()
+    return Result(f"Renamed {old} to {name}.", chat=now)
+
+
+@_safe
 async def chat_status(ctx: Ctx, chat: str = "") -> Result:
     chat_id = await resolve(ctx, chat)
     status = await ctx.chats.status(chat_id)
@@ -356,6 +385,19 @@ async def order(ctx: Ctx, op: str = "add", text: str = "", n: int = 0) -> Result
 
 
 @_safe
+async def memory(ctx: Ctx, op: str = "add", section: str = "", n: int = 0, title: str = "", text: str = "") -> Result:
+    if ctx.memory is None:
+        return _failed("No frontier is kept: the engine holds no memory store.")
+    try:
+        number = ctx.memory.change(ctx.lane, op, section, n, title, text, "voice")
+    except ValueError as error:
+        return _failed(str(error))
+    if op == "next":
+        return Result("Next step set.")
+    return Result({"add": f"Kept in {section} as [{number}].", "edit": f"Changed [{number}].", "remove": f"Removed [{number}]."}[op])
+
+
+@_safe
 async def watch(ctx: Ctx, chat: str = "", on: bool = True) -> Result:
     chat_id = await resolve(ctx, chat)
     ctx.journal.append("watch", chat=chat_id, on=on, by="voice")
@@ -373,6 +415,7 @@ _WHO = {
     "memory.order": "Standing order",
     "memory.note": "Note",
     "memory.gist": "You told him",
+    "memory.frontier": "Frontier",
     "chat.answered": "A chat answered",
     "chat.told": "A chat told you",
     "error": "A failure",
@@ -448,7 +491,7 @@ TOOLS = [
     ),
     Tool(
         "chat_new",
-        "Starts a new Claude chat on this Mac. Use it when the owner asks to open, start or create a new chat or session; folder is a path or a chat's name (default: the pointed chat's folder), prompt its first instruction.",
+        "Starts a new Claude chat on this Mac. Use it when the owner asks to open, start or create a new chat or session, or when work you lead belongs to no existing chat; folder is a path or a chat's name (default: the pointed chat's folder), prompt its first instruction.",
         _schema(
             {
                 "name": {"type": "string", "description": "the new chat's name"},
@@ -458,6 +501,12 @@ TOOLS = [
             ("name",),
         ),
         chat_new,
+    ),
+    Tool(
+        "chat_rename",
+        "Gives a chat another name, on the machine it runs on. Use it when the owner wants a chat renamed or called something else.",
+        _schema({"chat": _CHAT, "name": {"type": "string", "description": "the new name, as he said it"}}, ("chat", "name")),
+        chat_rename,
     ),
     Tool(
         "chat_status",
@@ -489,6 +538,21 @@ TOOLS = [
         order,
     ),
     Tool(
+        "memory",
+        "Keeps this conversation's frontier, your memory of it, as he speaks: add, edit or remove an item of a section (goals, decisions, findings, done, waiting; title two to four words), or set next, the one line of what comes next. An add answers the item's number; edit and remove take it.",
+        _schema(
+            {
+                "op": {"type": "string", "enum": ["add", "edit", "remove", "next"]},
+                "section": {"type": "string", "enum": list(memory_store.SECTIONS)},
+                "n": {"type": "integer"},
+                "title": {"type": "string"},
+                "text": {"type": "string"},
+            },
+            ("op",),
+        ),
+        memory,
+    ),
+    Tool(
         "watch",
         "Starts or stops waiting for a chat's next answer, which you then tell the owner. Use it when he says tell me when it is done.",
         _schema({"chat": _CHAT, "on": {"type": "boolean"}}, ("chat", "on")),
@@ -507,3 +571,150 @@ TOOLS = [
         limit,
     ),
 ]
+
+
+@_safe
+async def stop_talking(ctx: Ctx) -> Result:
+    return Result("Silent until he speaks to you again.")
+
+
+@_safe
+async def mute(ctx: Ctx) -> Result:
+    return Result("Muted: you hear nothing more until he wakes you.")
+
+
+def _usage(tool: Tool) -> str:
+    """A tool as a search shows it: its name and description, then a line per parameter."""
+    lines = [f"{tool.name}: {tool.description}"]
+    for name, spec in tool.parameters["properties"].items():
+        kind = " | ".join(spec["enum"]) if "enum" in spec else spec["type"]
+        need = ", required" if name in tool.parameters["required"] else ""
+        lines.append(f"  {name} ({kind}{need})" + (f": {spec['description']}" if "description" in spec else ""))
+    return "\n".join(lines)
+
+
+def signature(tool: Tool) -> str:
+    """A tool on one line, `name(needed, optional?: one|of|these)`: enough to run it without a search."""
+    parts = []
+    for name, spec in tool.parameters["properties"].items():
+        kind = "|".join(spec["enum"]) if "enum" in spec else {"string": "", "boolean": "true|false", "integer": "number"}[spec["type"]]
+        parts.append(name + ("" if name in tool.parameters["required"] else "?") + (f": {kind}" if kind else ""))
+    return f"{tool.name}({', '.join(parts)})"
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z]+", text.lower())
+
+
+def _found(words: str) -> list[Tool]:
+    """The tools `words` names exactly, else the FOUND best: a word counts by how few tools hold it, three times
+    more in a tool's name, so "chat", which most tools hold, decides nothing."""
+    named = [tool for tool in TOOLS if tool.name in re.findall(r"[a-z_]+", words.lower())]
+    if named:
+        return named
+
+    def holds(text: str, word: str) -> bool:
+        return any(word == o or (min(len(word), len(o)) >= 4 and (word.startswith(o) or o.startswith(word))) for o in _words(text))
+
+    texts = {tool.name: _usage(tool) for tool in TOOLS}
+    held = {word: sum(holds(text, word) for text in texts.values()) for word in set(_words(words))}
+    rare = {word: math.log(len(TOOLS) / count) for word, count in held.items() if count}
+
+    def score(tool: Tool) -> float:
+        return sum(weight * (3 * holds(tool.name, word) + holds(texts[tool.name], word)) for word, weight in rare.items())
+
+    ranked = sorted(((score(tool), -at) for at, tool in enumerate(TOOLS)), reverse=True)
+    return [TOOLS[-at] for points, at in ranked[:FOUND] if points]
+
+
+@_safe
+async def tool_search(ctx: Ctx, words: str = "") -> Result:
+    found = _found(words)
+    if not found:
+        return Result(f"No tool matches “{words}”. All of them: {', '.join(tool.name for tool in TOOLS)}.")
+    return Result("\n".join(_usage(tool) for tool in found))
+
+
+_TYPES = {"string": str, "integer": int, "boolean": bool}
+
+
+def picked(name: str = "", args: Any = "") -> tuple[Tool, dict[str, Any]]:
+    """The tool a tool_run names and its arguments; ValueError says what is wrong and how that tool is called."""
+    tool = next((one for one in (*TOOLS, STOP, MUTE) if one.name == name), None)
+    if tool is None:
+        raise ValueError(f"There is no tool {name!r}. The tools: {', '.join(one.name for one in TOOLS)}.")
+    try:
+        given = args if isinstance(args, dict) else json.loads(args or "{}")
+    except ValueError as error:
+        raise ValueError(f"args is not JSON ({error}). {_usage(tool)}") from None
+    if not isinstance(given, dict):
+        raise ValueError(f"args must be a JSON object. {_usage(tool)}")
+    known = tool.parameters["properties"]
+    wrong = [f"{key} is no parameter" for key in given if key not in known]
+    wrong += [f"{key} is missing" for key in tool.parameters["required"] if key not in given]
+    for key, value in given.items():
+        if key not in known:
+            continue
+        kind = known[key]["type"]
+        if not isinstance(value, _TYPES[kind]) or (kind == "integer" and isinstance(value, bool)):
+            wrong.append(f"{key} must be of type {kind}")
+        elif "enum" in known[key] and value not in known[key]["enum"]:
+            wrong.append(f"{key} must be one of {', '.join(known[key]['enum'])}")
+    if wrong:
+        raise ValueError(f"Not run: {'; '.join(wrong)}. {_usage(tool)}")
+    return tool, given
+
+
+@_safe
+async def tool_run(ctx: Ctx, name: str = "", args: Any = "") -> Result:
+    try:
+        tool, given = picked(name, args)
+    except ValueError as error:
+        return _failed(str(error))
+    return await tool.handler(ctx, **given)
+
+
+STOP = Tool(
+    "stop_talking",
+    "Makes you silent at once, and is your whole answer: no word before it, none after. Use it when the owner tells you to stop, be quiet or say nothing, when his words were not meant for you, or when you have nothing new to say.",
+    _schema({}),
+    stop_talking,
+)
+
+MUTE = Tool(
+    "mute",
+    "Mutes you: this call ends and you hear nothing until the owner says your name. It is your whole answer: no word before it, none after. Use it when he tells you to mute, go to sleep, stop listening or leave him alone.",
+    _schema({}),
+    mute,
+)
+
+DOORS = [
+    Tool(
+        "tool_search",
+        "Finds your tools by name or by what they do, and answers how each is called. Use it when a tool's one-line form does not tell you which tool or which values to use.",
+        _schema({"words": {"type": "string", "description": "tool names, or words for what you want done"}}, ("words",)),
+        tool_search,
+    ),
+    Tool(
+        "tool_run",
+        "Runs one of your tools by its name, with its parameters.",
+        _schema(
+            {
+                "name": {"type": "string", "description": "the tool's name"},
+                "args": {"type": "string", "description": 'its parameters as one JSON object, such as {"chat": "payments", "what": "last"}; {} for none'},
+            },
+            ("name", "args"),
+        ),
+        tool_run,
+    ),
+]
+
+
+def searched() -> bool:
+    """Whether the tools sit behind the search (CITADEL_TOOL_SEARCH=1). Off by default: in tests/exam.py the voice behind it
+    left 2 of 12 requests without an answer and took twice as long, for about 900 tokens less a turn."""
+    return os.environ.get("CITADEL_TOOL_SEARCH", "").strip() == "1"
+
+
+def offered() -> list[Tool]:
+    return [STOP, MUTE, *(DOORS if searched() else TOOLS)]

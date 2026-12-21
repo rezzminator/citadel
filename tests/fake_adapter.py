@@ -5,19 +5,27 @@ its usage, the way a live service does. Tests register it through the adapter re
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from typing import Any
 
 from pipecat.frames.frames import (
     ErrorFrame,
+    FunctionCallFromLLM,
+    FunctionCallResultFrame,
     InputTextRawFrame,
     LLMContextFrame,
     StartFrame,
+    TranscriptionFrame,
+    TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import LLMService
 
 from citadel.adapter import Adapter, Limit, Model, Refusal, Voice
@@ -27,15 +35,21 @@ TOKENS = Limit("tokens-minute", "tokens a minute", "tokens", 5000, 60, SOURCE)
 SESSIONS = Limit("sessions-day", "sessions a day", "sessions", 3, 86400, SOURCE)
 TURNS = Limit("turns-hour", "turns an hour", "turns", 10, 3600, SOURCE)
 PROMPT, COMPLETION = 1200, 40  # what every answer costs
+CALL = "call "  # "call {tool} {json}" calls the tool mid-reply, then talks on, as a live model may
+SPOKEN = "his words"  # what every utterance on an audio line is transcribed as
+NOTHING = "nothing"  # a typed line starting with this gets no answer, as a turn the model ends empty
+GONE = "gone"  # a handle the service no longer takes
 REFUSE = "refuse"  # a typed line starting with this is refused for the token limit
 
 
 class Service(LLMService):
-    def __init__(self, *, voice: str, on_state: Any):
+    def __init__(self, *, voice: str, on_state: Any, on_expired: Any, handle: str | None):
         super().__init__()
         self.voice = voice
-        self._on_state = on_state
+        self._on_state, self._on_expired, self._handle = on_state, on_expired, handle
+        self.resting = False
         self.seeded = asyncio.Event()
+        self.listening = False
 
     def can_generate_metrics(self) -> bool:
         return True  # as a live service does: its usage reaches the pipeline as a MetricsFrame
@@ -46,21 +60,54 @@ class Service(LLMService):
             return  # a live session holds its own context: the opening context only seeds it
         await self.push_frame(frame, direction)
         if isinstance(frame, StartFrame):
+            if self.resting:
+                return
             self._on_state("connecting", None)
+            if self._handle == GONE:
+                self._on_expired()
+                return
             self._on_state("ready", None)
             self.seeded.set()
         elif isinstance(frame, InputTextRawFrame):
             await self._answer(frame.text)
+        elif isinstance(frame, VADUserStartedSpeakingFrame):
+            self.listening = self.seeded.is_set()  # a session that takes no input hears nothing
+        elif isinstance(frame, VADUserStoppedSpeakingFrame) and self.listening:  # both frames pass here twice, from the vad and from the aggregator
+            self.listening = False
+            await self.push_frame(TranscriptionFrame(text=SPOKEN, user_id="", timestamp=""), FrameDirection.UPSTREAM)
+            await self._answer(SPOKEN)
 
     async def _answer(self, text: str) -> None:
+        if text.startswith(NOTHING):
+            return
         if text.startswith(REFUSE):
             await self.push_frame(ErrorFrame(error="429 over the fake tokens limit, retry in 12s"))
             return
         await self.push_frame(TTSStartedFrame())
+        if text.startswith(CALL):
+            await self.push_frame(TTSTextFrame(text="Heard: ", text_type="sentence"))
+            _, tool, args = text.split(" ", 2)
+            self.answered = asyncio.Event()
+            await self.run_function_calls([FunctionCallFromLLM(function_name=tool, tool_call_id="t-1", arguments=json.loads(args), context=None)])
+            self.create_task(self._talk_on())
+            return
+        await self.push_frame(TTSAudioRawFrame(audio=b"\x10\x00" * 4800, sample_rate=24000, num_channels=1))
         await self.push_frame(TTSTextFrame(text=f"Heard: {text}", text_type="sentence"))
         await self.start_llm_usage_metrics(
             LLMTokenUsage(prompt_tokens=PROMPT, completion_tokens=COMPLETION, total_tokens=PROMPT + COMPLETION)
         )
+        await self.push_frame(TTSStoppedFrame())
+
+
+    async def push_frame(self, frame: Any, direction: Any = FrameDirection.DOWNSTREAM) -> None:
+        if isinstance(frame, FunctionCallResultFrame):
+            self.answered.set()
+        await super().push_frame(frame, direction)
+
+    async def _talk_on(self) -> None:
+        await self.answered.wait()
+        await self.push_frame(TTSStartedFrame())
+        await self.push_frame(TTSTextFrame(text="Understood, standing by.", text_type="sentence"))
         await self.push_frame(TTSStoppedFrame())
 
 
@@ -76,11 +123,27 @@ class Fake(Adapter):
     voices = (Voice("Alto", "warm"), Voice("Bass", "deep"))
     model = "fake-1"
     voice = "Alto"
+    answer: dict[str, Any] = {"add": [], "edit": [], "remove": [], "next": ""}  # what `text` answers; a test sets it
+    texts: list[tuple[str, str, dict]] = []  # every text call: (system, user, schema)
+    resumes: list[tuple[str, str | None]] = []  # every session swap: (instruction, handle)
 
-    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any) -> Any:
-        service = Service(voice=voice, on_state=on_state)
+    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any, on_expired: Any, handle: str | None = None) -> Any:
+        service = Service(voice=voice, on_state=on_state, on_expired=on_expired, handle=handle)
         service.vocabulary = vocabulary
+        service.opened_with = handle
         return service
+
+    def handle(self, service: Any) -> str | None:
+        return f"h-{len(self.resumes) + 1}"  # a new one after every swap, as a live session's updates give
+
+    async def rest(self, service: Any) -> None:
+        service.seeded.clear()
+        service.resting = True
+
+    async def resume(self, service: Any, instruction: str, handle: str | None) -> None:
+        service.resting = False
+        self.resumes.append((instruction, handle))
+        service.seeded.set()
 
     async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:
         if model:
@@ -100,3 +163,7 @@ class Fake(Adapter):
 
     async def sample(self, *, key: str, model: str, voice: str, text: str) -> bytes:
         return f"RIFF {voice}: {text}".encode()
+
+    async def text(self, key: str, system: str, user: str, schema: dict[str, Any]) -> dict[str, Any]:
+        self.texts.append((system, user, schema))
+        return self.answer

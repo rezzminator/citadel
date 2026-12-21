@@ -1,4 +1,5 @@
 import asyncio
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -6,6 +7,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import citadel
+from citadel import voice
 from citadel.server import Engine, app_make
 
 TOKEN = "page-token-for-tests"
@@ -32,8 +34,8 @@ class FakeFleet:
 class FakeLedger:
     state = {"orders": [], "notes": [], "storylines": {}, "watches": [], "last_turns": []}
 
-    def wake(self, rows, budget, history=True, closing=False):
-        return "The fleet is quiet."
+    def wake(self, rows, budget, history=True, closing=False, frontier=(), turns=None):
+        return "\n".join(["The fleet is quiet.", *frontier])
 
 
 def receive(socket):
@@ -71,7 +73,7 @@ def test_the_events_socket_needs_the_page_token(engine):
         with client.websocket_connect(f"/api/events?since=1&k={TOKEN}") as socket:
             hello = receive(socket)
     assert refused.value.code == 1008
-    assert hello == {"hello": {"seq": 1, "version": citadel.__version__}}
+    assert hello == {"hello": {"seq": 1, "version": citadel.__version__, "pid": os.getpid()}}
 
 
 def test_the_events_socket_replays_since_then_continues_live(engine):
@@ -82,7 +84,7 @@ def test_the_events_socket_replays_since_then_continues_live(engine):
         engine.journal.append("watch", chat="mac:beta", on=True, by="page")
         got.append(receive(socket))
     assert [g.get("hello") or (g["seq"], g["kind"]) for g in got] == [
-        {"seq": 3, "version": citadel.__version__},
+        {"seq": 3, "version": citadel.__version__, "pid": os.getpid()},
         (2, "point"),
         (3, "engine.start"),
         (4, "watch"),
@@ -97,7 +99,7 @@ def test_ask_opens_a_text_call_on_the_adapter_and_meters_what_it_spent(engine):
     events = [{k: v for k, v in e.items() if k not in ("seq", "t")} for e in engine.journal.read()]
     started = next(e for e in events if e["kind"] == "call.start")
     assert answer == {"spoken": "Heard: which chats run?", "deeds": [], "call": started["call"]}
-    assert started == {"kind": "call.start", "call": answer["call"], "adapter": "fake", "mode": "text", "model": "fake-1", "voice": "Alto", "context": 4000, "trigger": 3200}
+    assert started == {"kind": "call.start", "call": answer["call"], "lane": "main", "adapter": "fake", "mode": "text", "model": "fake-1", "voice": "Alto", "context": 4000, "trigger": 3200}
     assert [e for e in events if e["kind"] == "usage"] == [
         {"kind": "usage", "call": answer["call"], "prompt": 1200, "completion": 40, "reasoning": None, "audio_in": None, "audio_out": None, "window": 1200, "tokens": 1240}
     ]
@@ -105,6 +107,25 @@ def test_ask_opens_a_text_call_on_the_adapter_and_meters_what_it_spent(engine):
     assert metered[-1] == [("tokens-minute", 1240), ("sessions-day", 1)]
     assert [(m["limit"], m["used"]) for m in state["quota"]["meters"]] == [("tokens-minute", 1240), ("sessions-day", 1)]
     assert (state["settings"]["adapter"], state["settings"]["voices"]) == ("fake", [{"id": "Alto", "word": "warm"}, {"id": "Bass", "word": "deep"}])
+
+
+@pytest.mark.parametrize(("search", "call_it"), [("", "call stop_talking {}"), ("1", 'call tool_run {"name": "stop_talking", "args": "{}"}')])
+def test_a_silenced_voice_says_nothing_more_and_keeps_its_news_until_he_speaks_and_it_answers(engine, monkeypatch, search, call_it):
+    monkeypatch.setenv("CITADEL_TOOL_SEARCH", search)
+    headers = {"X-Citadel-Key": TOKEN}
+    waiting = lambda: engine.lanes.view()["lanes"][0]["waiting"]  # noqa: E731
+    with TestClient(app_make(engine)) as client:
+        silenced = client.post("/api/ask", json={"text": call_it}, headers=headers).json()
+        engine.journal.append("chat.answered", chat="mac:alpha", head="the build is green", chars=18, seconds=3.0, watched=True)
+        during = (client.get("/api/state", headers=headers).json()["call"]["quiet"], waiting())
+        told = []
+        engine.call.tell = lambda text: _told(told, text)
+        spoken = client.post("/api/ask", json={"text": "and now?"}, headers=headers).json()["spoken"]
+        poll(lambda: told, "the held news being told")
+        after = (client.get("/api/state", headers=headers).json()["call"]["quiet"], waiting())
+    assert silenced["spoken"] == "Heard:"  # what it said before the call stands; the goodbye after it is dropped
+    assert [(d["tool"], d["ok"]) for d in silenced["deeds"]] == [("stop_talking", True)]
+    assert (during, spoken, told, after) == ((True, 1), "Heard: and now?", ["Held for him until now: alpha answered: the build is green"], (False, 0))
 
 
 @pytest.mark.parametrize(
@@ -229,7 +250,144 @@ def test_settings_naming_an_adapter_that_does_not_load_are_refused_with_its_erro
 
 
 def test_the_restart_mark_is_taken_once(tmp_path):
-    from citadel.server import CARRY_ON, carry_on_take
+    from citadel.server import carry_on_mark, carry_on_take
 
-    (tmp_path / CARRY_ON).touch()
-    assert (carry_on_take(tmp_path), carry_on_take(tmp_path)) == (True, False)
+    carry_on_mark(tmp_path, "the-page-key")
+    assert (carry_on_take(tmp_path), carry_on_take(tmp_path)) == ("the-page-key", None)
+
+
+def poll(condition, what, seconds=5.0):
+    """Waits until `condition()` holds, or fails naming `what`."""
+    import time as clock
+
+    deadline = clock.monotonic() + seconds
+    while not condition():
+        if clock.monotonic() > deadline:
+            raise AssertionError(f"{what} did not happen within {seconds} seconds")
+        clock.sleep(0.02)
+
+
+def test_lanes_keep_their_own_calls_swap_the_session_behind_one_pipeline_and_come_back_after_a_restart(engine, tmp_path, adapter_fake):
+    headers = {"X-Citadel-Key": TOKEN}
+    adapter_fake.resumes = []
+    with TestClient(app_make(engine)) as client:
+        first = client.post("/api/ask", json={"text": "remember alpha"}, headers=headers).json()["call"]
+        pipeline = engine.call
+        made = client.post("/api/lanes", json={"name": "Builds"}, headers=headers).json()
+        lane = made["focused"]
+        second = client.post("/api/ask", json={"text": "remember beta", "lane": lane}, headers=headers).json()["call"]
+        engine.journal.append("watch", chat="mac:alpha", on=True, by="voice")
+        back = client.post("/api/focus", json={"lane": "main"}, headers=headers).json()
+        engine.journal.append("chat.answered", chat="mac:alpha", head="the build is green", chars=18, seconds=3.0, watched=True)
+        waiting = client.get("/api/lanes", headers=headers).json()["lanes"][1]["waiting"]
+        told = []
+        engine.call.tell = lambda text: _told(told, text)
+        client.post("/api/focus", json={"lane": lane}, headers=headers)
+        poll(lambda: told, "the waiting news being told")
+        same = engine.call is pipeline
+        client.post("/api/mute", json={"muted": True}, headers=headers)
+    events = [e for e in engine.journal.read() if e["kind"] in ("call.start", "call.end")]
+    calls = [(e["kind"], e.get("lane") or e["reason"]) for e in events]
+    assert (made["lanes"][1]["name"], back["focused"], first != second, same) == ("Builds", "main", True, True)
+    assert calls == [
+        ("call.start", "main"),
+        ("call.end", "switched"),
+        ("call.start", lane),
+        ("call.end", "switched"),
+        ("call.start", "main"),
+        ("call.end", "switched"),
+        ("call.start", lane),
+        ("call.end", "muted"),
+    ]
+    assert [handle for _, handle in adapter_fake.resumes] == [None, "h-1", "h-2"]  # the new lane afresh, then each back from the handle it left with
+    assert (waiting, told) == (1, ["Held for him until now: alpha answered: the build is green"])
+    again = Engine(tmp_path, 4719, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger())
+    assert again.lanes.view() == {
+        "lanes": [{"id": "main", "name": "Citadel", "waiting": 0, "memory": 0}, {"id": lane, "name": "Builds", "waiting": 0, "memory": 0}],
+        "focused": lane,
+        "muted": True,
+    }
+
+
+def test_a_call_whose_saved_session_is_gone_starts_from_the_wake_and_a_later_loss_from_its_own_conversation(engine, adapter_fake):
+    adapter_fake.resumes = []
+    engine.lanes.handle_keep("main", "gone", "fake-1")
+    with TestClient(app_make(engine)) as client:
+        answer = client.post("/api/ask", json={"text": "remember alpha"}, headers={"X-Citadel-Key": TOKEN}).json()["spoken"]
+        opened, held = [handle for _, handle in adapter_fake.resumes], list(engine.call.messages.get_messages())
+        client.portal.call(engine.call._expired)
+        poll(lambda: len(adapter_fake.resumes) == 2, "the session after the second loss")
+        kept = engine.call.messages.get_messages() == held
+    anchors = [e["reason"] for e in engine.journal.read() if e["kind"] == "memory.anchor"]
+    assert (answer, opened, bool(held), kept, anchors) == ("Heard: remember alpha", [None], True, True, ["fresh"])
+
+
+async def _told(told, text):
+    told.append(text)
+
+
+def test_a_voice_that_gives_no_answer_is_asked_again_once_and_one_that_answers_never_is(engine, monkeypatch):
+    monkeypatch.setattr(voice, "ANSWER_SECONDS", 0.3)
+    headers = {"X-Citadel-Key": TOKEN}
+    with TestClient(app_make(engine)) as client:
+        client.post("/api/ask", json={"text": "hello"}, headers=headers)
+        told = []
+        engine.call.tell = lambda text: _told(told, text)
+        client.post("/api/say", json={"text": "nothing"}, headers=headers)
+        poll(lambda: told, "the voice being asked again")
+        client.post("/api/ask", json={"text": "and now?"}, headers=headers)  # its settle time outlasts the wait
+    errors = [e["text"] for e in engine.journal.read() if e["kind"] == "error"]
+    assert (told, errors) == (["He spoke and you gave no answer. Answer his last words now, with a tool when they need one."], ["no answer came within 0.3 seconds; the voice was asked again"])
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "sent", "status", "detail"),
+    [
+        ("post", "/api/ask", {"text": "hi", "lane": "l-nobody"}, 404, "no lane 'l-nobody'"),
+        ("post", "/api/focus", {"lane": "l-nobody"}, 404, "no such lane"),
+        ("post", "/api/focus", {}, 400, "lane must be text"),
+        ("delete", "/api/lanes/main", None, 400, "the last tab cannot be closed"),
+        ("patch", "/api/lanes/main", {"name": "x" * 41}, 400, "a tab's name is at most 40 characters"),
+        ("patch", "/api/lanes/l-nobody", {"name": "x"}, 404, "no such lane"),
+        ("post", "/api/lanes", {"name": ""}, 400, "a tab needs a name"),
+        ("post", "/api/mute", {"muted": "yes"}, 400, "muted must be true or false"),
+    ],
+)
+def test_a_lane_change_the_engine_refuses_says_why(engine, method, path, sent, status, detail):
+    with TestClient(app_make(engine)) as client:
+        got = client.request(method.upper(), path, json=sent, headers={"X-Citadel-Key": TOKEN})
+        lanes = client.get("/api/lanes", headers={"X-Citadel-Key": TOKEN}).json()
+    assert (got.status_code, got.json()["detail"], lanes["focused"], len(lanes["lanes"])) == (status, detail, "main", 1)
+
+
+def test_closing_the_focused_lane_takes_the_call_to_its_left_neighbour_and_renaming_shows_in_the_tabs(engine):
+    headers = {"X-Citadel-Key": TOKEN}
+    with TestClient(app_make(engine)) as client:
+        lane = client.post("/api/lanes", json={"name": "Builds"}, headers=headers).json()["focused"]
+        client.post("/api/ask", json={"text": "hello"}, headers=headers)
+        renamed = client.patch("/api/lanes/main", json={"name": "Home"}, headers=headers).json()
+        closed = client.delete(f"/api/lanes/{lane}", headers=headers).json()
+        call_lane = engine.call.lane
+        client.post("/api/hangup", headers=headers)
+    assert [one["name"] for one in renamed["lanes"]] == ["Home", "Builds"]
+    assert (closed, call_lane) == ({"lanes": [{"id": "main", "name": "Home", "waiting": 0, "memory": 0}], "focused": "main", "muted": False}, "main")
+    assert engine.lanes.muted is True  # hanging up is muting
+
+
+def test_a_window_past_the_line_compacts_the_lane_and_starts_its_session_afresh(engine, adapter_fake, monkeypatch):
+    headers = {"X-Citadel-Key": TOKEN}
+    monkeypatch.setenv("CITADEL_COMPACT_AT", "1200")  # every fake answer reports a window of 1200
+    adapter_fake.resumes = []
+    monkeypatch.setattr(type(adapter_fake), "answer", {"add": [{"section": "goals", "title": "Ship lanes", "text": "tabs of conversations"}], "edit": [], "remove": [], "next": ""})
+    with TestClient(app_make(engine)) as client:
+        for n in range(3):
+            client.post("/api/ask", json={"text": f"turn {n}"}, headers=headers)
+            if n == 1:
+                after_two = list(adapter_fake.resumes)
+        poll(lambda: adapter_fake.resumes, "the fresh session after compaction")
+        compacted = next(e for e in engine.journal.read() if e["kind"] == "memory.compact")
+        client.post("/api/hangup", headers=headers)
+    assert after_two == []
+    assert [handle for _, handle in adapter_fake.resumes] == [None]
+    assert (compacted["lane"], compacted["window"], engine.call_view()) == ("main", 1200, None)
+    assert engine.memory.lines("main") != []

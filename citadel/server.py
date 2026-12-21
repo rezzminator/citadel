@@ -1,8 +1,8 @@
 """The local HTTP server: the page, the audio connection, the events socket and /api/*.
 
-- Engine: what one running Citadel holds: journal, ledger, fleet, adapter, quota, settings, the page token, the open call.
+- Engine: what one running Citadel holds: journal, ledger, fleet, adapter, quota, settings, the page token, the lanes, the open call.
 - app_make: the FastAPI app over an Engine; every /api/* route checks the page token.
-- serve: the engine in the foreground on 127.0.0.1 (`citadel serve`), logging redacted to engine.log.
+- serve: the engine in the foreground on 127.0.0.1 (`citadel serve`), logging redacted to /tmp/citadel/engine.log.
 - log_line: a log line with the key and the page token hidden.
 - state_dir, engine_file, settings_load: where the state lives and what a running engine wrote.
 """
@@ -28,14 +28,17 @@ from loguru import logger
 
 import citadel
 from citadel import adapter as adapters
-from citadel import key, voice
+from citadel import ear, key, voice, window
+from citadel.app import head as build_commit
 from citadel.journal import Journal
+from citadel.lanes import LaneError, Lanes
+from citadel.memory import SECTIONS
 from citadel.quota import Quota
 
 PAGE = Path(__file__).parent.parent / "page"
 ASK_SECONDS = 180
 CHAT_CACHE_SECONDS = 5
-CARRY_ON = "carry-on"  # the mark `citadel restart` leaves in the state directory
+CARRY_ON = "carry-on"  # the mark `citadel restart` leaves in the state directory: the stopped engine's page key
 SAMPLE = "Good evening, my friend. I am {voice}, and the citadel is listening."
 NOT_BUILT = """<!doctype html><title>Citadel</title>
 <body style="font-family: sans-serif; padding: 2em">
@@ -49,18 +52,29 @@ def state_dir() -> Path:
     return Path(base).expanduser()
 
 
+def log_file() -> Path:
+    """engine.log lives in /tmp/citadel (CITADEL_LOG_DIR overrides), so it is found at once when a call breaks."""
+    return Path(os.environ.get("CITADEL_LOG_DIR") or "/tmp/citadel") / "engine.log"
+
+
 def engine_file(state: Path) -> Path:
     return state / "engine.json"
 
 
-def carry_on_take(state: Path) -> bool:
-    """Whether `citadel restart` asked this engine's first call to carry on the last call; the mark is used once."""
+def carry_on_mark(state: Path, page_key: str) -> None:
+    _write_private(state / CARRY_ON, page_key)
+
+
+def carry_on_take(state: Path) -> str | None:
+    """The page key of the engine `citadel restart` stopped ("" when none ran), or None without a restart; the mark
+    is used once. With it the first call carries on the last one, and the open page, its key still good, reloads itself."""
     mark = state / CARRY_ON
     try:
+        page_key = mark.read_text(encoding="utf-8").strip()
         mark.unlink()
-        return True
+        return page_key
     except FileNotFoundError:
-        return False
+        return None
 
 
 def settings_load(state: Path) -> dict[str, str]:
@@ -106,6 +120,7 @@ class Engine:
         from citadel import chats as chat_door
         from citadel.fleet import Fleet
         from citadel.ledger import Ledger
+        from citadel.memory import Memory
 
         self.state, self.port = state, port
         self.state.mkdir(parents=True, exist_ok=True)
@@ -115,12 +130,21 @@ class Engine:
         self.journal = Journal(state / "journal")
         self.quota = Quota(self.journal, self.adapter, self.settings["model"])
         self.ledger = ledger or Ledger(self.journal, state / "ledger.json")
+        self.memory = Memory(self.journal, state / "memory")
+        self.lanes = Lanes(state / "lanes.json", self.journal, self._memory_count)
+        self.watchers: dict[str, str] = {}  # chat → the lane that watched it; shortcut: not kept across restarts, a restart sends answers to the focused lane
         self.chats = chats or chat_door
         self.fleet = fleet or Fleet(self.chats, self.journal, self.ledger)
-        self.token = token or secrets.token_urlsafe(24)
-        self.carry_on = carry_on_take(state)
+        mark = carry_on_take(state)
+        self.token = token or mark or secrets.token_urlsafe(24)
+        self.carry_on = mark is not None
+        self.pages = 0  # pages connected now
         self.pointed: str | None = None
         self.call: voice.Call | None = None
+        self.asleep: voice.Call | None = None  # the page's audio line while muted: only the ear hears it
+        self.word = ear.word()
+        self.spotter: ear.Spotter | None = None  # there once its model is
+        self.word_fault: str | None = None  # why the wake word is not listened for
         self._opening = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._fleet_task: asyncio.Task | None = None
@@ -132,13 +156,16 @@ class Engine:
         dead = self.ledger.state.get("call")
         if dead:  # the engine before this one died with a call open: it ended then
             self.journal.append("call.end", call=dead, reason="engine died")
-        _write_private(engine_file(self.state), json.dumps({"pid": os.getpid(), "port": self.port, "key": self.token}))
+        _write_private(engine_file(self.state), json.dumps({"pid": os.getpid(), "port": self.port, "key": self.token, "commit": build_commit(Path(citadel.__file__).parents[1])}))
         self._unsubscribe = self.journal.subscribe(self._on_event)
         self._fleet_task = asyncio.ensure_future(self.fleet.run())
+        if self.word:
+            self._spawn(self._spotter_load())
 
     async def stop(self, reason: str) -> None:
-        if self.call:
-            await self.call.close("engine stop")
+        for call in (self.call, self.asleep):
+            if call:
+                await call.close("engine stop")
         if self._fleet_task:
             self._fleet_task.cancel()
             with contextlib.suppress(BaseException):
@@ -154,33 +181,145 @@ class Engine:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    async def _spotter_load(self) -> None:
+        try:
+            self.spotter = await asyncio.to_thread(lambda: ear.Spotter(ear.model_get(self.state), self.word))
+        except Exception as error:  # muting still works: the button wakes the call
+            self.word_fault = str(error) or type(error).__name__
+            logger.exception("the wake word cannot be listened for")
+            self.journal.append("error", where="engine", text=f"Saying {self.word} cannot unmute, only the button: {self.word_fault}")
+
     def _on_event(self, event: dict[str, Any]) -> None:
         kind = event["kind"]
         if kind == "point":
             self.pointed = event["chat"]
-        elif kind == "chat.answered" and event["watched"] and self.call:
-            self._spawn(self.call.tell(f"{event['chat'].partition(':')[2]} answered: {event['head']}"))
-        elif kind == "chat.told" and self.call:
-            self._spawn(self.call.tell(f"{event['sender']} says: {event['text']}"))
+        elif kind == "chat.renamed":
+            old, now = event["chat"], event["now"]
+            if self.pointed == old:
+                self.pointed = now
+            if old in self.watchers:
+                self.watchers[now] = self.watchers.pop(old)
+        elif kind == "watch" and event["on"]:
+            self.watchers[event["chat"]] = self.call.lane if self.call else self.lanes.focused
+        elif kind == "chat.answered" and event["watched"]:
+            lane = self.watchers.get(event["chat"], self.lanes.focused)
+            self._news(lane, f"{event['chat'].partition(':')[2]} answered: {event['head']}")
+        elif kind == "chat.told":
+            self._news(self.lanes.focused, f"{event['sender']} says: {event['text']}")
+
+    # -- lanes ----------------------------------------------------------------------------------------
+
+    def _memory_count(self, lane: str) -> int:
+        frontier = self.memory.view(lane)
+        return sum(len(frontier[section]) for section in SECTIONS)
+
+    def _news(self, lane: str, text: str) -> None:
+        """News for a lane: told to the open call when it is on that lane and not silenced, else kept in the lane's waiting list."""
+        if self.call and not self.call.closed and self.call.lane == lane and not self.call.quiet:
+            self._spawn(self.call.tell(text))
+        else:
+            self.lanes.wait(lane, text)
+
+    async def _focus(self, lane: str) -> None:
+        """Under _opening: `lane` focused, the open call taken to it. KeyError: no such lane."""
+        if self.lanes.focus(lane) and self.call and not self.call.closed:
+            await self.call.move(lane)
+
+    async def lane_focus(self, lane: str) -> None:
+        async with self._opening:
+            await self._focus(lane)
+
+    async def lane_add(self, name: str) -> dict[str, Any]:
+        """A new lane, focused at once. LaneError: a bad name."""
+        async with self._opening:
+            made = self.lanes.add(name)
+            if self.call and not self.call.closed:
+                await self.call.move(made["id"])
+            return made
+
+    async def lane_close(self, lane: str) -> None:
+        """The lane leaves the tabs (its calls stay in the journal). KeyError, LaneError: refused."""
+        async with self._opening:
+            focused = self.lanes.close(lane)
+            if self.call and not self.call.closed and self.call.lane != focused:
+                await self.call.move(focused)
+
+    async def lane_reset(self, lane: str) -> None:
+        """The lane's conversation started over: its memory, waiting news and session dropped (its calls stay in the
+        journal), and the open call on it goes on as a new, empty one. KeyError: no such lane."""
+        async with self._opening:
+            self.lanes.get(lane)
+            self.lanes.take(lane)
+            if self.asleep:
+                self.asleep.forget(lane)
+            if self.call and not self.call.closed:
+                self.call.forget(lane)
+                if self.call.lane == lane:
+                    self.call.end("reset")
+            self.memory.reset(lane)
+            self.lanes.handle_drop(lane)
+            self.carry_on = False
+            if self.call and not self.call.closed and self.call.lane == lane:
+                await self.call.begin()
+
+    async def mute(self, muted: bool) -> None:
+        """Muted: the open call ends (reason `muted`), its lane keeping its handle; the page's line stays open for the
+        wake word. Unmuted: a call starts on that line; without one, the page's next offer opens it."""
+        await self._mute(muted, by_word=False)
+
+    def word_heard(self) -> None:
+        self._spawn(self._mute(False, by_word=True))
+
+    async def _mute(self, muted: bool, by_word: bool) -> None:
+        async with self._opening:
+            self.lanes.mute(muted)
+            call = self.call
+            if muted and call and not call.closed:
+                if call.mode == "audio":
+                    self.call, self.asleep = None, call
+                    await call.sleep()
+                    self._meter()
+                else:
+                    await call.close("muted")
+            elif not muted and self.asleep:
+                if call:
+                    await call.close("replaced")
+                self.call, self.asleep = self.asleep, None
+                await self.call.wake(self.lanes.focused, by_word)
 
     def on_call_closed(self, call: voice.Call) -> None:
+        if self.asleep is call:
+            self.asleep = None
         if self.call is call:
             self.call = None
-            if (self.quota.adapter, self.quota.model) != (self.adapter, self.settings["model"]):
-                self.quota.use(self.adapter, self.settings["model"])  # the call kept its model; the meter now follows the settings
+            self._meter()
 
-    async def text_call(self) -> voice.Call:
-        """The open call, or a new text call."""
+    def _meter(self) -> None:
+        """With no call open the limit meter follows the settings; an open call keeps its own model."""
+        if not self.call:
+            if (self.quota.adapter, self.quota.model) != (self.adapter, self.settings["model"]):
+                self.quota.use(self.adapter, self.settings["model"])
+
+    async def text_call(self, lane: str | None = None) -> voice.Call:
+        """The open call taken to `lane` (default the focused lane; a lane given is focused), or a new text call there.
+        KeyError: no such lane."""
         async with self._opening:
+            lane = lane or self.lanes.focused
+            await self._focus(lane)
             if not self.call or self.call.closed:
-                self.call = await voice.Call.open_text(self)
+                self.call = await voice.Call.open_text(self, lane)
             return self.call
 
     async def audio_call(self, connection: Any) -> None:
         async with self._opening:
+            if self.asleep:
+                await self.asleep.close("replaced")
+            if self.lanes.muted:
+                self.asleep = await voice.Call.open_audio(self, connection, self.lanes.focused, asleep=True)
+                return
             if self.call:
                 await self.call.close("replaced")
-            self.call = await voice.Call.open_audio(self, connection)
+            self.call = await voice.Call.open_audio(self, connection, self.lanes.focused)
 
     async def apply(self, name: str | None, model: str | None, voice_name: str | None) -> str | None:
         """New settings, saved; on the open call at once where its adapter can, else from the next call,
@@ -205,6 +344,8 @@ class Engine:
                 logger.warning(f"call {self.call.id}: the open call did not take model {model!r} voice {voice_name!r}: {said}")
                 later = f"the open call could not change ({said}); it applies from the next call"
         self.settings.update({k: v for k, v in (("model", model), ("voice", voice_name)) if v})
+        if self.asleep:  # its line is built for the settings before: the page opens another
+            await self.asleep.close("settings")
         _write_private(self.state / "settings.json", json.dumps(self.settings))
         # an open call keeps spending its own model's limit until it ends
         self.quota.use(self.adapter, self.call.model if self.call and self.call.adapter is self.adapter else self.settings["model"])
@@ -246,6 +387,7 @@ class Engine:
             return None
         return {
             "call": call.id,
+            "lane": call.lane,
             "mode": call.mode,
             "adapter": call.adapter.name,
             "model": call.model,
@@ -253,6 +395,8 @@ class Engine:
             "context": call.context,
             "trigger": call.trigger,
             "window": call.window,
+            "quiet": call.quiet,
+            "unspoken": round(time.time() - call.spoke, 1),
         }
 
 
@@ -263,9 +407,9 @@ def app_make(engine: Engine) -> FastAPI:
         try:
             yield
         finally:
+            await engine.stop("stop")  # first, so the call ends as the engine's stop, not as the page hanging up
             with contextlib.suppress(Exception):
                 await webrtc.close()
-            await engine.stop("stop")
 
     from pipecat.transports.smallwebrtc.request_handler import (
         SmallWebRTCPatchRequest,
@@ -320,7 +464,7 @@ def app_make(engine: Engine) -> FastAPI:
         return {"status": "success"}
 
     @app.websocket("/api/events")
-    async def events(socket: WebSocket, since: int = 0, k: str | None = None) -> None:
+    async def events(socket: WebSocket, since: int = 0, k: str | None = None, page: int = 0) -> None:
         if not token_ok(k):
             await socket.close(code=1008)  # before accept: the handshake is answered 403
             return
@@ -328,9 +472,10 @@ def app_make(engine: Engine) -> FastAPI:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict] = asyncio.Queue()
         stop = engine.journal.subscribe(lambda event: loop.call_soon_threadsafe(queue.put_nowait, event))
+        engine.pages += bool(page)
         try:
             now = engine.journal.last_seq
-            await socket.send_json({"hello": {"seq": now, "version": citadel.__version__}})
+            await socket.send_json({"hello": {"seq": now, "version": citadel.__version__, "pid": os.getpid()}})
             for event in engine.journal.read(since=since, until=now):
                 await socket.send_json(event)
             while True:
@@ -341,16 +486,20 @@ def app_make(engine: Engine) -> FastAPI:
             pass
         finally:
             stop()
+            engine.pages -= bool(page)
 
     @app.get("/api/state", dependencies=api)
     async def state() -> dict[str, Any]:
         return {
-            "engine": {"version": citadel.__version__, "pid": os.getpid(), "port": engine.port},
+            "engine": {"version": citadel.__version__, "pid": os.getpid(), "port": engine.port, "pages": engine.pages},
             "call": engine.call_view(),
             "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures()},
             "ledger": engine.ledger.state,
+            "frontier": engine.memory.all(),
+            "lanes": engine.lanes.view(),
             "settings": engine.settings_view(),
             "quota": engine.quota.view(time.time()),
+            "wake": {"word": engine.word, "fault": engine.word_fault},
             "seq": engine.journal.last_seq,
         }
 
@@ -379,8 +528,14 @@ def app_make(engine: Engine) -> FastAPI:
 
     @app.post("/api/ask", dependencies=api)
     async def ask(request: Request) -> dict[str, Any]:
-        text = text_of(await body(request))
-        call = await engine.text_call()
+        found = await body(request)
+        text, lane = text_of(found), found.get("lane")
+        if lane is not None and not isinstance(lane, str):
+            raise HTTPException(400, "lane must be a lane id")
+        try:
+            call = await engine.text_call(lane)
+        except KeyError:
+            raise HTTPException(404, f"no lane {lane!r}") from None
         reply = voice.Reply(engine.journal, call.id)
         await call.say(text)
         try:
@@ -407,6 +562,63 @@ def app_make(engine: Engine) -> FastAPI:
         if not isinstance(found.get("chat"), str) or not isinstance(found.get("on"), bool):
             raise HTTPException(400, "chat (a chat id) and on (true or false) are required")
         return {"seq": engine.journal.append("watch", chat=found["chat"], on=found["on"], by="page")["seq"]}
+
+    async def lane_change(change: Any) -> dict[str, Any]:
+        """Runs a lane change; a refused one answers 404 (no such lane) or 400 (why), else the lanes."""
+        try:
+            await change
+        except KeyError:
+            raise HTTPException(404, "no such lane") from None
+        except LaneError as error:
+            raise HTTPException(400, str(error)) from None
+        return engine.lanes.view()
+
+    def lane_of(found: dict[str, Any], field: str) -> Any:
+        value = found.get(field)
+        if not isinstance(value, str):
+            raise HTTPException(400, f"{field} must be text")
+        return value
+
+    async def renamed(lane: str, name: str) -> None:
+        engine.lanes.rename(lane, name)
+
+    @app.get("/api/lanes", dependencies=api)
+    async def lanes() -> dict[str, Any]:
+        return engine.lanes.view()
+
+    @app.post("/api/lanes", dependencies=api)
+    async def lane_add(request: Request) -> dict[str, Any]:
+        return await lane_change(engine.lane_add(lane_of(await body(request), "name")))
+
+    @app.patch("/api/lanes/{lane}", dependencies=api)
+    async def lane_rename(lane: str, request: Request) -> dict[str, Any]:
+        return await lane_change(renamed(lane, lane_of(await body(request), "name")))
+
+    @app.delete("/api/lanes/{lane}", dependencies=api)
+    async def lane_close(lane: str) -> dict[str, Any]:
+        return await lane_change(engine.lane_close(lane))
+
+    @app.post("/api/lanes/{lane}/reset", dependencies=api)
+    async def lane_reset(lane: str) -> dict[str, Any]:
+        return await lane_change(engine.lane_reset(lane))
+
+    @app.post("/api/focus", dependencies=api)
+    async def focus(request: Request) -> dict[str, Any]:
+        return await lane_change(engine.lane_focus(lane_of(await body(request), "lane")))
+
+    @app.post("/api/mute", dependencies=api)
+    async def mute(request: Request) -> dict[str, Any]:
+        muted = (await body(request)).get("muted")
+        if not isinstance(muted, bool):
+            raise HTTPException(400, "muted must be true or false")
+        return await lane_change(engine.mute(muted))
+
+    @app.post("/api/window", dependencies=api)
+    async def window_bounds(request: Request) -> dict[str, Any]:
+        try:
+            return window.save(engine.state, await body(request))
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
 
     @app.post("/api/anchor", dependencies=api)
     async def anchor() -> dict[str, Any]:
@@ -453,11 +665,10 @@ def app_make(engine: Engine) -> FastAPI:
 
     @app.post("/api/hangup", dependencies=api)
     async def hangup() -> dict[str, Any]:
+        """Hanging up is muting: the call ends and stays ended across a page reload and a restart."""
         call = engine.call
-        if not call:
-            return {"call": None}
-        await call.close("hangup")
-        return {"call": call.id}
+        await engine.mute(True)
+        return {"call": call.id if call else None}
 
     if (PAGE / "dist").is_dir():
         app.mount("/", StaticFiles(directory=PAGE / "dist", html=True), name="page")
@@ -494,11 +705,12 @@ def serve() -> None:
 
     state = state_dir()
     state.mkdir(parents=True, exist_ok=True)
-    log_setup(state / "engine.log")
+    log_file().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log_setup(log_file())
     port = int(os.environ.get("CITADEL_PORT", "4711"))
     try:
         engine = Engine(state, port)
-        config = uvicorn.Config(app_make(engine), host="127.0.0.1", port=port, log_config=None, timeout_graceful_shutdown=3)
+        config = uvicorn.Config(app_make(engine), host="127.0.0.1", port=port, log_config=None, timeout_graceful_shutdown=1)
         uvicorn.Server(config).run()
     except Exception:
         logger.exception("the engine failed")

@@ -1,6 +1,9 @@
 """One call: the voice pipeline around the adapter's service, and its frames turned into events.
 
-- Call: one call, text or audio; say, tell, anchor, apply, close.
+- Call: one call, text or audio, on one lane at a time; say, tell, anchor, apply, move (to another lane), close;
+  an audio call can sleep (muted: no session, the ear alone listens) and wake as a new call on the same line.
+  It compacts its lane's memory and starts the session afresh when the window passes CITADEL_COMPACT_AT.
+- Gate: drops what the voice says after it called `stop_talking`, until he speaks.
 - Tap: the observer that turns the pipeline's frames into journal events, each once.
 - deed: the wrapper every tool handler runs inside: deed.start, the handler, deed.end.
 - Reply: waits until the voice's reply to a typed line has ended and no deed runs (ask).
@@ -30,6 +33,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     ErrorFrame,
     Frame,
+    FunctionCallResultProperties,
     InputTextRawFrame,
     InterruptionFrame,
     LLMMessagesAppendFrame,
@@ -37,6 +41,7 @@ from pipecat.frames.frames import (
     LLMThoughtTextFrame,
     MetricsFrame,
     TranscriptionFrame,
+    TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
@@ -50,15 +55,15 @@ from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.audio.vad_processor import VADProcessor
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
 from citadel import adapter as adapters
 from citadel import key
-from citadel.ledger import history_on
+from citadel.ear import Ear
+from citadel.ledger import TOLD
 
 HERE = Path(__file__).parent
-TOLD = "[citadel] "  # voice.md: a message starting so comes from the command center, not from him
 NEAR = 0.9  # a window this share of the trigger or more may slide
 SLIDE = 0.8  # the window slid when a turn's prompt tokens fall to this share of the turn before or less
 DOWN, UP = FrameDirection.DOWNSTREAM, FrameDirection.UPSTREAM
@@ -71,7 +76,15 @@ def env_int(name: str, default: int | None) -> int | None:
 
 VOCABULARY_MAX = 100
 ROLES = ("gitter", "foreman", "lander", "speccer", "pcm", "documenter", "tracer", "reviewer")
-BACKGROUND = frozenset({"watch", "note", "order"})  # declared non-blocking: their answer waits until the voice is idle, never spoken over him
+COMPACT_SHARE = 0.7  # CITADEL_COMPACT_AT's default: this share of the model's context
+COMPACT_RUNS = 3  # usage reports in a row at or past the line: one turn's figure spikes after a tool read and falls back
+COMPACT_RETRY = 60  # seconds after a failed compaction before the next try
+QUIET_WAIT = 30  # seconds a compaction or a switch waits for neither side to speak
+SEED_WAIT = 30  # seconds a new session has to take input
+ANSWER_SECONDS = 8.0  # seconds after his last word before a voice that began nothing is asked again
+AWAY = "Held for him until now: "
+STOP, MUTE = "stop_talking", "mute"
+SPOKEN = (TTSStartedFrame, TTSAudioRawFrame, TTSTextFrame, TTSStoppedFrame)
 
 
 def quota_said(adapter: Any) -> str:
@@ -85,13 +98,27 @@ def window_slid(before: int | None, now: int, trigger: int) -> bool:
     return bool(before) and before >= trigger * NEAR and now <= before * SLIDE
 
 
+class Gate(FrameProcessor):
+    """Right after the service: while `shut`, nothing the voice says goes further."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.shut = False
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if not (self.shut and direction is DOWN and isinstance(frame, SPOKEN)):
+            await self.push_frame(frame, direction)
+
+
 class Tap(BaseObserver):
     """Frames become events. Every frame is seen once per hop (and some are pushed both ways), so each
     event comes from one (role, frame type, direction) row below; `roles` maps processors to role names.
-    `adapter` reads the service's usage and recognises a refusal."""
+    `adapter` reads the service's usage and recognises a refusal; words the shut `gate` drops are no event."""
 
-    def __init__(self, journal: Any, call: str, mode: str, adapter: Any, on_fatal: Callable[[str], None] | None = None):
+    def __init__(self, journal: Any, call: str, mode: str, adapter: Any, on_fatal: Callable[[str], None] | None = None, gate: Gate | None = None):
         super().__init__()
+        self.gate = gate
         self.journal, self.call, self.mode, self.adapter = journal, call, mode, adapter
         self.roles: dict[Any, str] = {}
         self.on_fatal = on_fatal or (lambda reason: None)
@@ -126,6 +153,8 @@ class Tap(BaseObserver):
                 self._seen.append(frame.id)
                 self._error(frame)
             return
+        if role == "llm" and isinstance(frame, SPOKEN) and self.gate and self.gate.shut:
+            return
         row = self._rows.get((role, type(frame), direction))
         if row:
             row(frame)
@@ -137,6 +166,11 @@ class Tap(BaseObserver):
 
     def _append(self, kind: str, **fields: Any) -> None:
         self.journal.append(kind, call=self.call, **fields)
+
+    def silence(self) -> None:
+        """Ends the open voice turn where no transport reports its stop."""
+        if self.mode != "audio" and self.voice is not None:
+            self._speaking(False)
 
     def _user_words(self, frame: TranscriptionFrame) -> None:
         add = frame.text.strip()
@@ -253,7 +287,7 @@ class Reply:
         elif kind == "deed.end":
             self.running -= 1
             self.deeds.setdefault(event["deed"], {"tool": event["tool"], "chat": None}).update(ok=event["ok"], seconds=event["seconds"])
-            self.ended = False
+            self.ended = event["tool"] == STOP  # silence is the whole reply
         elif kind == "call.end":
             self.ended_call = event["reason"]
         self._loop.call_soon_threadsafe(self._moved.set)
@@ -284,8 +318,12 @@ class Reply:
 
 
 def instruction(orders: list[dict[str, Any]]) -> str:
-    """The system instruction: voice.md, then the standing orders."""
+    """The system instruction: voice.md, how the tools are reached when they sit behind the search, the standing orders."""
+    from citadel import tools
+
     text = (HERE / "voice.md").read_text(encoding="utf-8")
+    if tools.searched():
+        text += "\n" + (HERE / "voice_tools.md").read_text(encoding="utf-8").replace("{tools}", "\n".join(f"  - `{tools.signature(tool)}`" for tool in tools.TOOLS))
     if orders:
         text += "\n\n# Standing orders, his words, binding\n\n" + "\n".join(f"[{o['n']}] {o['text']}" for o in orders)
     return text
@@ -308,13 +346,23 @@ class Call:
     """One call. `engine` holds journal, ledger, fleet, chats, adapter, key, settings ({"adapter", "model",
     "voice"}), quota (or None), pointed, and on_call_closed(call). The call keeps the adapter it opened with."""
 
-    def __init__(self, engine: Any, mode: str):
-        self.engine, self.mode = engine, mode
+    def __init__(self, engine: Any, mode: str, lane: str = "main"):
+        self.engine, self.mode, self.lane = engine, mode, lane
         self.id = _call_id()
+        self.windows: deque[int] = deque(maxlen=COMPACT_RUNS)
+        self._compacting = False
+        self._compact_failed = 0.0
+        self._contexts: dict[str, list] = {}  # lane → its context when the call left it, for a resumed session's later re-seed
         self.adapter = engine.adapter
         self.model, self.voice = engine.settings["model"], engine.settings["voice"]
+        self._want, self._applying = self.voice, False  # the voice picked last, and whether a swap to it is under way
         self._model_figures()
         self.closed = False
+        self.asleep = False  # muted: its line is open, no session is, and no call is on record
+        self.ear: Ear | None = None
+        self._ended = asyncio.Event()
+        self._owed: tuple[int, float] | None = None  # (his turn, when) while no answer to it has begun
+        self._user_off = 0.0  # when he last started or stopped speaking
         self.deeds = 0
         self.running = 0
         self.voice_on = self.user_on = False
@@ -323,32 +371,54 @@ class Call:
         self.idle_seconds = env_int("CITADEL_TEXT_IDLE", 120)
         self._idle: asyncio.Task | None = None
         self._tasks: set[asyncio.Task] = set()
-        self.tap = Tap(engine.journal, self.id, mode, self.adapter, on_fatal=self._fatal)
+        self.gate = Gate()
+        self.spoke = time.time()  # when either side last started or stopped speaking
+        self.quiet = False  # he had it silenced and it has not spoken since: news waits in the lane
+        self.tap = Tap(engine.journal, self.id, mode, self.adapter, on_fatal=self._fatal, gate=self.gate)
 
     @classmethod
-    async def open_text(cls, engine: Any) -> Call:
-        call = cls(engine, "text")
+    async def open_text(cls, engine: Any, lane: str = "main") -> Call:
+        call = cls(engine, "text", lane)
         await call._open(None)
         return call
 
     @classmethod
-    async def open_audio(cls, engine: Any, connection: Any) -> Call:
-        call = cls(engine, "audio")
+    async def open_audio(cls, engine: Any, connection: Any, lane: str = "main", asleep: bool = False) -> Call:
+        call = cls(engine, "audio", lane)
+        call.asleep = asleep
         await call._open(connection)
         return call
 
     # -- opening -----------------------------------------------------------------------------------
 
     def _wake(self) -> str:
-        rows = list(self.engine.fleet.rows().values())
+        from citadel import compaction
+
         closing, self.engine.carry_on = self.engine.carry_on, False  # only the first call after `citadel restart`
-        return TOLD + self.engine.ledger.wake(rows, env_int("CITADEL_WAKE_CHARS", 24000), history=history_on(), closing=closing)
+        return compaction.wake(self.engine, self.lane, closing=closing)
+
+    async def _wake_fresh(self) -> str:
+        """The wake of a lane's session that cannot resume: the lane's memory compacted first when its last call
+        ended after its last compaction, else its memory and the closing turns of its last call."""
+        from citadel import compaction
+        from citadel import lanes as lane_door
+
+        e = self.engine
+        last = lane_door.last_call(e.journal, self.lane, before=self.id)
+        if last and last["first_seq"] <= e.memory.view(self.lane)["reset_seq"]:  # he started the lane over since
+            last = None
+        if last and last["end"] and e.memory.view(self.lane)["compacted_t"] < last["end"]:
+            with contextlib.suppress(compaction.CompactionFailed, TimeoutError):  # run journals its failure; the plain wake follows
+                return await asyncio.wait_for(compaction.run(e, self.lane), SEED_WAIT)
+        turns = lane_door.closing_turns(e.journal, self.lane, last) if last else []
+        closing, e.carry_on = e.carry_on or bool(turns), False
+        return compaction.wake(e, self.lane, closing=closing, turns=turns or None)
 
     def _tools(self) -> ToolsSchema:
         from citadel import tools
 
         schemas = []
-        for tool in tools.TOOLS:
+        for tool in tools.offered():
             params = tool.parameters or {}
             schemas.append(
                 FunctionSchema(
@@ -363,11 +433,10 @@ class Call:
     def _handlers(self) -> None:
         from citadel import tools
 
-        for tool in tools.TOOLS:
-            # Blocking: declared to keep talking while a tool runs, the model called the tool again and answered twice.
-            # A BACKGROUND tool is the one exception: declared non-blocking, its result goes back scheduled WHEN_IDLE.
-            # Not SILENT (run_llm=False): it left "take a note" with no spoken answer at all in a live test.
-            self.llm.register_function(tool.name, self._runner_of(tool), cancel_on_interruption=tool.name not in BACKGROUND)
+        for tool in tools.offered():
+            # Blocking: declared to keep talking while a tool runs, the model called the tool again and answered twice
+            # (tests/exam.py: an order and a note each saved twice). STOP and MUTE are not: their own cut of the voice would cancel it.
+            self.llm.register_function(tool.name, self._runner_of(tool), cancel_on_interruption=tool.name not in (STOP, MUTE))
 
     def _vocabulary(self) -> list[str]:
         """Names the voice must hear right: live chat names, machine names, then the Professor roles; CITADEL_VOCABULARY=0 sends none."""
@@ -378,8 +447,11 @@ class Call:
         return list(dict.fromkeys(n for n in [*names, *ROLES] if n))[:VOCABULARY_MAX]
 
     def _runner_of(self, tool: Any) -> Callable[[Any], Any]:
+        door = tool
+
         async def run(params: Any) -> None:
-            args = dict(params.arguments or {})
+            tool, args = self._behind(door, dict(params.arguments or {}))
+            lane, call = self.lane, self.id
             self.deeds += 1
             n, ctx = self.deeds, self._ctx()
             work = asyncio.ensure_future(self._deed(n, tool, ctx, args))
@@ -390,23 +462,53 @@ class Call:
                 # the model hears how it ended, so a send that went out is not sent again.
                 work.add_done_callback(lambda done: self._told_after_cut(tool.name, done))
                 raise
+            if self.id != call:  # he left the lane while it ran: that session no longer waits for this answer, so it is news there
+                self.engine.lanes.wait(lane, f"{tool.name}: {text}")
+                if self.lane == lane:
+                    self._spawn(self._hand_waiting())
+                return
+            if tool.name in (STOP, MUTE):  # shut first, so nothing slips out; interrupt last, since it cancels a blocking tool_run not yet answered
+                self.gate.shut = self.quiet = True
+                self.tap.silence()
+                await params.result_callback(text, properties=FunctionCallResultProperties(run_llm=False))
+                await self.worker.queue_frames([InterruptionFrame()])  # what it was saying is cut
+                if tool.name == MUTE:
+                    self._spawn(self.engine.mute(True))
+                return
             await params.result_callback(text)
 
         return run
+
+    @staticmethod
+    def _behind(door: Any, args: dict) -> tuple[Any, dict]:
+        """The tool a `tool_run` names, so its deed is on record as itself; any other call, and a run that names
+        its tool wrongly, as it came."""
+        from citadel import tools
+
+        if door.name == "tool_run":
+            with contextlib.suppress(ValueError, TypeError):  # tool_run's own handler answers what is wrong
+                return tools.picked(**args)
+        return door, args
 
     async def _deed(self, n: int, tool: Any, ctx: Any, args: dict) -> Any:
         return await deed(self.engine.journal, self.id, n, tool, ctx, args, await self._chat_of(tool.name, ctx, args))
 
     def _told_after_cut(self, name: str, done: asyncio.Future) -> None:
-        if not self.closed and not done.cancelled() and done.exception() is None:
-            self._spawn(self.tell(f"The {name} call his interruption cut off ran to its end: {done.result()}"))
+        if self.closed or done.cancelled() or done.exception() is not None:
+            return
+        text = f"The {name} call his interruption cut off ran to its end: {done.result()}"
+        if self.quiet:
+            self.engine.lanes.wait(self.lane, text)
+        else:
+            self._spawn(self.tell(text))
 
     def _ctx(self) -> Any:
         from citadel import tools
 
         e = self.engine
         return tools.Ctx(
-            chats=e.chats, fleet=e.fleet, ledger=e.ledger, journal=e.journal, call=self.id, pointed=lambda: e.pointed, quota=e.quota
+            chats=e.chats, fleet=e.fleet, ledger=e.ledger, journal=e.journal, call=self.id, pointed=lambda: e.pointed, quota=e.quota,
+            memory=e.memory, lane=self.lane,
         )
 
     async def _chat_of(self, name: str, ctx: Any, args: dict) -> str | None:
@@ -421,11 +523,11 @@ class Call:
         except Exception:
             return None
 
-    async def _open(self, connection: Any) -> None:
-        journal = self.engine.journal
-        journal.append(
+    def _journal_start(self) -> None:
+        self.engine.journal.append(
             "call.start",
             call=self.id,
+            lane=self.lane,
             mode=self.mode,
             adapter=self.adapter.name,
             model=self.model,
@@ -433,21 +535,29 @@ class Call:
             context=self.context,
             trigger=self.trigger,
         )
+
+    async def _open(self, connection: Any) -> None:
+        journal = self.engine.journal
+        if not self.asleep:
+            self._journal_start()
         try:
             await self._start(connection)
         except BaseException:
             if not hasattr(self, "_run"):  # it failed before running: close cannot end it, so the call ends here
                 self.closed = True
+                self._ended.set()
                 if hasattr(self, "_unsubscribe"):
                     self._unsubscribe()
-                journal.append("call.end", call=self.id, reason="could not open")
+                if not self.asleep:
+                    journal.append("call.end", call=self.id, reason="could not open")
             raise
 
     async def _start(self, connection: Any) -> None:
         e, journal = self.engine, self.engine.journal
         await e.fleet.listed()
         e.fleet.snapshot()
-        wake = self._wake()
+        handle = None if self.asleep else e.lanes.handle_of(self.lane, self.model)
+        wake = "" if handle or self.asleep else await self._wake_fresh()
         self.llm = self.adapter.service(
             key=e.key,
             model=self.model,
@@ -457,13 +567,17 @@ class Call:
             trigger=env_int("CITADEL_WINDOW_TOKENS", None),
             vocabulary=self._vocabulary(),
             on_state=self._state,
+            on_expired=self._expired,
+            handle=handle,
         )
+        if self.asleep:
+            await self.adapter.rest(self.llm)
         self._handlers()
-        context = LLMContext(messages=[{"role": "user", "content": wake}])
-        pair = LLMContextAggregatorPair(context)
+        self.messages = LLMContext(messages=[{"role": "user", "content": wake}] if wake else [])  # a resumed session holds its own
+        pair = LLMContextAggregatorPair(self.messages)
         self.tap.roles[self.llm] = "llm"
         if connection is None:
-            stages = [pair.user(), self.llm, pair.assistant()]
+            stages = [pair.user(), self.llm, self.gate, pair.assistant()]
         else:
             from pipecat.transports.base_transport import TransportParams
             from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
@@ -472,10 +586,13 @@ class Call:
                 webrtc_connection=connection,
                 params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
             )
+            self.ear = Ear(lambda: e.spotter, e.word_heard)
+            if self.asleep:
+                self.ear.sleep()
             vad = VADProcessor(vad_analyzer=SileroVADAnalyzer())
             self.tap.roles[transport.output()] = "out"
             self.tap.roles[vad] = "vad"
-            stages = [transport.input(), vad, pair.user(), self.llm, transport.output(), pair.assistant()]
+            stages = [transport.input(), self.ear, vad, pair.user(), self.llm, self.gate, transport.output(), pair.assistant()]
 
             @transport.event_handler("on_client_disconnected")
             async def gone(transport: Any, client: Any) -> None:
@@ -489,23 +606,38 @@ class Call:
             idle_timeout_secs=None,
         )
         self._unsubscribe = journal.subscribe(self._on_event)
-        journal.append("memory.anchor", call=self.id, reason="start", chars=len(wake), window=None)
+        if wake:
+            journal.append("memory.anchor", call=self.id, reason="start", chars=len(wake), window=None)
         self.runner = WorkerRunner(handle_sigint=False)
         await self.runner.add_workers(self.worker)
         self._run = asyncio.ensure_future(self.runner.run())
         self._run.add_done_callback(lambda task: self._spawn(self.close("ended")))
         await self.worker.queue_frames([LLMRunFrame()])
+        if not self.asleep:
+            self._spawn(self._hand_waiting())
         if connection is None:
             try:
                 await asyncio.wait_for(self.llm.seeded.wait(), 30)
             except TimeoutError:
                 await self.close("no session")
-                raise RuntimeError(f"the {self.adapter.label} session did not open within 30 seconds; see engine.log") from None
+                raise RuntimeError(f"the {self.adapter.label} session did not open within 30 seconds; see /tmp/citadel/engine.log") from None
             self._touch()
 
     def _state(self, state: str, detail: str | None) -> None:
-        if not self.closed:
+        if not (self.closed or self.asleep):
             self.engine.journal.append("session.state", call=self.id, state=state, detail=detail)
+
+    def _expired(self) -> None:
+        if not (self.closed or self.asleep):
+            self._spawn(self._afresh())
+
+    async def _afresh(self) -> None:
+        """A new session in place of one that could not resume: from the conversation the call holds, or, when only
+        the lost session held it, from the lane's wake."""
+        if self.messages.get_messages():
+            await self.adapter.resume(self.llm, instruction(self.engine.ledger.state["orders"]), None)
+        else:
+            await self._reseed(await self._wake_fresh())
 
     def _fatal(self, reason: str) -> None:
         self._spawn(self.close(reason))
@@ -521,20 +653,168 @@ class Call:
         if event.get("call") != self.id:
             return
         kind = event["kind"]
+        self._owe(event)
         if kind == "usage":
             self.slid = self.slid or window_slid(self.window, event["window"], self.trigger)
             self.window = event["window"]
+            self.windows.append(event["window"])
+            if self._compact_due():
+                self._compacting = True
+                self._spawn(self._compact())
         elif kind == "deed.start":
             self.running += 1
         elif kind == "deed.end":
             self.running -= 1
         elif kind == "voice.speaking":
-            self.voice_on = event["on"]
+            self.voice_on, self.spoke = event["on"], time.time()
+            if not event["on"] and self.quiet and not self.gate.shut:  # it answered him: the silence is over, the news held in it is due
+                self.quiet = False
+                self._spawn(self._hand_waiting())
         elif kind == "user.speaking":
-            self.user_on = event["on"]
+            self.user_on, self.spoke = event["on"], time.time()
+            self._user_off = time.monotonic()
+            if event["on"]:
+                self.gate.shut = False
         if self.slid and not (self.running or self.voice_on or self.user_on or self.closed):
             self.slid = False
             self._spawn(self.anchor("window"))
+
+    # -- an answer owed to him ----------------------------------------------------------------------
+
+    def _owe(self, event: dict[str, Any]) -> None:
+        """His words start the wait for an answer; the voice speaking or a tool starting ends it."""
+        kind = event["kind"]
+        if kind == "user.typed" or (kind == "user.words" and event["add"]):
+            if self._owed is None or self._owed[0] != event["turn"]:
+                self._owed = (event["turn"], time.monotonic())
+                self._spawn(self._answered(event["turn"]))
+        elif kind in ("voice.words", "deed.start", "call.end") or (kind == "voice.speaking" and event["on"]):
+            self._owed = None
+
+    async def _answered(self, turn: int) -> None:
+        """The model at times ends a turn with nothing in it (a tool call it formed wrong): asked again, once a turn."""
+        while self._owed and self._owed[0] == turn and not self.closed:
+            await asyncio.sleep(0.25)
+            if self._owed and self._owed[0] == turn and not self.user_on and time.monotonic() - max(self._owed[1], self._user_off) >= ANSWER_SECONDS:
+                self._owed = None
+                self.engine.journal.append("error", where="voice", text=f"no answer came within {ANSWER_SECONDS:g} seconds; the voice was asked again")
+                await self.tell("He spoke and you gave no answer. Answer his last words now, with a tool when they need one.")
+
+    # -- lanes and compaction ------------------------------------------------------------------------
+
+    def _compact_due(self) -> bool:
+        """Due when the last COMPACT_RUNS usage reports all reach the line (the lowest is the context the
+        session carries; a single turn's figure rises with what a tool read and falls back), none is running,
+        and the last failure is COMPACT_RETRY seconds old."""
+        line = env_int("CITADEL_COMPACT_AT", None) or int(self.context * COMPACT_SHARE)
+        full = len(self.windows) == COMPACT_RUNS and min(self.windows) >= line > 0
+        return full and not self._compacting and not self.closed and time.time() - self._compact_failed >= COMPACT_RETRY
+
+    async def _quiet(self) -> None:
+        """Waits up to QUIET_WAIT seconds for neither side speaking and no deed running."""
+        deadline = time.monotonic() + QUIET_WAIT
+        while (self.voice_on or self.user_on or self.running) and time.monotonic() < deadline:
+            await asyncio.sleep(0.25)
+
+    async def _compact(self) -> None:
+        """The lane's memory compacted, then the session started afresh from the new wake at a quiet moment.
+        A failure is journaled by compaction.run; the session goes on as it was."""
+        from citadel import compaction
+
+        lane = self.lane
+        try:
+            wake = await compaction.run(self.engine, lane)
+            await self._quiet()
+            if self.closed or self.asleep or self.lane != lane:
+                return
+            self.windows.clear()
+            await self._reseed(wake)
+        except compaction.CompactionFailed:
+            self._compact_failed = time.time()
+        finally:
+            self._compacting = False
+
+    async def _reseed(self, wake: str) -> None:
+        """A new session behind the same pipeline, started from `wake` with no resumption handle."""
+        self.messages.set_messages([{"role": "user", "content": wake}])
+        await self.adapter.resume(self.llm, instruction(self.engine.ledger.state["orders"]), None)
+        self.engine.journal.append("memory.anchor", call=self.id, reason="fresh", chars=len(wake), window=self.window)
+
+    async def move(self, lane: str) -> None:
+        """Takes the call to another lane behind the same pipeline: the leaving lane keeps its resumption handle,
+        its call ends (reason `switched`), the arriving lane's call starts, resumed from its handle when
+        that is fresh and on this model, else afresh; then its waiting news is handed to the voice."""
+        if self.closed or lane == self.lane:
+            return
+        self._keep()
+        self.end("switched")
+        self.lane = lane
+        await self.begin()
+
+    def _keep(self) -> None:
+        """What the lane's next session goes on from."""
+        self.engine.lanes.handle_keep(self.lane, self.adapter.handle(self.llm), self.model)
+        self._contexts[self.lane] = list(self.messages.get_messages())
+
+    async def sleep(self) -> None:
+        """Muted: the call on record ends and its session closes; the line stays open to the ear alone."""
+        self.ear.sleep()  # first: from here nothing he says leaves this machine
+        self.gate.shut = True
+        self._keep()
+        self.end("muted")
+        self.asleep = True
+        await self.worker.queue_frames([InterruptionFrame()])  # what it was saying is cut
+        await self.adapter.rest(self.llm)
+
+    async def wake(self, lane: str, by_word: bool) -> None:
+        """A new call on `lane` behind the line that slept. By his word: what he said with it is his first turn, and
+        the lane's waiting news follows the voice's answer to it."""
+        self.asleep, self.lane = False, lane
+        await self.begin(news=not by_word)
+        self.quiet = by_word
+        with contextlib.suppress(TimeoutError):  # a session that never opens ends the call by itself
+            await asyncio.wait_for(self.llm.seeded.wait(), SEED_WAIT)
+        if not self.asleep:  # muted again meanwhile
+            await self.ear.open()
+
+    def forget(self, lane: str) -> None:
+        """Drops the conversation kept for a lane he left."""
+        self._contexts.pop(lane, None)
+
+    def end(self, reason: str) -> None:
+        """Ends the call on record while its pipeline stays; `begin` opens the next one behind it."""
+        self.tap._user_final()
+        self.engine.journal.append("call.end", call=self.id, reason=reason)
+
+    async def begin(self, news: bool = True) -> None:
+        """A new call on self.lane behind the running pipeline: resumed from the lane's handle, else afresh;
+        then the lane's waiting `news` is handed to the voice."""
+        e, lane = self.engine, self.lane
+        self.id = self.tap.call = _call_id()
+        self.window, self.slid, self.voice_on, self.user_on = None, False, False, False
+        self.gate.shut = self.quiet = False
+        self.windows.clear()
+        self._journal_start()
+        handle = e.lanes.handle_of(lane, self.model)
+        if handle:
+            self.messages.set_messages(self._contexts.get(lane, []))
+            await self.adapter.resume(self.llm, instruction(e.ledger.state["orders"]), handle)
+        else:
+            await self._reseed(await self._wake_fresh())
+        self._touch()
+        if news:
+            await self._hand_waiting()
+
+    async def _hand_waiting(self) -> None:
+        """The news that landed while the lane was not heard, given to the voice as one turn once its session takes input."""
+        lane = self.lane
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.llm.seeded.wait(), SEED_WAIT)
+        if self.closed or self.asleep or self.lane != lane:
+            return
+        news = self.engine.lanes.take(lane)
+        if news:
+            await self.tell(AWAY + " ".join(news))
 
     def _touch(self) -> None:
         """A text call closes itself after CITADEL_TEXT_IDLE seconds without input."""
@@ -556,6 +836,7 @@ class Call:
     async def say(self, text: str) -> None:
         """A typed line enters the call as his turn, and the voice answers it."""
         self._touch()
+        self.gate.shut = False
         self.tap.typed(text)
         await self.worker.queue_frames([InputTextRawFrame(text=text)])
 
@@ -575,9 +856,20 @@ class Call:
     async def apply(self, model: str | None = None, voice: str | None = None) -> None:
         """Another voice on the open call; raises NextCall when the adapter cannot change it now, or for
         another model: the journal names a call's model once, at call.start, and the limit meter counts by it."""
-        if voice and voice != self.voice:
-            await self.adapter.reconfigure(self.llm, None, voice)
-            self.voice = voice
+        if voice:
+            self._want = voice
+            if not self._applying:  # one apply at a time: a pick made meanwhile replaces the one waiting, so the last wins
+                self._applying = True
+                try:
+                    while self._want != self.voice:
+                        pick = self._want
+                        await self.adapter.reconfigure(self.llm, None, pick)
+                        with contextlib.suppress(TimeoutError):  # the next swap waits for this session to take input: no two connects overlap
+                            await asyncio.wait_for(self.llm.seeded.wait(), SEED_WAIT)
+                        self.voice = pick
+                        self.engine.journal.append("call.voice", call=self.id, voice=pick)
+                finally:
+                    self._applying, self._want = False, self.voice
         if model and model != self.model:
             raise adapters.NextCall(f"{model.removeprefix('models/')} answers from the next call")
 
@@ -588,16 +880,24 @@ class Call:
         self.trigger = env_int("CITADEL_WINDOW_TOKENS", None) or (found.trigger if found else 0)
 
     async def close(self, reason: str) -> None:
+        """Ends the call for good; a second caller waits for the end the first one began."""
         if self.closed:
+            await self._ended.wait()
             return
         self.closed = True
-        if self._idle and self._idle is not asyncio.current_task():
-            self._idle.cancel()
-        if not self._run.done():
-            with contextlib.suppress(Exception):
-                await self.worker.cancel()
-                await asyncio.wait_for(asyncio.shield(self._run), 10)
-        self.tap._user_final()
-        self._unsubscribe()
-        self.engine.journal.append("call.end", call=self.id, reason=reason)
-        self.engine.on_call_closed(self)
+        try:
+            if self._idle and self._idle is not asyncio.current_task():
+                self._idle.cancel()
+            if not self._run.done():
+                with contextlib.suppress(Exception):
+                    await self.worker.cancel()
+                    await asyncio.wait_for(asyncio.shield(self._run), 10)
+            self.tap._user_final()
+            self._unsubscribe()
+            if not self.asleep:
+                if hasattr(self, "llm"):  # a call that failed before its service has no handle
+                    self.engine.lanes.handle_keep(self.lane, self.adapter.handle(self.llm), self.model)
+                self.engine.journal.append("call.end", call=self.id, reason=reason)
+            self.engine.on_call_closed(self)
+        finally:
+            self._ended.set()

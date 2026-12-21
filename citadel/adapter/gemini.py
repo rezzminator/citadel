@@ -8,6 +8,7 @@ Models, limits and voices as Google's pages state them; limits from Google's rat
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import io
 import re
@@ -16,6 +17,8 @@ from collections.abc import Callable
 from typing import Any
 
 from google.genai.types import AudioTranscriptionConfig, EndSensitivity, StartSensitivity
+from loguru import logger
+from pipecat.services.async_tool_llm_extension import AsyncToolLLMExtension
 from pipecat.services.google.gemini_live.llm import ContextWindowCompressionParams, GeminiLiveLLMService, GeminiVADParams
 
 from citadel import key
@@ -25,6 +28,7 @@ SOURCE = "Google's rate-limit page, read 2026-12-21"
 TOKENS = Limit("tokens-minute", "tokens a minute", "tokens", 65000, 60, SOURCE)
 CONTEXT = 131072
 TRIGGER = 104857  # Google's default: the window slides at 80% of the context
+TEXT_MODEL = "models/gemini-3.5-flash-lite"  # the cheapest model on the free tier that answers a JSON schema (client.models.list(), 2026-12-21); CITADEL_COMPACT_MODEL overrides
 
 # Google counts "requests"; one session opened is read as one request.
 # shortcut: Google does not say whether a request is a session or a turn; sessions is the lenient reading, switch to turns if a refusal shows it.
@@ -104,19 +108,30 @@ def wav_bytes(pcm: bytes, rate: int) -> bytes:
     return out.getvalue()
 
 
+RESUME_WAIT = 3.0  # seconds Google keeps a dropped session bound before a resume is accepted
+
+
 class Live(GeminiLiveLLMService):
     """Gemini Live with its session state reported and a refusal final at once."""
 
-    def __init__(self, *, on_state: Callable[[str, str | None], None], refusal: Callable[[str], Any], vocabulary: list[str], **kwargs: Any):
+    def __init__(self, *, on_state: Callable[[str, str | None], None], on_expired: Callable[[], None], refusal: Callable[[str], Any], vocabulary: list[str], handle: str | None = None, **kwargs: Any):
         super().__init__(**kwargs)
+        # pipecat tells a model with a non-blocking tool that every late result "is owed to the user", which made the voice
+        # talk on unasked; voice.md alone says when it speaks.
+        self._settings.extensions = [one for one in self._settings.extensions if not isinstance(one, AsyncToolLLMExtension)]
+        self._sort_extensions()  # pipecat private
+        self._session_resumption_handle = handle  # pipecat private: start() connects without one, so _connect takes it from here
         self._vocabulary = vocabulary
-        self._on_state, self._refusal = on_state, refusal
+        self._on_state, self._on_expired, self._refusal = on_state, on_expired, refusal
+        self.resting = False  # no session is wanted: nothing connects until Gemini.resume
         self.seeded = asyncio.Event()
 
     async def _connect(self, session_resumption_handle: str | None = None):  # pipecat private
+        if self.resting:
+            return
         if not self._session:
             self._on_state("connecting", None)
-        await super()._connect(session_resumption_handle)
+        await super()._connect(session_resumption_handle or self._session_resumption_handle)
 
     async def _connection_task_handler(self, config):  # pipecat private: it hardcodes AudioTranscriptionConfig() on connect
         if self._vocabulary:
@@ -134,11 +149,28 @@ class Live(GeminiLiveLLMService):
         if self._ready_for_realtime_input:
             self.seeded.set()
 
+    async def _handle_server_message(self, message):  # pipecat private
+        reason = getattr(message.server_content, "turn_complete_reason", None)
+        if reason:  # a turn ended early, such as MALFORMED_FUNCTION_CALL; the call asks again when nothing came of it
+            logger.warning(f"the turn ended early: {reason}")
+        await super()._handle_server_message(message)
+
     async def _handle_connection_error(self, error: Exception) -> bool:  # pipecat private
         said = key.redact(str(error))
         if self._refusal(said):  # a refusal is never retried
             self._on_state("lost", said)
             await self.push_error(error_msg=said, exception=error, force_treat_as_permanent=True)
+            return False
+        # Two refusals of the handle, which pipecat would send again until the third ends the call: "not found or
+        # expired", and "already connected", since Google keeps a session it dropped (1006) bound a few seconds. The
+        # call then starts a fresh session from its conversation.
+        held = "already connected to an existing client" in said
+        if self._session_resumption_handle and (held or "session not found or expired" in said):
+            self._session_resumption_handle = None
+            self._on_state("reconnecting", said)
+            if held:
+                await asyncio.sleep(RESUME_WAIT)
+            self._on_expired()
             return False
         again = await super()._handle_connection_error(error)
         self._on_state("reconnecting" if again else "lost", said)
@@ -155,7 +187,7 @@ class Gemini(Adapter):
     model = "models/gemini-4-live"
     voice = "Charon"
 
-    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any) -> Any:
+    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any, on_expired: Any, handle: str | None = None) -> Any:
         settings = GeminiLiveLLMService.Settings(
             model=model,
             voice=voice,
@@ -177,19 +209,40 @@ class Gemini(Adapter):
             tools=tools,
             inference_on_context_initialization=False,
             on_state=on_state,
+            on_expired=on_expired,
             refusal=self.refusal,
             vocabulary=vocabulary,
+            handle=handle,
         )
 
+    def handle(self, service: Any) -> str | None:
+        return service._session_resumption_handle  # pipecat private: kept fresh from each session_resumption_update
+
+    async def rest(self, service: Any) -> None:
+        service.resting = True
+        service.seeded.clear()
+        if service._session or service._connection_task:  # pipecat private
+            await service._disconnect()  # pipecat private
+
+    async def resume(self, service: Any, instruction: str, handle: str | None) -> None:
+        service.resting = False
+        service.seeded.clear()
+        await service._update_settings(service.Settings(system_instruction=instruction))  # pipecat private
+        service._sent_system_instruction = instruction  # pipecat private: the reconnect below sends it
+        service._session_resumption_handle = handle  # pipecat private: with one the server restores the conversation, without one the context seeds it
+        await service._reconnect()  # pipecat private
+        await service._process_completed_function_calls(send_new_results=False)  # pipecat private: the disconnect forgot which tool calls were answered
+
     async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:
-        """A new model or voice takes a new session; the resumption handle carries the conversation."""
+        """A new model or voice takes a new session, seeded from the pipeline's context: Google's session pages
+        do not say a resumed session takes a changed speech_config voice, so no resumption handle is sent."""
         delta = service.Settings()
         if model:
             delta.model = model
         if voice:
             delta.voice = voice
         await service._update_settings(delta)  # pipecat private
-        await service._reconnect()  # pipecat private
+        await self.resume(service, service._sent_system_instruction, None)  # pipecat private: the instruction the session already runs on
 
     def refusal(self, text: str) -> Refusal | None:
         low = text.lower()
@@ -258,3 +311,21 @@ class Gemini(Adapter):
         if not pcm:
             raise RuntimeError(f"{self.label} sent no audio for voice {voice}")
         return wav_bytes(bytes(pcm), rate)
+
+    async def text(self, key: str, system: str, user: str, schema: dict[str, Any]) -> dict[str, Any]:
+        from google import genai
+        from google.genai.types import GenerateContentConfig
+
+        client = genai.Client(api_key=key)
+        config = GenerateContentConfig(
+            system_instruction=system, response_mime_type="application/json", response_json_schema=schema, temperature=0.2
+        )
+        model = os.environ.get("CITADEL_COMPACT_MODEL") or TEXT_MODEL
+        answer = await client.aio.models.generate_content(model=model, contents=user, config=config)
+        try:
+            found = json.loads(answer.text or "")
+        except ValueError as error:
+            raise RuntimeError(f"{model} did not answer JSON: {(answer.text or '')[:200]!r}") from error
+        if not isinstance(found, dict):
+            raise RuntimeError(f"{model} answered {type(found).__name__}, not an object")
+        return found

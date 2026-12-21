@@ -1,9 +1,12 @@
 // Where the page's events come from: the engine (live), a recorded call (replay), or the fixture.
 //
 // - Api: the engine's HTTP routes and its event socket, every request carrying the page token.
-// - live(store, api, status): history, then the socket, reconnecting for as long as the page is open.
+// - live(store, api, status): history, then the socket, reconnecting for as long as the page is open;
+//   returns { stop, reload }, reload() showing the focused lane's conversation afresh.
 // - Player: plays a recorded list of events on its own clock, with seek and speed.
 // - lines(text): a body of JSON lines as a list of events.
+
+import { laneChain } from './store.js';
 
 export const lines = (text) => text.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
 
@@ -66,24 +69,31 @@ export class Api {
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('since', String(since));
     url.searchParams.set('k', this.key ?? '');
+    url.searchParams.set('page', '1');
     return new WebSocket(url);
   }
 }
 
 // Fills the store from the engine and keeps it filled. `status(word, detail)` is told
 // 'connecting', 'live', 'down' (engine unreachable; it keeps trying) or 'refused' (no valid token).
-export async function live(store, api, status) {
+// `renewed()` is called once another engine answers than the first one met: the page's own code may be older than it.
+export async function live(store, api, status, renewed = () => {}) {
   let wait = 500;
+  let pid = null;
   let stopped = false;
   let last = 0;
 
   async function history() {
     const base = await api.get('/api/state');
-    // Only an open call's words show; a closed call is reached through Past calls.
+    // Only the focused lane's open call shows, with the calls it switched back from; a closed call is reached through Past calls.
     const id = base.call?.call ?? base.call?.id ?? null;
-    const past = id ? (await api.call(id)).filter((ev) => ev.seq <= base.seq) : [];
+    const lane = base.lanes?.focused ?? 'main';
+    const ids = id ? laneChain(await api.get('/api/calls'), lane, id) : [];
+    const seen = new Set();
+    const past = (await Promise.all(ids.map((one) => api.call(one)))).flat().filter((ev) => ev.seq <= base.seq && !seen.has(ev.seq) && seen.add(ev.seq));
     store.at = null;
     store.load(past, base);
+    last = Math.max(last, base.seq);
     return base;
   }
 
@@ -98,6 +108,8 @@ export async function live(store, api, status) {
           ws.onmessage = (msg) => {
             const data = JSON.parse(msg.data);
             if (data.hello) {
+              pid ??= data.hello.pid;
+              if (data.hello.pid !== pid) return renewed();
               status('live', data.hello);
               wait = 500;
               return;
@@ -119,13 +131,16 @@ export async function live(store, api, status) {
       if (stopped) return;
       status('down', 'The engine stopped answering.');
       await new Promise((r) => setTimeout(r, wait));
-      wait = Math.min(wait * 2, 8000);
+      wait = Math.min(wait * 2, 2000);
     }
   }
 
   run();
-  return () => {
-    stopped = true;
+  return {
+    stop: () => {
+      stopped = true;
+    },
+    reload: () => history().catch((err) => status('down', err.message)),
   };
 }
 

@@ -5,6 +5,7 @@ import pytest
 
 from citadel import tools
 from citadel.chats import ChatError, Unconfirmed
+from citadel.memory import Memory
 from citadel.journal import Journal
 from citadel.ledger import Ledger
 from citadel.tools import TOOLS, Ctx
@@ -49,6 +50,10 @@ class FakeChats:
         self._check()
         self.started.append((name, folder, prompt))
 
+    async def rename(self, chat, name):
+        self._check()
+        self.renamed = (chat, name)
+
     async def status(self, chat):
         self._check()
         return {"state": getattr(self, "state", "working"), "model": "m1", "cwd": "~/projects/x", "idle_seconds": 3}
@@ -75,7 +80,7 @@ def row(machine, name, state="idle"):
 def ctx(tmp_path):
     journal = Journal(tmp_path / "journal", clock=lambda: T0)
     fleet = FakeFleet([row("machine-one", "alpha", "working"), row("machine-one", "beta"), row("machine-two", "beta")])
-    return Ctx(FakeChats(), fleet, Ledger(journal, tmp_path / "ledger.json"), journal, "c-1", None)
+    return Ctx(FakeChats(), fleet, Ledger(journal, tmp_path / "ledger.json"), journal, "c-1", None, memory=Memory(journal, tmp_path / "memory"))
 
 
 def call(ctx, tool, **args):
@@ -87,13 +92,63 @@ def appended(ctx, kind):
 
 
 def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_arguments():
-    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_status", "note", "order", "watch", "recall", "limit"]
+    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "note", "order", "memory", "watch", "recall", "limit"]
     for tool in TOOLS:
         assert tool.description.count(". ") <= 1 and tool.description.endswith(".")
         assert tool.parameters["type"] == "object"
         assert set(tool.parameters["required"]) <= set(tool.parameters["properties"])
     assert BY_NAME["chat_send"].parameters["required"] == ["chat", "prompt"]
     assert BY_NAME["chat_new"].parameters["required"] == ["name"]
+
+
+@pytest.mark.parametrize(
+    ("words", "found"),
+    [
+        ("chat_send watch", ["chat_send", "watch"]),
+        ("quota left", ["limit"]),
+        ("start a new session", ["chat_new"]),
+        ("which chats are running", ["fleet"]),
+        ("search inside a chat", ["chat_search"]),
+        ("remember a fact", ["note"]),
+        ("call that chat something else", ["chat_rename"]),
+    ],
+)
+def test_a_tool_search_shows_the_named_tools_or_puts_the_fitting_one_among_the_best_three(ctx, words, found):
+    shown = [line.split(":")[0] for line in asyncio.run(tools.tool_search(ctx, words=words)).text.splitlines() if not line.startswith(" ")]
+    assert shown == found if "_" in words else (set(found) <= set(shown) and len(shown) <= 3), shown
+
+
+def test_a_tool_search_shows_how_a_tool_is_called_and_lists_every_tool_when_nothing_fits(ctx):
+    assert asyncio.run(tools.tool_search(ctx, words="watch")).text == (
+        "watch: Starts or stops waiting for a chat's next answer, which you then tell the owner. Use it when he says tell me when it is done.\n"
+        "  chat (string, required): the chat's name as the owner said it, or 'this chat' for the one he points at\n"
+        "  on (boolean, required)"
+    )
+    assert asyncio.run(tools.tool_search(ctx, words="zzz")).text == (
+        "No tool matches “zzz”. All of them: fleet, chat_read, chat_search, chat_send, chat_new, chat_rename, chat_status, note, order, memory, watch, recall, limit."
+    )
+
+
+WATCH = "watch: Starts or stops waiting"
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "ok", "said"),
+    [
+        ("watch", '{"chat": "alpha", "on": false}', True, "No longer waiting on alpha."),
+        ("watch", {"chat": "alpha", "on": True}, True, "I will tell you when alpha answers."),
+        ("watch", '{"chat": "alpha"}', False, f"Not run: on is missing. {WATCH}"),
+        ("watch", '{"chat": 7, "on": "yes", "when": 1}', False, f"Not run: when is no parameter; chat must be of type string; on must be of type boolean. {WATCH}"),
+        ("chat_read", '{"chat": "alpha", "what": "tail"}', False, "Not run: what must be one of last, outline, entries. chat_read: "),
+        ("watch", "chat alpha", False, "args is not JSON (Expecting value: line 1 column 1 (char 0)). watch: "),
+        ("watch", "[]", False, "args must be a JSON object. watch: "),
+        ("fly", "{}", False, "There is no tool 'fly'. The tools: fleet, chat_read, "),
+    ],
+)
+def test_a_tool_run_runs_the_named_tool_or_says_what_is_wrong_and_how_it_is_called(ctx, name, args, ok, said):
+    result = asyncio.run(tools.tool_run(ctx, name=name, args=args))
+    assert (result.ok, result.text[: len(said)]) == (ok, said)
+    assert len(appended(ctx, "watch")) == int(ok)
 
 
 CUTS = [
@@ -268,7 +323,7 @@ def test_chat_send_goes_in_at_once_and_with_tell_me_asks_to_hear_the_answer(ctx)
     assert appended(ctx, "watch") == []
     told = call(ctx, "chat_send", chat="alpha", prompt="Go on.", tell_me=True)
     assert told.text == "Sent to alpha."
-    sender = 'From Citadel, the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Citadel.\n\n'
+    sender = 'From Power Agent (Citadel), the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Power Agent.\n\n'
     assert ctx.chats.sent == [("machine-two:beta", sender + "Pick a date format."), ("machine-one:alpha", sender + "Go on.")]
     assert appended(ctx, "watch") == [{"kind": "watch", "chat": "machine-one:alpha", "on": True, "by": "voice"}]
 
@@ -308,6 +363,39 @@ def test_orders_share_the_numbers_of_notes(ctx):
     ]
     assert call(ctx, "order", op="remove", n=2).text == "Removed [2]."
     assert ctx.ledger.state["orders"] == []
+
+
+def test_the_voice_keeps_its_frontier_through_the_memory_tool(ctx):
+    kept = [
+        call(ctx, "memory", op="add", section="goals", title="Split export", text="Split the export by month.").text,
+        call(ctx, "memory", op="add", section="decisions", title="Weeks refused", text="No weeks; undo by asking.").text,
+        call(ctx, "memory", op="edit", section="goals", n=1, text="Split the export by month and year.").text,
+        call(ctx, "memory", op="remove", section="decisions", n=2).text,
+        call(ctx, "memory", op="next", text="Read alpha.").text,
+    ]
+    assert kept == ["Kept in goals as [1].", "Kept in decisions as [2].", "Changed [1].", "Removed [2].", "Next step set."]
+    assert appended(ctx, "memory.frontier") == [
+        {"kind": "memory.frontier", "lane": "main", "op": "add", "section": "goals", "n": 1, "title": "Split export", "text": "Split the export by month.", "by": "voice"},
+        {"kind": "memory.frontier", "lane": "main", "op": "add", "section": "decisions", "n": 2, "title": "Weeks refused", "text": "No weeks; undo by asking.", "by": "voice"},
+        {"kind": "memory.frontier", "lane": "main", "op": "edit", "section": "goals", "n": 1, "title": "Split export", "text": "Split the export by month and year.", "by": "voice"},
+        {"kind": "memory.frontier", "lane": "main", "op": "remove", "section": "decisions", "n": 2, "title": None, "text": None, "by": "voice"},
+        {"kind": "memory.frontier", "lane": "main", "op": "next", "section": "next", "n": 0, "title": None, "text": "Read alpha.", "by": "voice"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "said"),
+    [
+        ({"op": "add", "section": "goals"}, "An item needs its text."),
+        ({"op": "add", "section": "plans", "text": "x"}, "section must be one of goals, decisions, findings, done, waiting, not 'plans'."),
+        ({"op": "edit", "section": "goals", "n": 9, "text": "x"}, "There is no item [9] in goals."),
+        ({"op": "next"}, "next needs its line."),
+        ({"op": "swap"}, "op must be add, edit, remove or next, not 'swap'."),
+    ],
+)
+def test_a_memory_call_that_cannot_be_kept_says_why_and_journals_nothing(ctx, args, said):
+    answer = call(ctx, "memory", **args)
+    assert (answer.ok, answer.text, appended(ctx, "memory.frontier")) == (False, said, [])
 
 
 def test_watch_starts_and_stops_waiting_for_an_answer(ctx):
@@ -356,7 +444,7 @@ def test_a_name_no_row_carries_is_looked_for_in_one_fresh_listing(ctx):
 def test_limit_tells_what_this_citadel_spent_against_the_provider_line(ctx, adapter_fake, monkeypatch):
     from citadel.quota import Quota
 
-    ctx.journal.append("call.start", call="c-1", adapter="fake", mode="text", model="fake-1", voice="Alto", context=4000, trigger=3200)
+    ctx.journal.append("call.start", call="c-1", lane="main", adapter="fake", mode="text", model="fake-1", voice="Alto", context=4000, trigger=3200)
     ctx.journal.append("session.state", call="c-1", state="ready", detail=None)
     ctx.journal.append("usage", call="c-1", prompt=1200, completion=40, reasoning=None, audio_in=None, audio_out=None, window=1200, tokens=1240)
     ctx.quota = Quota(ctx.journal, adapter_fake, "fake-1")
@@ -367,7 +455,7 @@ def test_limit_tells_what_this_citadel_spent_against_the_provider_line(ctx, adap
     )
 
 
-SENDER_LINE = 'From Citadel, the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Citadel.\n\n'
+SENDER_LINE = 'From Power Agent (Citadel), the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Power Agent.\n\n'
 
 
 @pytest.fixture
@@ -427,3 +515,32 @@ def test_chat_new_tells_the_chat_layers_failure_in_its_words(ctx, dirs):
     ctx.chats.fail = ChatError("pfm chat new failed")
     result = call(ctx, "chat_new", name="fresh", folder=str(dirs / "plain"))
     assert (result.text, result.ok) == ("The chat layer failed: pfm chat new failed", False)
+
+
+@pytest.mark.parametrize(
+    ("chat", "name", "answer", "renamed"),
+    [
+        ("alpha", "  Month   export ", ("Renamed alpha to Month export.", "machine-one:Month export", True), ("machine-one:alpha", "Month export")),
+        ("beta at machine-two", "alpha", ("Renamed beta to alpha.", "machine-two:alpha", True), ("machine-two:beta", "alpha")),  # the name is taken on another machine only
+        ("alpha", "beta", ("Another chat on machine-one is already called beta: nothing renamed.", None, False), None),
+        ("alpha", " ", ("The chat needs its new name: nothing renamed.", None, False), None),
+        ("alpha", "alpha", ("It is already called alpha.", "machine-one:alpha", True), None),
+    ],
+)
+def test_a_chat_is_renamed_on_its_machine_unless_the_name_is_empty_or_taken(ctx, chat, name, answer, renamed):
+    if " at " in chat:
+        chat, ctx.pointed = "this chat", "machine-two:beta"
+    result = call(ctx, "chat_rename", chat=chat, name=name)
+    assert (result.text, result.chat, result.ok) == answer
+    assert getattr(ctx.chats, "renamed", None) == renamed
+
+
+def test_his_notes_storyline_and_watch_follow_a_renamed_chat(ctx):
+    call(ctx, "note", op="add", chat="alpha", text="demo on Friday")
+    call(ctx, "watch", chat="alpha", on=True)
+    ctx.journal.append("chat.answered", chat="machine-one:alpha", head="half done", chars=9, seconds=2.0, watched=False)
+    ctx.journal.append("watch", chat="machine-one:alpha", on=True, by="voice")
+    call(ctx, "chat_rename", chat="alpha", name="exports")
+    state = ctx.ledger.state
+    assert ([n["chat"] for n in state["notes"]], [w["chat"] for w in state["watches"]], list(state["storylines"])) == (["machine-one:exports"],) * 3
+    assert state["storylines"]["machine-one:exports"]["answered"][0]["head"] == "half done"

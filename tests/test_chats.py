@@ -202,6 +202,7 @@ def test_commands_address_a_chat_here_by_its_name_and_one_elsewhere_by_machine_a
         read={"out": json.dumps({"engine": "cc", "entries": entries, "name": "alpha", "path": "/p/a.jsonl", "truncated": False})},
         call={"out": "sent\n"},
         new={"out": "started fresh\n"},
+        name={"out": "renamed alpha\n"},
     )
     assert run(chats.status("machine-one:alpha")) == status
     assert run(chats.last("machine-two:alpha")) == "The whole answer.\nSecond line."
@@ -210,6 +211,8 @@ def test_commands_address_a_chat_here_by_its_name_and_one_elsewhere_by_machine_a
     assert run(chats.send("machine-one:gamma:rr", "x")) is None
     assert run(chats.new("fresh", "/w/x", "go")) == "started fresh"
     assert run(chats.new("bare", "/w/y")) == "started fresh"
+    assert run(chats.rename("machine-one:alpha", "month export")) == "renamed alpha"
+    assert run(chats.rename("machine-two:alpha", "beta")) == "renamed alpha"
     assert pfm.calls() == [
         ["link", "self"],
         ["chat", "status", "alpha", "--json"],
@@ -219,6 +222,8 @@ def test_commands_address_a_chat_here_by_its_name_and_one_elsewhere_by_machine_a
         ["chat", "call", "--allow-unsigned", "gamma:rr", "x"],
         ["chat", "new", "--name", "fresh", "--cwd", "/w/x", "go"],
         ["chat", "new", "--name", "bare", "--cwd", "/w/y"],
+        ["chat", "name", "alpha", "month export"],
+        ["chat", "name", "machine-two:alpha", "beta"],
     ]
 
 

@@ -1,4 +1,4 @@
-"""The `citadel` command: up, serve, ask, say, tell, hangup, status, stop, log, check.
+"""The `citadel` command: up, serve, app, launch, ask, say, tell, hangup, status, stop, log, check.
 
 Every verb but serve, up and check talks to the running engine over HTTP with the page token
 from engine.json; `citadel` alone is `citadel up`.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -21,9 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from citadel import adapter as adapters
-from citadel import key
+from citadel import app, key, window
 from citadel.quota import words
-from citadel.server import CARRY_ON, PAGE, engine_file, serve, settings_load, state_dir
+from citadel.server import PAGE, carry_on_mark, engine_file, log_file, serve, settings_load, state_dir
 
 START_SECONDS = 30
 STOP_SECONDS = 15
@@ -65,6 +66,9 @@ def request(state: Path, method: str, path: str, payload: dict | None = None, ti
         raise Failed(f"the engine did not answer: {getattr(error, 'reason', error)}") from None
 
 
+PAGE_SECONDS = 8  # for the open page to find a restarted engine; it retries every 2 s at the slowest
+
+
 def page_build() -> None:
     """bun install and bun run build in page/ when page/dist is missing or older than page/src."""
     if not (PAGE / "package.json").exists():
@@ -78,9 +82,13 @@ def page_build() -> None:
             raise Failed(f"the page did not build: `{' '.join(step)}` failed in {PAGE}")
 
 
-def page_open(url: str) -> None:
+def page_open(url: str, place: dict[str, Any] | None = None) -> None:
+    """Opens the page window, at `place` (the saved bounds; None: the browser's default) and in full screen when it was (System Events does the placing: Brave ignores its flags when it is already running)."""
     if sys.platform == "darwin":
-        if subprocess.run(["open", "-na", "Brave Browser", "--args", f"--app={url}", "--autoplay-policy=no-user-gesture-required"], capture_output=True).returncode == 0:
+        flags = ["--autoplay-policy=no-user-gesture-required", *window.browser_args(place)]
+        if subprocess.run(["open", "-na", "Brave Browser", "--args", f"--app={url}", *flags], capture_output=True).returncode == 0:
+            if place:
+                window.place_set(place)
             return
         subprocess.run(["open", url], check=False)
     else:
@@ -114,12 +122,31 @@ def page_close() -> None:
         print(f"the old Citadel windows could not be closed ({done.stderr.strip()}); close them by hand", file=sys.stderr)
 
 
-def up(state: Path) -> None:
+def page_place(state: Path) -> dict[str, Any] | None:
+    """Where the next window opens: the saved bounds when their display is still there."""
+    return window.placement(window.load(state), window.displays())
+
+
+def page_back(state: Path) -> bool:
+    """Whether an open page found the new engine with its old key within PAGE_SECONDS; it then reloads itself in place."""
+    deadline = time.monotonic() + PAGE_SECONDS
+    while time.monotonic() < deadline:
+        if request(state, "GET", "/api/state")["engine"]["pages"]:
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def up(state: Path, again: bool = False) -> None:
+    """The engine, started when none runs, and a page on it. `again` (a restart): the open page stays and reloads."""
     found = engine_found(state)
     if not found:
         key.load(state, adapters.load(settings_load(state)["adapter"]))  # a missing key is said here, not in a background log
         page_build()
-        page_close()  # a new engine: every open page holds the old key
+        if live := window.live_read():  # the window's real place, before it closes: more exact than the page's last report
+            window.save(state, live)
+        if not again:
+            page_close()  # a new engine: every open page holds the old key
         child = subprocess.Popen(
             [sys.executable, "-m", "citadel.cli", "serve"],
             stdin=subprocess.DEVNULL,
@@ -130,7 +157,7 @@ def up(state: Path) -> None:
         deadline = time.monotonic() + START_SECONDS
         while True:
             if child.poll() is not None:
-                raise Failed(f"the engine stopped while starting; see {state / 'engine.log'}")
+                raise Failed(f"the engine stopped while starting; see {log_file()}")
             found = engine_found(state)
             if found and found["pid"] == child.pid:
                 try:
@@ -139,18 +166,63 @@ def up(state: Path) -> None:
                 except Failed:
                     pass
             if time.monotonic() > deadline:
-                raise Failed(f"the engine did not answer within {START_SECONDS} seconds; see {state / 'engine.log'}")
+                raise Failed(f"the engine did not answer within {START_SECONDS} seconds; see {log_file()}")
             time.sleep(0.3)
-    page_open(f"http://127.0.0.1:{found['port']}/#k={found['key']}")
+    if not (again and page_back(state)):
+        if again:
+            page_close()
+        page_open(f"http://127.0.0.1:{found['port']}/#k={found['key']}", page_place(state))
     print(f"Citadel is up: pid {found['pid']}, port {found['port']}")
 
 
+PAGE_RAISE = """tell application "System Events"
+    repeat with proc in (every process whose name starts with "Brave")
+        if exists (first window of proc whose name starts with "Citadel") then
+            set frontmost of proc to true
+            perform action "AXRaise" of (first window of proc whose name starts with "Citadel")
+            return "raised"
+        end if
+    end repeat
+    return ""
+end tell"""
+
+
+def launch(state: Path, repo: Path) -> None:
+    """What the Citadel.app launcher runs: raise the window when the engine runs `repo`'s HEAD; else build what changed
+    since the engine's commit and restart (a running engine) or start (none)."""
+    now, found = app.head(repo), engine_found(state)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    if found and now and found.get("commit") == now:
+        if sys.platform == "darwin" and subprocess.run(["osascript", "-e", PAGE_RAISE], capture_output=True, text=True).stdout.strip() == "raised":
+            print(f"{stamp} engine runs {now[:9]}: window raised")
+        else:
+            page_open(f"http://127.0.0.1:{found['port']}/#k={found['key']}", page_place(state))
+            print(f"{stamp} engine runs {now[:9]}: no window was open, opened one")
+        return
+    changed = app.changed_files(repo, found["commit"], now) if found and found.get("commit") and now else ["uv.lock", "page/src/"]
+    for step in app.launch_steps(changed, shutil.which("uv") or "uv", shutil.which("bun") or "bun"):
+        print(f"{stamp} build: {' '.join(step)}")
+        if subprocess.run(step, cwd=repo if step[0] != "bun" else PAGE).returncode != 0:
+            raise Failed(f"`{' '.join(step)}` failed; see {state / 'app.log'}")
+    print(f"{stamp} {'restart' if found else 'start'} on {(now or '?')[:9]}")
+    (restart if found else up)(state)
+
+
+def install_app(directory: Path | None) -> None:
+    try:
+        bundle = app.install(directory or Path.home() / "Applications", app.main_checkout(Path(__file__).parent), state_dir(), state_pinned="CITADEL_STATE" in os.environ)
+    except (ValueError, subprocess.CalledProcessError) as error:
+        raise Failed(str(error)) from None
+    print(f"installed {bundle}; its launcher runs the develop build of {app.main_checkout(Path(__file__).parent)}")
+
+
 def restart(state: Path) -> None:
-    """The development restart: the engine's first call carries on the last call's conversation, and the old page,
-    refused by the new engine's key, closes itself."""
+    """The engine stopped and started on the code on disk: its first call carries on the last call's conversation,
+    and the open page, whose key the new engine keeps, reloads where it is."""
+    found = engine_found(state)
     stop(state)
-    (state / CARRY_ON).touch()
-    up(state)
+    carry_on_mark(state, found["key"] if found else "")
+    up(state, again=True)
 
 
 def stop(state: Path) -> None:
@@ -165,6 +237,8 @@ def stop(state: Path) -> None:
     os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + STOP_SECONDS
     while time.monotonic() < deadline:
+        with contextlib.suppress(ChildProcessError):  # not this process's child
+            os.waitpid(pid, os.WNOHANG)  # `citadel dev` started it: an ended child still answers kill(0) until it is reaped
         try:
             os.kill(pid, 0)
         except OSError:
@@ -180,7 +254,7 @@ def status(state: Path) -> None:
     found = request(state, "GET", "/api/state")
     engine, call, fleet = found["engine"], found["call"], found["fleet"]
     print(f"engine  pid {engine['pid']}, port {engine['port']}, version {engine['version']}")
-    print(f"call    {call['call']} ({call['mode']}, {call['adapter']}, {call['model']}, {call['voice']})" if call else "call    none open")
+    print(f"call    {call['call']} ({call['mode']}, {call['adapter']}, {call['model']}, {call['voice']}{', told to be silent' if call.get('quiet') else ''})" if call else "call    none open")
     states: dict[str, int] = {}
     for row in fleet["rows"]:
         states[row["state"]] = states.get(row["state"], 0) + 1
@@ -270,6 +344,9 @@ def main(argv: list[str] | None = None) -> int:
     verbs = parser.add_subparsers(dest="verb")
     verbs.add_parser("up", help="start the engine in the background and open the page")
     verbs.add_parser("serve", help="the engine in the foreground")
+    app_verb = verbs.add_parser("app", help="install Citadel.app (Spotlight finds it); its launcher runs the latest develop build")
+    app_verb.add_argument("--dir", type=Path, help="where to install it, default ~/Applications")
+    verbs.add_parser("launch", help="what the Citadel.app launcher runs: raise the window, or build what changed and restart")
     for name, what in (("ask", "type a line and print what the voice answered"), ("say", "type a line into the call")):
         verbs.add_parser(name, help=what).add_argument("text", nargs="+")
     tell_verb = verbs.add_parser("tell", help="have the voice tell the owner something")
@@ -279,7 +356,8 @@ def main(argv: list[str] | None = None) -> int:
         ("hangup", "close the open call"),
         ("status", "engine, call and fleet counts"),
         ("stop", "stop the engine"),
-        ("restart", "stop, start again and open a fresh page: the old page closes itself and the new call carries on the last one"),
+        ("restart", "stop and start again on the code on disk: the open page reloads in place and the new call carries on the last one"),
+        ("dev", "hot reload: each change on disk that passes the tests goes live by a restart, once nobody has spoken for a while"),
         ("log", "follow the journal"),
         ("check", "the tools, the key, the chat layer and one session of the voice model"),
     ):
@@ -290,6 +368,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if verb == "up":
             up(state)
+        elif verb == "app":
+            install_app(args.dir)
+        elif verb == "launch":
+            launch(state, Path(__file__).parents[1])
         elif verb == "serve":
             running = engine_found(state)
             if running:  # a second engine would take over engine.json, fail to bind, then remove it
@@ -314,6 +396,10 @@ def main(argv: list[str] | None = None) -> int:
             stop(state)
         elif verb == "restart":
             restart(state)
+        elif verb == "dev":
+            from citadel import dev
+
+            dev.watch(state, restart)
         elif verb == "log":
             follow(state)
         elif verb == "check":

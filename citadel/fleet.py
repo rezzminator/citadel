@@ -141,7 +141,8 @@ class Fleet:
         task.add_done_callback(self._tasks.discard)
 
     async def _fill(self, chat: str) -> None:
-        """Reads the chat's status once: engine, model, and the size of its transcript."""
+        """Reads the chat's status once: engine, model, the size of its transcript, and, for a chat not working,
+        when it last did anything (`idle_seconds`), so `since` is the chat's own last activity, not when the engine first saw it."""
         async with self._reads:
             try:
                 status = await self.chats.status(chat)
@@ -151,6 +152,9 @@ class Fleet:
         if row is None:
             return
         fields = {"engine": status.get("engine"), "model": status.get("model"), "work": self.chats.work(status)}
+        idle = status.get("idle_seconds")
+        if isinstance(idle, (int, float)) and row["state"] != "working":
+            fields["since"] = self._clock() - idle
         changed = [field for field, value in fields.items() if row[field] != value]
         if changed:
             row.update(fields)

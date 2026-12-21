@@ -2,7 +2,9 @@
 // (voices, past calls, memory, the key to the picture), one chat's readout, and the timeline.
 
 import { h, clock, day, span, timer, count, parts, fill } from './dom.js';
-import { context, meter, tightest, gone } from './store.js';
+import { context, meter, tightest, gone, frontierOf, SECTIONS, byLane } from './store.js';
+
+const VOICE_QUIET_MS = 600; // a voice pick waits this long for the next click before the engine is asked
 
 const KEY = [
   ['tower', 'a chat; its height is its transcript’s size (hatched: size not readable from here)'],
@@ -21,17 +23,17 @@ export class Hud {
   constructor({ store, api, mode, act }) {
     Object.assign(this, { store, api, mode, act });
     const $ = (id) => document.getElementById(id);
-    this.el = { engine: $('engine'), pill: $('pill'), call: $('b-call'), mic: $('b-mic'), voice: $('b-voice'), sound: $('b-sound'), calls: $('b-calls'), memory: $('b-memory'), limit: $('b-limit'), key: $('b-key'), pop: $('pop'), readout: $('readout'), time: $('timeline'), timeinfo: $('timeinfo'), banner: $('banner'), signal: $('signal'), say: $('say') };
+    this.el = { engine: $('engine'), pill: $('pill'), mute: $('b-mute'), tabs: $('tabs'), voice: $('b-voice'), sound: $('b-sound'), calls: $('b-calls'), memory: $('b-memory'), limit: $('b-limit'), key: $('b-key'), pop: $('pop'), readout: $('readout'), time: $('timeline'), timeinfo: $('timeinfo'), banner: $('banner'), signal: $('signal'), say: $('say') };
     this.conn = { word: mode === 'live' ? 'connecting' : mode, detail: null };
     this.line = 'closed';
     this.settings = null;
-    this.voices = { audio: new Audio(), urls: new Map(), state: new Map(), said: new Map(), later: null, playing: null };
+    this.voices = { audio: new Audio(), urls: new Map(), state: new Map(), said: new Map(), later: null, playing: null, pick: null, timer: null };
     this.voices.audio.onended = () => this.voiceStop();
     this.chat = null;
     this.popped = null;
     const e = this.el;
-    e.call.onclick = () => act.call();
-    e.mic.onclick = () => act.mute();
+    e.mute.onclick = () => act.mute();
+    this.tabsKey = null; // what the tab bar was last drawn from
     e.sound.onclick = () => act.sound();
     e.voice.onclick = () => this.pop('voice');
     e.calls.onclick = () => this.pop('calls');
@@ -49,8 +51,8 @@ export class Hud {
     if (mode !== 'live') {
       e.say.querySelector('input').disabled = true;
       e.say.querySelector('input').placeholder = 'A recording: sending is off.';
-      e.call.hidden = true;
-      e.mic.hidden = true;
+      e.mute.hidden = true;
+      e.tabs.hidden = true;
       e.voice.hidden = true;
     }
     document.addEventListener('pointerdown', (ev) => {
@@ -102,12 +104,12 @@ export class Hud {
     e.pill.textContent = pill;
     e.pill.className = cls;
     e.pill.onclick = this.store.at !== null ? () => this.act.seek(null) : player ? () => player.toggle() : null;
-    const onCall = open || this.line === 'open' || this.line === 'opening';
-    e.call.textContent = onCall ? 'Hang up' : 'Call';
-    e.call.className = onCall ? 'hot' : 'go';
-    e.mic.textContent = this.muted ? 'Mic off' : 'Mic on';
-    e.mic.disabled = this.line !== 'open';
-    e.mic.className = this.muted ? 'hot' : '';
+    const muted = state.lanes.muted;
+    e.mute.textContent = muted ? 'Unmute' : 'Mute';
+    e.mute.className = muted ? 'hot' : '';
+    e.mute.setAttribute('aria-pressed', String(muted));
+    e.mute.disabled = this.line === 'opening';
+    if (this.mode === 'live') this.tabs(state, open && !muted);
     e.sound.textContent = sound.on ? 'Sound on' : 'Sound off';
     e.voice.textContent = `Voice: ${call && open ? call.voice : this.settings?.voice ?? '…'}`;
     const size = context(state);
@@ -118,6 +120,52 @@ export class Hud {
     const realV = signal.real('voice');
     e.signal.textContent = realU && realV ? 'the Keep moves to both voices’ real audio' : realV || realU ? `the Keep moves to ${realV ? 'the voice’s' : 'your'} real audio; the other side is drawn from its words` : 'no audio here: the Keep moves to the words as they arrive';
     this.timeline(state, now, player);
+  }
+
+  // The tab bar: one tab a lane (live dot on the focused unmuted one, waiting count, close), then `+`.
+  // Drawn again only when the lanes change, and never under a name being edited.
+  tabs(state, live) {
+    const box = this.el.tabs;
+    const key = JSON.stringify([state.lanes, live]);
+    if (key === this.tabsKey || box.querySelector('input')) return;
+    this.tabsKey = key;
+    const { lanes, focused } = state.lanes;
+    const tab = (lane, i) => {
+      const on = lane.id === focused;
+      const name = h('span', { class: 'name', ondblclick: (ev) => (ev.stopPropagation(), this.rename(name, lane)) }, lane.name);
+      const pick = () => on || this.act.focus(lane.id);
+      return h(
+        'div',
+        { class: on ? 'tab on' : 'tab', role: 'tab', 'aria-selected': String(on), tabindex: '0', title: i < 9 ? `${lane.name} · Alt+${i + 1} · double-click to rename` : lane.name, onclick: pick, onkeydown: (ev) => ev.key === 'Enter' && pick() },
+        h('i', { class: on && live ? 'dot live' : 'dot' }),
+        name,
+        lane.waiting ? h('em', { title: `${lane.waiting} waiting for this tab` }, String(lane.waiting)) : null,
+        lanes.length > 1 ? h('button', { class: 'x', title: `Close ${lane.name}`, 'aria-label': `Close ${lane.name}`, onclick: (ev) => (ev.stopPropagation(), this.act.close(lane.id)) }, '×') : null,
+      );
+    };
+    fill(box, lanes.map(tab), h('button', { class: 'add', title: 'A new tab', 'aria-label': 'A new tab', onclick: () => this.act.add() }, '+'));
+  }
+
+  // A tab's name edited in place: Enter keeps it, Escape or leaving drops it.
+  rename(el, lane) {
+    const input = h('input', { value: lane.name, maxlength: '40', 'aria-label': 'Tab name' });
+    let done = false;
+    const finish = (keep) => {
+      if (done) return;
+      done = true;
+      const name = input.value.trim();
+      input.replaceWith(el);
+      this.tabsKey = null;
+      if (keep && name && name !== lane.name) this.act.rename(lane.id, name);
+    };
+    input.onkeydown = (ev) => {
+      if (ev.key === 'Enter') finish(true);
+      else if (ev.key === 'Escape') finish(false);
+    };
+    input.onblur = () => finish(false);
+    input.onclick = (ev) => ev.stopPropagation();
+    el.replaceWith(input);
+    input.select();
   }
 
   // The model's name as the engine's settings give it; the id itself when they do not know it.
@@ -139,6 +187,12 @@ export class Hud {
     b.textContent = v.held ? `Limit held ${span(v.held)}` : `Limit ${count(v.left)} left${v.back ? ` · +${count(v.back)} in ${span(v.next)}` : ''}`;
     b.className = v.held || share < 0.15 ? 'red' : share < 0.4 ? 'amber' : '';
     if (this.popped === 'limit') this.limitPanel(this.el.pop, state, now);
+  }
+
+  // The focused lane's frontier: each section's numbered titles (the text on hover), then its next line.
+  frontier(state) {
+    const kept = frontierOf(state, state.focused ?? 'main');
+    return h('div', { class: 'frontier' }, SECTIONS.filter((s) => kept[s].size).map((s) => h('section', { class: s }, h('h4', {}, `${s[0].toUpperCase()}${s.slice(1)} (${kept[s].size})`), h('ul', {}, [...kept[s]].map(([n, item]) => h('li', { title: item.text }, h('i', {}, `[${n}]`), item.title))))), kept.next ? h('p', { class: 'note next' }, `Next: ${kept.next}`) : null, SECTIONS.every((s) => !kept[s].size) && !kept.next ? h('p', { class: 'note' }, 'The voice has kept nothing in this conversation yet.') : null);
   }
 
   limitPanel(box, state, now) {
@@ -237,17 +291,33 @@ export class Hud {
       this.pop('voice');
     };
     this.voiceAgain = again;
-    const choose = async (change) => {
+    const call = this.store.state.call;
+    const shown = v.pick ?? (call && call.end === null ? call.voice : s?.voice); // the row on: the pick not yet sent, else the open call's voice (what the pill says)
+    const send = async (change) => {
       const later = await this.act.settings(change);
       // a voice alone changes now: it keeps the note of a model still pending; the note holds for the call it was said on
       if (later || !change.voice) [v.later, v.laterCall] = [later, this.store.state.call?.id ?? null];
+    };
+    const choose = async (change) => {
+      if (!change.voice) {
+        await send(change);
+        return again();
+      }
+      // a voice is sent once the owner stops clicking: each send reconnects the call
+      v.pick = change.voice;
+      clearTimeout(v.timer);
+      v.timer = setTimeout(async () => {
+        await send(change);
+        v.pick = null;
+        again();
+      }, VOICE_QUIET_MS);
       again();
     };
     const row = (voice) => {
       const state = v.state.get(voice.id) ?? 'idle';
       const play = h('button', { class: `play ${state}`, 'aria-label': state === 'playing' ? `Stop ${voice.id}` : `Play ${voice.id}`, disabled: state === 'working', onclick: () => this.voicePlay(voice.id) }, { idle: '▶', working: '…', playing: '■', failed: '▶' }[state]);
-      return h('li', { class: `voice${voice.id === s.voice ? ' on' : ''}` },
-        h('div', { class: 'pick', tabindex: '0', role: 'button', 'aria-pressed': voice.id === s.voice ? 'true' : 'false', onclick: () => choose({ voice: voice.id }), onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); choose({ voice: voice.id }); } } },
+      return h('li', { class: `voice${voice.id === shown ? ' on' : ''}` },
+        h('div', { class: 'pick', tabindex: '0', role: 'button', 'aria-pressed': voice.id === shown ? 'true' : 'false', onclick: () => choose({ voice: voice.id }), onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); choose({ voice: voice.id }); } } },
           h('b', {}, voice.id), h('span', {}, voice.word), state === 'working' ? h('em', {}, 'making its sample…') : null),
         play,
         v.said.get(voice.id) ? h('p', { class: 'fail', role: 'alert' }, v.said.get(voice.id)) : null);
@@ -316,6 +386,7 @@ export class Hud {
       const u = state.usage;
       fill(box, 
         h('h3', {}, 'What the voice remembers'),
+        this.frontier(state),
         h('p', { class: 'note' }, u ? `Its window holds ${count(u.window)}${context(state) ? ` of ${count(context(state))}` : ''} tokens. Past about four fifths the oldest turns drop out; Citadel then gives it this memory again (${state.anchors} time${state.anchors === 1 ? '' : 's'} so far).` : 'No turn has been counted yet in this call.'),
         h('h4', {}, `Standing orders (${state.orders.size})`),
         h('ul', {}, [...state.orders].map(([n, text]) => h('li', {}, h('i', {}, `[${n}]`), text))),
@@ -342,7 +413,9 @@ export class Hud {
       this.api.get('/api/calls').then(
         (calls) => {
           if (this.popped !== 'calls') return;
-          fill(box, h('h3', {}, `Past calls (${calls.length})`), back, calls.length ? null : h('p', { class: 'note' }, 'No call has been recorded yet.'), ...calls.map((c) => h('a', { class: 'row', href: link(`?replay=${encodeURIComponent(c.call)}`) }, h('b', {}, day(c.start)), h('span', {}, `${c.end ? span(c.end - c.start) : 'open now'} · ${c.mode === 'text' ? 'typed' : 'voice'} · ${c.turns} turns · ${c.deeds} deeds`))));
+          const row = (c) => h('a', { class: 'row', href: link(`?replay=${encodeURIComponent(c.call)}`) }, h('b', {}, day(c.start)), h('span', {}, `${c.end ? span(c.end - c.start) : 'open now'} · ${c.mode === 'text' ? 'typed' : 'voice'} · ${c.turns} turns · ${c.deeds} deeds`));
+          const groups = byLane(calls, this.store.state.lanes.lanes);
+          fill(box, h('h3', {}, `Past calls (${calls.length})`), back, calls.length ? null : h('p', { class: 'note' }, 'No call has been recorded yet.'), ...groups.map((g) => [h('h4', { class: 'lane', title: g.name }, `${g.name} · ${g.calls.length}`), ...g.calls.map(row)]));
         },
         (err) => fill(box, h('h3', {}, 'Past calls'), h('p', { class: 'note bad' }, err.message)),
       );

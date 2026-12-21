@@ -68,16 +68,33 @@ class Adapter:
     model = ""  # default model id
     voice = ""  # default voice id
 
-    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any) -> Any:
+    def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any, on_expired: Any, handle: str | None = None) -> Any:
         """A Pipecat LLM service ready for the pipeline, started with `tools` (a ToolsSchema) and
-        `instruction`, its speech recognition biased toward `vocabulary` (names to hear right; may be empty), its context compressed from `trigger` tokens (None: the provider's default).
-        It calls on_state("connecting"|"ready"|"reconnecting"|"lost", detail) and carries `seeded`, an
+        `instruction`, its speech recognition biased toward `vocabulary` (names to hear right; may be empty), its context compressed from `trigger` tokens (None: the provider's default);
+        with `handle`, its first session resumes the conversation that handle names (the opening context is then empty).
+        It calls on_state("connecting"|"ready"|"reconnecting"|"lost", detail), on_expired() when the provider
+        no longer takes the handle (the caller then resumes without one), and carries `seeded`, an
         asyncio.Event set once it takes input. A refusal is pushed as a permanent error at once, never retried."""
         raise NotImplementedError(f"the {self.name} adapter has no service")
 
     async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:
         """Another model or voice on the open session."""
         raise NextCall(f"{self.label} changes model and voice from the next call")
+
+    def handle(self, service: Any) -> str | None:
+        """The resumption handle the open session can be resumed from later; None: it cannot."""
+        return None
+
+    async def rest(self, service: Any) -> None:
+        """Closes the session and keeps the service: nothing reaches the provider until `resume`. Also before the
+        pipeline starts, so that it starts without a session. Clears `seeded`."""
+        raise NotImplementedError(f"the {self.name} adapter cannot rest")
+
+    async def resume(self, service: Any, instruction: str, handle: str | None) -> None:
+        """The one door that swaps the conversation behind an open pipeline (a lane switch, a compaction):
+        the session reconnects with `instruction`; with `handle` it resumes that conversation, without one
+        it is seeded from the pipeline's context, which the caller set first. Sets `seeded` again once it takes input."""
+        raise NotImplementedError(f"the {self.name} adapter cannot swap its session")
 
     def refusal(self, text: str) -> Refusal | None:
         """A Refusal when this error text is the provider refusing for a limit, else None."""
@@ -105,6 +122,11 @@ class Adapter:
     async def sample(self, *, key: str, model: str, voice: str, text: str) -> bytes:
         """WAV bytes (RIFF, PCM16 mono) of `voice` speaking `text`."""
         raise NotImplementedError(f"the {self.name} adapter has no voice samples")
+
+    async def text(self, key: str, system: str, user: str, schema: dict[str, Any]) -> dict[str, Any]:
+        """One structured text-model call on the provider's cheap text model: `system` and `user` in, the
+        answer parsed as JSON shaped by `schema` (a JSON schema) out. Raises what the provider answered."""
+        raise NotImplementedError(f"the {self.name} adapter has no text model")
 
     # -- lookups every caller shares ---------------------------------------------------------------
 

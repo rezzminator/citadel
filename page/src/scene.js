@@ -11,7 +11,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { Keep, KEEP_HEIGHT } from './keep.js';
-import { Towers, R_IN, R_OUT } from './towers.js';
+import { Towers, R_OUT, RINGS } from './towers.js';
 import { Beams } from './beams.js';
 import { context } from './store.js';
 
@@ -34,7 +34,7 @@ void main() {
   vec3 teal = vec3(0.18, 0.95, 0.84), amber = vec3(1.0, 0.66, 0.22);
   col += vec3(0.25, 0.45, 0.6) * line(r * 0.5, 1.2) * 0.10 * fog * step(2.9, r);
   col += vec3(0.25, 0.45, 0.6) * line(ang / TAU * 24.0, 1.2) * 0.05 * fog * step(3.2, r);
-  col += vec3(0.3, 0.6, 0.75) * (exp(-abs(r - ${R_IN.toFixed(1)}) * 5.0) * 0.10 + exp(-abs(r - ${R_OUT.toFixed(1)}) * 5.0) * 0.05);
+  col += vec3(0.3, 0.6, 0.75) * (${RINGS.map((ring) => `exp(-abs(r - ${ring.r.toFixed(1)}) * 5.0) * 0.11`).join(' + ')} + exp(-abs(r - ${R_OUT.toFixed(1)}) * 5.0) * 0.04);
 
   float ageV = (r - 2.9) / 2.4;                                  // the voice's loudness, travelling out
   if (ageV > 0.0 && ageV < 8.0) col += teal * texture2D(uHist, vec2(ageV / 8.0, 0.5)).g * (1.0 - ageV / 8.0) * 0.55;
@@ -115,9 +115,11 @@ export class Scene {
     this.view = { project: (v) => this.project(v), free: () => this.free };
     this.pointer = { x: 0, y: 0, nx: 0, ny: 0, inside: false };
     this.sway = { x: 0, y: 0 };
+    this.reach = RINGS[1].r; // eases after the towers' own, so the picture glides out and back
     this.hover = null;
     this.ray = new THREE.Raycaster();
     this.time = 0;
+    this.clock = Date.now() / 1000;
     this.window = 0;
     this.sweep = null;
     this.pulse = null;
@@ -145,7 +147,7 @@ export class Scene {
     this.frame();
   }
 
-  // Places the camera so the whole fleet and the Keep fit the free part of the screen.
+  // Places the camera so every living chat and the Keep fit the free part of the screen.
   frame() {
     const { w, h } = this.size;
     const { free } = this;
@@ -153,16 +155,17 @@ export class Scene {
     this.kx = Math.min(2.3, Math.max(1, aspect / 1.75));
     this.towers.stretch(this.kx);
     this.ground.uKx.value = this.kx;
-    this.pitch = Math.min(0.95, Math.max(0.42, 0.25 + 0.5 / aspect));
+    this.pitch = Math.min(1.05, Math.max(0.55, 0.42 + 0.5 / aspect));
     this.camera.aspect = w / h;
     const cx = free.x + free.w / 2;
     let cy = free.y + free.h * 0.5;
     const marks = [new THREE.Vector3(0, KEEP_HEIGHT + 2.5, 0)];
     for (let a = 0; a < 12; a += 1) {
       const ang = (a / 12) * Math.PI * 2;
-      const out = R_OUT + (Math.sin(ang) > 0.6 ? 0.8 : 3.4); // the gate side carries no machine name
+      const out = this.reach + (Math.sin(ang) > 0.6 ? 0.6 : 1.8); // the gate side carries no machine name
       marks.push(new THREE.Vector3(Math.cos(ang) * out * this.kx, 0, Math.sin(ang) * out));
-      marks.push(new THREE.Vector3(Math.cos(ang) * R_IN * this.kx, 5, Math.sin(ang) * R_IN));
+      const mid = this.reach * 0.7;
+      marks.push(new THREE.Vector3(Math.cos(ang) * mid * this.kx, 5, Math.sin(ang) * mid));
     }
     const fits = (d) => {
       this.aim(d, 0, 0);
@@ -251,13 +254,20 @@ export class Scene {
   }
 
   sync(state) {
-    this.towers.sync(state, this.time);
+    this.towers.sync(state, this.time, this.clock);
   }
 
   // One frame. `signal` the two voices' spectra and levels; `clock` the wall clock in seconds.
   draw(dt, signal, clock) {
     this.time += dt;
+    this.clock = clock;
     const px = this.renderer.getPixelRatio() * (this.size.h / 1100);
+
+    const far = this.towers.reach - this.reach;
+    if (Math.abs(far) > 0.05) {
+      this.reach += Math.abs(far) < 0.1 || this.calm ? far : far * Math.min(1, dt * 2);
+      this.frame();
+    }
 
     if (!this.calm) {
       this.sway.x += ((this.pointer.inside ? this.pointer.nx : 0) * 0.06 + Math.sin(this.time * 0.07) * 0.025 - this.sway.x) * Math.min(1, dt * 2);

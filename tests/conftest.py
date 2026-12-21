@@ -5,6 +5,12 @@ import pytest
 from citadel import adapter as adapters
 
 
+@pytest.fixture(autouse=True)
+def wake_word_off(monkeypatch):
+    """No engine a test starts downloads the wake word's model; a test of the word gives the engine its own spotter."""
+    monkeypatch.setenv("CITADEL_WAKE_WORD", "0")
+
+
 @pytest.fixture
 def adapter_fake(monkeypatch):
     """The fake adapter, registered beside the installed ones the way a third party's package would be."""
