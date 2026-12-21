@@ -96,6 +96,11 @@ class Adapter:
         it is seeded from the pipeline's context, which the caller set first. Sets `seeded` again once it takes input."""
         raise NotImplementedError(f"the {self.name} adapter cannot swap its session")
 
+    async def inform(self, service: Any, text: str) -> bool:
+        """Puts `text` into the open session as context the model reads without answering, past the pipeline, whose
+        frames an interruption drops, and its context, which a new session is seeded from. False: the session did not take it."""
+        return False
+
     def refusal(self, text: str) -> Refusal | None:
         """A Refusal when this error text is the provider refusing for a limit, else None."""
         return None

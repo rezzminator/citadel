@@ -22,7 +22,7 @@ log = logging.getLogger("citadel.fleet")
 
 SNAPSHOT_EVERY = 600
 HEAD = 600
-WATCHED = ("state", "dir", "last_prompt")
+WATCHED = ("state", "dir", "project", "last_prompt")
 DB_POLL = 0.2
 
 
@@ -101,7 +101,7 @@ class Fleet:
                 self._spawn(self._fill(chat["id"]))
                 events.append(("fleet.change", dict(chat=chat["id"], row=dict(row), changed=["new"])))
                 continue
-            changed = [field for field in WATCHED if row[field] != chat[field]]
+            changed = [field for field in WATCHED if row.get(field) != chat.get(field)]
             # An answer quicker than the rest between listings never shows as working: a new prompt on an idle chat
             # that is still idle one listing later has been answered.
             prompted = self._prompted.pop(chat["id"], None)

@@ -31,11 +31,24 @@ class FakeFleet:
         return []
 
 
+class FakeLinks:
+    async def run(self):
+        await asyncio.Event().wait()
+
+    def view(self):
+        return {"links": [], "hour": {}, "unplaced": 0, "fault": None}
+
+
 class FakeLedger:
     state = {"orders": [], "storylines": {}, "watches": [], "last_turns": []}
 
     def wake(self, rows, budget, history=True, closing=False, frontier=(), turns=None):
-        return "\n".join(["The fleet is quiet.", *frontier])
+        return "\n".join([self.fleet, *frontier])
+
+    fleet = "The fleet is quiet."
+
+    def fleet_map(self, rows, now=None, history=True):
+        return self.fleet
 
 
 def receive(socket):
@@ -52,7 +65,7 @@ def receive(socket):
 @pytest.fixture
 def engine(tmp_path, monkeypatch, adapter_fake):
     monkeypatch.setenv("CITADEL_ADAPTER", "fake")
-    return Engine(tmp_path, 4719, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger())
+    return Engine(tmp_path, 4719, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger(), links=FakeLinks())
 
 
 @pytest.mark.parametrize(
@@ -301,7 +314,7 @@ def test_lanes_keep_their_own_calls_swap_the_session_behind_one_pipeline_and_com
     ]
     assert [handle for _, handle in adapter_fake.resumes] == [None, "h-1", "h-2"]  # the new lane afresh, then each back from the handle it left with
     assert (waiting, told) == (1, ["Held for him until now: alpha answered: the build is green"])
-    again = Engine(tmp_path, 4719, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger())
+    again = Engine(tmp_path, 4719, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger(), links=FakeLinks())
     assert again.lanes.view() == {
         "lanes": [{"id": "main", "name": "Citadel", "waiting": 0, "memory": 0}, {"id": lane, "name": "Builds", "waiting": 0, "memory": 0}],
         "focused": lane,
@@ -329,6 +342,42 @@ def test_a_call_whose_saved_session_is_gone_starts_from_the_wake_and_a_later_los
     anchors = [e["reason"] for e in engine.journal.read() if e["kind"] == "memory.anchor"]
     assert (answer, saved, opened, anchors[0], kept, back) == ("Heard: remember alpha", None, [None], "fresh", True, (None, True))
     assert "the door code is in the blue folder" in str(held)
+
+
+def test_the_session_gets_the_fleet_map_again_with_his_next_words_after_a_change_and_only_then(engine, adapter_fake, monkeypatch):
+    adapter_fake.informed = informed = []
+    headers = {"X-Citadel-Key": TOKEN}
+    given = lambda text: voice.TOLD + voice.MAP_AGAIN + text  # noqa: E731
+
+    with TestClient(app_make(engine)) as client:
+
+        def ask(text="and now?"):
+            client.post("/api/ask", json={"text": text}, headers=headers)
+            return len(informed)
+
+        counts = [ask()]  # the wake held it
+        engine.ledger.fleet = "alpha moved to shop"
+        counts += [ask(), ask()]  # changed: once, before his line
+        client.portal.call(engine.call._expired)  # a new session from the opening context, which holds the first map
+        poll(lambda: len(adapter_fake.resumes) and engine.call._maps["main"] is None, "the session after a loss")
+        counts += [ask(), ask()]
+        monkeypatch.setenv("CITADEL_MAP", "always")
+        counts += [ask()]
+        monkeypatch.setenv("CITADEL_MAP", "")
+        engine.ledger.fleet = "beta too"
+        engine.journal.append("user.speaking", call=engine.call.id, on=False)
+        silent = len(informed)
+        client.portal.call(lambda: engine.journal.append("user.speaking", call=engine.call.id, on=True))
+        poll(lambda: len(informed) == 4, "the map at the start of his speech")
+        engine.ledger.fleet = "refused"
+        engine.call.llm.seeded.clear()
+        ask()
+        engine.call.llm.seeded.set()
+        ask()
+        events = [e for e in engine.journal.read() if e["kind"] == "memory.map"]
+    assert (counts, silent) == ([0, 1, 1, 2, 2, 3], 3)
+    assert informed == [given(text) for text in ["alpha moved to shop"] * 3 + ["beta too"] + ["refused"] * 2]  # one the session did not take is given again
+    assert [e["chars"] for e in events] == [len(text) for text in informed[:4] + informed[5:]]
 
 
 async def _told(told, text):

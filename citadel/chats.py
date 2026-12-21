@@ -3,6 +3,7 @@
 - list, status, last, history, send, new: one pfm command each; a failure raises ChatError with the layer's words.
 - resolve: a spoken chat name and the fleet's rows -> one chat id, or NoSuchChat naming the closest.
 - way_back: how a chat of a machine reaches this one's `citadel` command.
+- project, project_root: the project a chat's folder belongs to, and that project's folder.
 - work: the transcript size of a chat on this machine.
 
 A chat id is `machine:name`; the layer addresses a chat here by its bare name and one elsewhere as
@@ -34,10 +35,32 @@ _ERROR_KEYS = ("error", "reason", "message", "why", "detail", "text")
 _here: dict[str, str] = {}  # pfm binary -> this machine's name
 WAY_SECONDS = 600  # how long a way back found, or found missing, is trusted
 _ways: dict[tuple[str, str], tuple[float, signature.WayBack]] = {}  # (pfm binary, machine) -> (when, the way)
+SENDER = "Citadel"  # the sender's session Citadel states on every call, as pfm's ledger keeps it
 REPLY = "citadel tell"  # pfm ends a message with `to reply: call "{this}" <message>`: the command that reaches him
 # pfm's words for a prompt typed or handed over with its submission unknown (its typed_unconfirmed results),
 # and the deadline cutting a send off: the prompt may be in the chat.
 _UNKNOWN = ("unconfirmed", "could not confirm", "do not retry blindly", "submit cancelled", "confirmation failed", "timed out after")
+_WORKTREES = ("/.claude/worktrees/", "/.worktrees/")
+HOME_PROJECT = "home"
+
+
+def project_root(folder: str | None) -> str | None:
+    """The folder of the project `folder` sits in: a worktree's path cut back to its repository."""
+    if not folder:
+        return None
+    for mark in _WORKTREES:
+        folder = folder.split(mark, 1)[0]
+    return folder.rstrip("/") or "/"
+
+
+def project(folder: str | None) -> str | None:
+    """A project's name: its root's last folder; the home folder itself is `home`; no folder is None."""
+    root = project_root(folder)
+    if root is None:
+        return None
+    if root in ("~", os.path.expanduser("~").rstrip("/")):
+        return HOME_PROJECT
+    return os.path.basename(root) or root
 
 
 class ChatError(Exception):
@@ -127,6 +150,7 @@ async def list() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:  # noqa: 
                 "name": chat["name"],
                 "state": chat["state"],
                 "dir": chat.get("dir"),
+                "project": project(chat.get("dir")),
                 "last_prompt": prompt[:ROW_PROMPT] if isinstance(prompt, str) else None,
             }
         )
@@ -195,7 +219,7 @@ async def _way_over(machine: str) -> signature.WayBack:
 async def send(chat_id: str, text: str, way: signature.WayBack = signature.HERE) -> None:
     target = await address(chat_id)
     # Stated, so pfm neither calls Citadel unsigned nor signs with the chat the engine was started from.
-    sender = {"CHAT_SENDER_SESSION": "Citadel", "CHAT_SENDER_SID": "", "CHAT_SENDER_LABEL": "" if way.none else REPLY}
+    sender = {"CHAT_SENDER_SESSION": SENDER, "CHAT_SENDER_SID": "", "CHAT_SENDER_LABEL": "" if way.none else REPLY}
     try:
         await _run("call", "--allow-unsigned", target, text, timeout=TIMEOUT, env=sender)
     except ChatError as error:

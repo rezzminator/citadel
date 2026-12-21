@@ -1,7 +1,7 @@
 """The frontier: one lane's own memory, numbered items in sections, kept by the voice and by compaction.
 
 - Memory: the store, `{directory}/{lane}.json`; the only code that reads or writes those files.
-- Memory.change: one op on one item (the `memory` tool's door); Memory.apply: a compaction's ops.
+- Memory.change: one op on one item (the `frontier` tool's door); Memory.apply: a compaction's ops.
 - Memory.reset: the lane started over; what it held is set aside in {directory}/reset/, never deleted.
 - Memory.lines: the frontier as the wake's lines; Memory.chars: its size; Memory.view: its data for the page.
 - SECTIONS, CAP: the sections in order, and the characters the frontier may hold after a compaction.

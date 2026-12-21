@@ -2,7 +2,8 @@
 
 It imports no voice library: `citadel tell` runs beside each chat and is polled.
 
-- state_dir, log_file, engine_file: the paths; settings_load: the adapter, model and voice in force.
+- state_dir, log_file, engine_file, pfm_db: the paths; settings_load: the adapter, model and voice in force.
+- map_always: whether CITADEL_MAP asks for the fleet map each time.
 - carry_on_mark, carry_on_take: what `citadel restart` tells the next engine.
 """
 
@@ -32,6 +33,20 @@ def log_file() -> Path:
 
 def engine_file(state: Path) -> Path:
     return state / "engine.json"
+
+
+def pfm_db() -> Path:
+    """pfm's message ledger: CITADEL_PFM_DB, else pfm's state folder."""
+    path = os.environ.get("CITADEL_PFM_DB")
+    if path:
+        return Path(path)
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return Path(state) / "pfm" / "pfm.db"
+
+
+def map_always() -> bool:
+    """CITADEL_MAP=always: the open session is given the fleet map each time, changed or not."""
+    return os.environ.get("CITADEL_MAP", "").strip() == "always"
 
 
 def carry_on_mark(state: Path, page_key: str) -> None:
