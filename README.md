@@ -79,7 +79,7 @@ Environment variables:
 | `CITADEL_KEY_FILE` | `{state}/{adapter}.key` | Key file |
 | `CITADEL_PFM` | `pfm` | Chat layer command |
 | `CITADEL_FLEET_SECONDS` | `3` | Rest between fleet listings |
-| `CITADEL_READ_CAP` | `6000` | Characters of a chat read handed to the voice |
+| `CITADEL_READ_CAP` | `20000` | Characters of any tool answer handed to the voice |
 | `CITADEL_WINDOW_TOKENS` | Google's default | The model's compression trigger |
 | `CITADEL_SILENCE_MS` | `600` | Silence that ends his turn |
 | `CITADEL_WAKE_HISTORY` | off | `1` lets a call start with past calls (storylines, the last call's closing turns); by default every call starts fresh |

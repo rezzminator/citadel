@@ -219,7 +219,7 @@ def main() -> None:
 
     he_says("And how is the slow checkout hunt going on zeta?")
     long_answer = "Found it. The cart page asks the database for each product on its own: 214 queries where one would do. " * 40
-    cut = long_answer[:400] + "\n[… 3,800 characters cut; ask for history or a narrower read …]\n" + long_answer[-200:]
+    cut = long_answer[:400] + "\n[… 3,800 characters cut; search the chat, or read its outline and then exact entries …]\n" + long_answer[-200:]
     deed("chat_read", {"chat": "zeta", "what": "last"}, "here:zeta", 1.1, tools.STILL_WORKING + "\n\n" + cut, full=long_answer)
     said = it_says("Zeta is still working. Its last finished answer says the cart page runs two hundred and fourteen queries where one would do, and a joined query takes the page from about two seconds to a hundred and forty milliseconds, which is a very large", cut_after=30)
     put("memory.gist", chat="here:zeta", text="Zeta found the cart page runs 214 queries where one would do.", call=CALL, turn=said, shared=False)

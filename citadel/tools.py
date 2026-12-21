@@ -1,7 +1,7 @@
 """The voice's tools: each a schema the model sees and a handler that answers in plain words.
 
 - TOOLS: the list; Tool, Result, Ctx: the shapes the call wrapper uses.
-- cut: the one rule that keeps a long text inside CITADEL_READ_CAP.
+- cut: the one rule that keeps a long text inside CITADEL_READ_CAP; every tool's answer passes it.
 - resolve: the spoken chat name -> its id, with one fresh listing for a name no row carries yet.
 
 A handler raises nothing: a failure is a Result with ok False whose text says what failed.
@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from datetime import datetime
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import wraps
@@ -23,7 +24,14 @@ from citadel import chats as chat_door
 from citadel.ledger import ago, history_on
 
 HISTORY_ENTRIES = 6
-TOOL_INPUT = 120
+OUTLINE_ENTRIES = 150
+OUTLINE_TEXT = 100  # characters of an entry an outline line shows
+TOOL_INPUT = 2000  # characters of a tool call's input an entries read shows
+SNIPPET = 240  # characters of an entry a search hit shows, around the first word found
+SEARCH_HITS = 30  # hits a one-chat search lists, newest first
+SEARCH_CHATS_HITS = 3  # hits per chat when every chat is searched
+SEARCH_CHATS_AT_ONCE = 16
+WHOLE = 1_000_000  # entries asked of the chat layer to have the whole transcript
 STILL_WORKING = (
     "STATE: this chat is working right now; below is what it has written so far in a turn still running, "
     "which may be a progress line, not a finished answer."
@@ -66,14 +74,19 @@ class Tool:
 
 def cut(text: str, chat: str | None = None) -> Result:
     """The text, or its first two thirds and last third of CITADEL_READ_CAP around a line saying what was cut."""
-    cap = int(os.environ.get("CITADEL_READ_CAP", "6000"))
+    cap = int(os.environ.get("CITADEL_READ_CAP", "20000"))
     if len(text) <= cap:
         return Result(text, chat=chat)
     head = cap * 2 // 3
     tail = cap - head
     gone = len(text) - head - tail
-    note = f"\n[… {gone} characters cut; ask for history or a narrower read …]\n"
+    note = f"\n[… {gone} characters cut; search the chat, or read its outline and then exact entries …]\n"
     return Result(text[:head] + note + text[len(text) - tail :], full=text, chat=chat)
+
+
+def _capped(result: Result) -> Result:
+    shown = cut(result.text, result.chat)
+    return Result(shown.text, shown.full, result.chat, result.ok)
 
 
 def _failed(text: str, chat: str | None = None) -> Result:
@@ -84,7 +97,9 @@ def _safe(handler: Callable[..., Awaitable[Result]]) -> Callable[..., Awaitable[
     @wraps(handler)
     async def run(ctx: Ctx, **args: Any) -> Result:
         try:
-            return await handler(ctx, **args)
+            result = await handler(ctx, **args)
+            # The one cap of every answer: a tool that did not cut its own text is cut here.
+            return result if result.full is not None else _capped(result)
         except chat_door.NoSuchChat as error:
             return _failed(str(error))
         except chat_door.ChatError as error:
@@ -115,31 +130,125 @@ async def fleet(ctx: Ctx) -> Result:
 
 
 @_safe
-async def chat_read(ctx: Ctx, chat: str = "", what: str = "last", n: int = HISTORY_ENTRIES) -> Result:
+async def chat_read(ctx: Ctx, chat: str = "", what: str = "last", start: int = 0, n: int = 0) -> Result:
     chat_id = await resolve(ctx, chat)
-    if what == "history":
-        entries, _ = await ctx.chats.history(chat_id, n)
-        if not entries:
-            return Result(f"{_name(chat_id)} has no messages yet.", chat=chat_id)
-        return cut("\n".join(_entry(e) for e in entries), chat_id)
-    if what != "last":
-        return _failed(f"what must be last or history, not {what!r}.", chat_id)
-    answer = await ctx.chats.last(chat_id)
-    row = ctx.fleet.rows().get(chat_id)
-    prefix = STILL_WORKING + "\n\n" if row and row["state"] == "working" else ""
-    return cut(prefix + answer, chat_id)
+    if what == "last":
+        answer = await ctx.chats.last(chat_id)
+        row = ctx.fleet.rows().get(chat_id)
+        prefix = STILL_WORKING + "\n\n" if row and row["state"] == "working" else ""
+        return cut(prefix + answer, chat_id)
+    if what not in ("entries", "outline"):
+        return _failed(f"what must be last, entries or outline, not {what!r}.", chat_id)
+    entries = await _numbered(ctx, chat_id)
+    if not entries:
+        return Result(f"{_name(chat_id)} has no messages yet.", chat=chat_id)
+    count = n if n > 0 else (HISTORY_ENTRIES if what == "entries" else OUTLINE_ENTRIES)
+    first = start if start > 0 else max(1, len(entries) - count + 1)
+    if first > len(entries):
+        return _failed(f"{_name(chat_id)} has {len(entries)} entries; there is no entry {first}.", chat_id)
+    shown = entries[first - 1 : first - 1 + count]
+    last = first + len(shown) - 1
+    head = f"{_name(chat_id)}: entries {first}–{last} of {len(entries)}, oldest first."
+    if what == "outline":
+        lines = [_line(number, entry, OUTLINE_TEXT) for number, entry in shown]
+    else:
+        lines = [_line(number, entry, None) for number, entry in shown]
+    return cut("\n".join([head, *lines]), chat_id)
 
 
-def _entry(entry: dict[str, Any]) -> str:
-    """One history entry as a line; the layer also lists the chat's tool calls, which carry no text."""
+async def _numbered(ctx: Ctx, chat_id: str) -> list[tuple[int, dict[str, Any]]]:
+    """The chat's whole transcript as (entry number, entry), numbered from 1, the oldest; a number stays the same
+    entry for the life of the chat, so a search hit's number can be read later."""
+    entries, _ = await ctx.chats.history(chat_id, WHOLE)
+    return list(enumerate(entries, start=1))
+
+
+def _line(number: int, entry: dict[str, Any], width: int | None) -> str:
+    """One entry: `#n HH:MM He|It|Tool name: text`, the text whole or its first `width` characters on one line;
+    a tool call's input shows at most TOOL_INPUT characters."""
     if entry["role"] == "tool":
-        return f"Tool: {entry.get('tool')} {_cut_input(entry.get('input'))}"
-    return f"{'He' if entry['role'] == 'user' else 'It'}: {entry.get('text', '')}"
+        who, text = f"Tool {entry.get('tool')}", _clip(str(entry.get("input") or ""), TOOL_INPUT)
+    else:
+        who, text = ("He" if entry["role"] == "user" else "It"), str(entry.get("text") or "")
+    if width is not None:
+        text = _clip(" ".join(text.split()), width)
+    return f"#{number} {_clock(entry.get('timestamp'))} {who}: {text}"
 
 
-def _cut_input(text: Any) -> str:
-    text = str(text or "")
-    return text if len(text) <= TOOL_INPUT else text[:TOOL_INPUT] + "…"
+def _clock(stamp: Any) -> str:
+    """An entry's time as local HH:MM; a stamp that does not parse is shown as it came."""
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+    except ValueError:
+        return str(stamp or "")
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _searchable(entry: dict[str, Any]) -> str:
+    return str(entry.get("text") or entry.get("input") or "")
+
+
+def _snippet(number: int, entry: dict[str, Any], words: list[str]) -> str:
+    """A hit: its entry line with SNIPPET characters of the text around the first word found."""
+    flat = " ".join(_searchable(entry).split())
+    at = min((i for i in (flat.lower().find(w) for w in words) if i >= 0), default=0)
+    begin = max(0, at - SNIPPET // 3)
+    piece = ("…" if begin else "") + flat[begin : begin + SNIPPET] + ("…" if begin + SNIPPET < len(flat) else "")
+    who = f"Tool {entry.get('tool')}" if entry["role"] == "tool" else ("He" if entry["role"] == "user" else "It")
+    return f"#{number} {_clock(entry.get('timestamp'))} {who}: {piece}"
+
+
+def _hits(entries: list[tuple[int, dict[str, Any]]], words: list[str]) -> list[tuple[int, dict[str, Any]]]:
+    """Entries holding every word, any case, newest first."""
+    return [(number, entry) for number, entry in reversed(entries) if all(w in _searchable(entry).lower() for w in words)]
+
+
+@_safe
+async def chat_search(ctx: Ctx, words: str = "", chat: str = "") -> Result:
+    terms = [w for w in words.lower().split() if w]
+    if not terms:
+        return _failed("A search needs its words.")
+    if chat.strip().lower() in ("all", "every chat", "all chats"):
+        return await _search_every_chat(ctx, terms, words)
+    chat_id = await resolve(ctx, chat)
+    entries = await _numbered(ctx, chat_id)
+    hits = _hits(entries, terms)
+    if not hits:
+        return Result(f"No entry of {_name(chat_id)}'s {len(entries)} holds “{words}”.", chat=chat_id)
+    head = f"{len(hits)} of {_name(chat_id)}'s {len(entries)} entries hold “{words}”" + (
+        f"; the newest {SEARCH_HITS} first:" if len(hits) > SEARCH_HITS else ", newest first:"
+    )
+    return cut("\n".join([head, *(_snippet(number, entry, terms) for number, entry in hits[:SEARCH_HITS])]), chat_id)
+
+
+async def _search_every_chat(ctx: Ctx, terms: list[str], words: str) -> Result:
+    """Every named chat on every machine searched at once, SEARCH_CHATS_AT_ONCE at a time; a chat that cannot be
+    read is named as unread, never counted as holding nothing."""
+    await ctx.fleet.refresh()
+    rows = sorted(ctx.fleet.rows())
+    gate = asyncio.Semaphore(SEARCH_CHATS_AT_ONCE)
+
+    async def one(chat_id: str) -> tuple[str, list[tuple[int, dict[str, Any]]] | None, str]:
+        async with gate:
+            try:
+                return chat_id, _hits(await _numbered(ctx, chat_id), terms), ""
+            except chat_door.ChatError as error:
+                logger.warning(f"chat_search could not read {chat_id}: {error}")
+                return chat_id, None, str(error)
+
+    found = await asyncio.gather(*(one(chat_id) for chat_id in rows))
+    holding = sorted(((c, h) for c, h, _ in found if h), key=lambda pair: (-len(pair[1]), pair[0]))
+    unread = [c for c, h, _ in found if h is None]
+    lines = [f"{len(holding)} of {len(rows)} chats hold “{words}”" + (":" if holding else ".")]
+    for chat_id, hits in holding:
+        lines.append(f"{chat_id} · {len(hits)} {'entry' if len(hits) == 1 else 'entries'}")
+        lines += [f"  {_snippet(number, entry, terms)}" for number, entry in hits[:SEARCH_CHATS_HITS]]
+    if unread:
+        lines.append(f"Could not read: {', '.join(unread)}.")
+    return cut("\n".join(lines))
 
 
 @_safe
@@ -304,16 +413,29 @@ TOOLS = [
     ),
     Tool(
         "chat_read",
-        "Reads a chat: its newest answer (a working chat's is still being written), or with what=history its latest messages. Use it when the owner asks what a chat said or did.",
+        "Reads a chat: its newest answer (what=last), an outline of numbered one-line entries to find your way (what=outline, default the newest 150), or exact entries whole (what=entries, from entry start, default the newest 6).",
         _schema(
             {
                 "chat": _CHAT,
-                "what": {"type": "string", "enum": ["last", "history"]},
-                "n": {"type": "integer", "description": "how many messages for history, default 6"},
+                "what": {"type": "string", "enum": ["last", "outline", "entries"]},
+                "start": {"type": "integer", "description": "the first entry number to show, from an outline or a search; default the newest"},
+                "n": {"type": "integer", "description": "how many entries"},
             },
             ("chat",),
         ),
         chat_read,
+    ),
+    Tool(
+        "chat_search",
+        "Finds the entries of a chat holding every one of the words, newest first, each with its entry number to read whole with chat_read. Use chat 'all' to find which chats hold them.",
+        _schema(
+            {
+                "words": {"type": "string", "description": "the words every hit must hold, any case"},
+                "chat": {"type": "string", "description": "the chat's name as the owner said it, 'this chat' for the one he points at, or 'all' for every chat"},
+            },
+            ("words", "chat"),
+        ),
+        chat_search,
     ),
     Tool(
         "chat_send",

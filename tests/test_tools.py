@@ -87,7 +87,7 @@ def appended(ctx, kind):
 
 
 def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_arguments():
-    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_send", "chat_new", "chat_status", "note", "order", "watch", "recall", "limit"]
+    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_status", "note", "order", "watch", "recall", "limit"]
     for tool in TOOLS:
         assert tool.description.count(". ") <= 1 and tool.description.endswith(".")
         assert tool.parameters["type"] == "object"
@@ -98,8 +98,8 @@ def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_argum
 
 CUTS = [
     (90, "x" * 90, "x" * 90, None),  # at the cap: whole
-    (90, "x" * 91, "x" * 60 + "\n[… 1 characters cut; ask for history or a narrower read …]\n" + "x" * 30, "x" * 91),
-    (90, "a" * 40 + "b" * 100, "a" * 40 + "b" * 20 + "\n[… 50 characters cut; ask for history or a narrower read …]\n" + "b" * 30, "a" * 40 + "b" * 100),
+    (90, "x" * 91, "x" * 60 + "\n[… 1 characters cut; search the chat, or read its outline and then exact entries …]\n" + "x" * 30, "x" * 91),
+    (90, "a" * 40 + "b" * 100, "a" * 40 + "b" * 20 + "\n[… 50 characters cut; search the chat, or read its outline and then exact entries …]\n" + "b" * 30, "a" * 40 + "b" * 100),
 ]
 
 
@@ -110,10 +110,21 @@ def test_a_text_over_the_read_cap_keeps_its_first_two_thirds_and_last_third_arou
     assert (result.text, result.full, result.chat, result.ok) == (shown, full, "machine-one:alpha", True)
 
 
-def test_the_read_cap_defaults_to_6000(monkeypatch):
+def test_the_read_cap_defaults_to_20000(monkeypatch):
     monkeypatch.delenv("CITADEL_READ_CAP", raising=False)
-    assert tools.cut("y" * 6000).full is None
-    assert tools.cut("y" * 6001).full == "y" * 6001
+    assert tools.cut("y" * 20000).full is None
+    assert tools.cut("y" * 20001).full == "y" * 20001
+
+
+def test_every_tool_answer_is_held_to_the_read_cap_even_one_that_does_not_cut_its_own(ctx, monkeypatch):
+    monkeypatch.setenv("CITADEL_READ_CAP", "30")
+    ctx.quota = type("Quota", (), {"say": lambda self, now: "q" * 40})()
+    result = call(ctx, "limit")
+    assert (result.text, result.full, result.ok) == (
+        "q" * 20 + "\n[… 10 characters cut; search the chat, or read its outline and then exact entries …]\n" + "q" * 10,
+        "q" * 40,
+        True,
+    )
 
 
 @pytest.mark.parametrize(("tool", "args"), [("fleet", {}), ("chat_send", {"chat": "newborn", "prompt": "go"})])
@@ -147,15 +158,67 @@ def test_chat_read_answers_with_the_newest_answer_and_says_when_the_chat_is_stil
     assert call(ctx, "chat_read", chat="alpha").text == "The export is split by month."
 
 
-def test_chat_read_history_gives_he_and_it_lines_and_n_entries(ctx):
-    assert call(ctx, "chat_read", chat="alpha", what="history").text == "He: split it\nTool: Bash " + "x" * 120 + "…\nTool: Read " + "y" * 120 + "\nIt: done"
-    assert call(ctx, "chat_read", chat="alpha", what="history", n=1).text == "He: split it"
+READS = [
+    ({"what": "entries"}, "alpha: entries 1–4 of 4, oldest first.\n#1 t1 He: split it\n#2 t2 Tool Bash: " + "x" * 121 + "\n#3 t2 Tool Read: " + "y" * 120 + "\n#4 t3 It: done"),
+    ({"what": "entries", "start": 2, "n": 1}, "alpha: entries 2–2 of 4, oldest first.\n#2 t2 Tool Bash: " + "x" * 121),
+    ({"what": "entries", "n": 1}, "alpha: entries 4–4 of 4, oldest first.\n#4 t3 It: done"),
+    ({"what": "outline", "start": 2, "n": 2}, "alpha: entries 2–3 of 4, oldest first.\n#2 t2 Tool Bash: " + "x" * 100 + "…\n#3 t2 Tool Read: " + "y" * 100 + "…"),
+]
+
+
+@pytest.mark.parametrize(("args", "text"), READS)
+def test_chat_read_shows_numbered_entries_whole_or_as_a_one_line_outline(ctx, args, text):
+    assert call(ctx, "chat_read", chat="alpha", **args).text == text
+
+
+def test_chat_read_of_an_entry_past_the_end_or_of_an_empty_chat_says_so(ctx):
+    past = call(ctx, "chat_read", chat="alpha", what="entries", start=5)
+    assert (past.text, past.ok) == ("alpha has 4 entries; there is no entry 5.", False)
     ctx.chats.entries = []
-    assert call(ctx, "chat_read", chat="alpha", what="history").text == "alpha has no messages yet."
+    assert call(ctx, "chat_read", chat="alpha", what="outline").text == "alpha has no messages yet."
+
+
+SEARCHES = [
+    ("DONE", "1 of alpha's 4 entries hold “DONE”, newest first:\n#4 t3 It: done"),
+    ("split it", "1 of alpha's 4 entries hold “split it”, newest first:\n#1 t1 He: split it"),
+    ("split done", "No entry of alpha's 4 holds “split done”."),
+]
+
+
+@pytest.mark.parametrize(("words", "text"), SEARCHES)
+def test_chat_search_finds_entries_holding_every_word_with_their_numbers(ctx, words, text):
+    assert call(ctx, "chat_search", chat="alpha", words=words).text == text
+
+
+def test_a_search_hit_shows_the_text_around_the_first_word_found(ctx):
+    ctx.chats.entries = [{"role": "assistant", "text": "a" * 300 + " needle " + "b" * 300, "timestamp": "t9"}]
+    assert call(ctx, "chat_search", chat="alpha", words="needle").text == (
+        "1 of alpha's 1 entries hold “needle”, newest first:\n#1 t9 It: …" + "a" * 79 + " needle " + "b" * 153 + "…"
+    )
+
+
+def test_chat_search_of_all_chats_ranks_chats_by_hits_and_names_a_chat_it_could_not_read(ctx):
+    plain = ctx.chats.history
+
+    async def history(chat, n):
+        if chat == "machine-two:beta":
+            raise ChatError("devbox unreachable")
+        entries, path = await plain(chat, n)
+        return (entries + entries if chat == "machine-one:beta" else entries), path
+
+    ctx.chats.history = history
+    assert call(ctx, "chat_search", chat="all", words="done").text == (
+        "2 of 3 chats hold “done”:\n"
+        "machine-one:beta · 2 entries\n  #8 t3 It: done\n  #4 t3 It: done\n"
+        "machine-one:alpha · 1 entry\n  #4 t3 It: done\n"
+        "Could not read: machine-two:beta."
+    )
+    assert ctx.fleet.refreshed == 1
 
 
 FAILURES = [
-    ("chat_read", {"chat": "alpha", "what": "tail"}, "what must be last or history, not 'tail'."),
+    ("chat_read", {"chat": "alpha", "what": "tail"}, "what must be last, entries or outline, not 'tail'."),
+    ("chat_search", {"chat": "alpha", "words": " "}, "A search needs its words."),
     ("chat_read", {"chat": "nobody"}, "No chat is called “nobody”."),
     ("chat_read", {"chat": "beta"}, "More than one chat fits “beta”: machine-one:beta, machine-two:beta. Name the machine or point at one."),
     ("chat_send", {"chat": "nobody", "prompt": "x"}, "No chat is called “nobody”."),
@@ -274,7 +337,7 @@ def test_a_long_read_is_cut_and_the_whole_text_travels_with_it(ctx, monkeypatch)
     ctx.chats.answer = "a" * 20 + "b" * 40
     ctx.fleet.held["machine-one:alpha"]["state"] = "idle"
     result = call(ctx, "chat_read", chat="alpha")
-    assert result.text == "a" * 20 + "\n[… 30 characters cut; ask for history or a narrower read …]\n" + "b" * 10
+    assert result.text == "a" * 20 + "\n[… 30 characters cut; search the chat, or read its outline and then exact entries …]\n" + "b" * 10
     assert result.full == "a" * 20 + "b" * 40
 
 

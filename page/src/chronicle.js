@@ -3,7 +3,7 @@
 
 import { h, clock, span, count, parts } from './dom.js';
 
-const GLYPH = { fleet: '◎', chat_read: '↙', chat_send: '↗', chat_status: '◔', note: '✎', order: '§', watch: '◉', recall: '↺' };
+const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', note: '✎', order: '§', watch: '◉', recall: '↺' };
 
 // What a deed is, in words: [while it runs, once it is done].
 function phrase(deed, name) {
@@ -13,7 +13,16 @@ function phrase(deed, name) {
     case 'fleet':
       return [['listing the fleet'], ['listed the fleet']];
     case 'chat_read':
-      return a.what === 'history' ? [['reading ', who, `'s last ${a.n ?? 6} turns`], ['read ', who, `'s last ${a.n ?? 6} turns`]] : [['reading ', who, "'s last answer"], ['read ', who, "'s last answer"]];
+      if (a.what === 'outline') return [['outlining ', who], ['outlined ', who, a.start ? ` from entry ${a.start}` : '']];
+      if (a.what === 'entries') {
+        const which = a.start ? `entries ${a.start}–${a.start + (a.n ?? 6) - 1}` : `last ${a.n ?? 6} entries`;
+        return [['reading ', who, `'s ${which}`], ['read ', who, `'s ${which}`]];
+      }
+      return [['reading ', who, "'s last answer"], ['read ', who, "'s last answer"]];
+    case 'chat_search': {
+      const where = a.chat === 'all' ? h('b', {}, 'every chat') : who;
+      return [['searching ', where, ` for “${a.words ?? ''}”`], ['searched ', where, ` for “${a.words ?? ''}”`]];
+    }
     case 'chat_send':
       return [['sending to ', who], ['sent to ', who, a.tell_me ? ' · will say when it answers' : '']];
     case 'chat_status':

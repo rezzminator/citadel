@@ -339,4 +339,4 @@ def test_only_watch_note_and_order_register_in_the_background(adapter_fake, tmp_
     call.llm = SimpleNamespace(register_function=lambda name, run, cancel_on_interruption: registered.update({name: cancel_on_interruption}))
     call._handlers()
     assert {name for name, cancel in registered.items() if not cancel} == {"watch", "note", "order"}
-    assert set(registered) == {"fleet", "chat_read", "chat_send", "chat_new", "chat_status", "note", "order", "watch", "recall", "limit"}
+    assert set(registered) == {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_status", "note", "order", "watch", "recall", "limit"}
