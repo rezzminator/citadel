@@ -79,8 +79,8 @@ export async function live(store, api, status) {
 
   async function history() {
     const base = await api.get('/api/state');
-    let id = base.call?.call ?? base.call?.id ?? null;
-    if (!id) id = (await api.get('/api/calls'))[0]?.call ?? null;
+    // Only an open call's words show; a closed call is reached through Past calls.
+    const id = base.call?.call ?? base.call?.id ?? null;
     const past = id ? (await api.call(id)).filter((ev) => ev.seq <= base.seq) : [];
     store.at = null;
     store.load(past, base);

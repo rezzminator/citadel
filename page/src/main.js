@@ -29,6 +29,7 @@ let player = null;
 let line = null;
 let scene = null;
 let held = null; // the chat whose readout is open
+let called = false; // the page has started its own call once
 
 const act = {
   async call() {
@@ -45,7 +46,19 @@ const act = {
       else if (word === 'open') hud.banner(null);
     });
     hud.muted = false;
-    line.start();
+    await line.start();
+    // A call the page opened by itself may have no click behind it yet: the browser holds
+    // its sound until the first one, so the first click or key anywhere lets it out.
+    if (ctx.state === 'suspended') {
+      hud.banner('Click anywhere to hear Citadel.');
+      const free = () => {
+        ctx.resume();
+        line.speaker.play().catch(() => {});
+        hud.banner(null);
+      };
+      addEventListener('pointerdown', free, { once: true });
+      addEventListener('keydown', free, { once: true });
+    }
   },
   mute() {
     if (!line?.open) return;
@@ -186,6 +199,11 @@ async function start() {
       else if (word === 'live') {
         hud.banner(null);
         api.get('/api/state').then((s) => (hud.settings = s.settings), () => {});
+        // Opening Citadel is the call: the page starts one by itself, once, unless one is open.
+        if (!called) {
+          called = true;
+          if (!(store.state.call && store.state.call.end === null)) act.call();
+        }
       }
     });
     return;

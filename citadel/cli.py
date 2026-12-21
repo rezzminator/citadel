@@ -80,7 +80,7 @@ def page_build() -> None:
 
 def page_open(url: str) -> None:
     if sys.platform == "darwin":
-        if subprocess.run(["open", "-na", "Brave Browser", "--args", f"--app={url}"], capture_output=True).returncode == 0:
+        if subprocess.run(["open", "-na", "Brave Browser", "--args", f"--app={url}", "--autoplay-policy=no-user-gesture-required"], capture_output=True).returncode == 0:
             return
         subprocess.run(["open", url], check=False)
     else:
