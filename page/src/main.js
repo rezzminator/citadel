@@ -6,7 +6,7 @@
 
 import './style.css';
 import { Store, seed } from './store.js';
-import { Api, live, Player, lines } from './feed.js';
+import { Api, live, lineHeard, Outage, Player, lines } from './feed.js';
 import { Scene } from './scene.js';
 import { Chronicle } from './chronicle.js';
 import { Deck } from './deck.js';
@@ -20,7 +20,6 @@ const query = new URLSearchParams(location.search);
 const key = new URLSearchParams(location.hash.slice(1)).get('k') ?? localStorage.getItem('citadel.key');
 if (key) localStorage.setItem('citadel.key', key);
 const mode = query.has('fixture') ? 'fixture' : query.has('replay') ? 'replay' : 'live';
-const RELOAD_MS = 20000; // an engine gone for less is a restart, not a fault
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 document.body.classList.toggle('calm', calm);
 
@@ -34,7 +33,7 @@ let line = null;
 let scene = null;
 let held = null; // the chat whose readout is open
 let called = false; // the page has started its own call once
-let down = null; // when the engine stopped answering
+const outage = new Outage(); // the engine gone, and what the banner says of it
 let feed = null; // the live feed: { stop, reload }
 let shown = null; // the lane whose conversation the view shows
 let asleep = false; // the line has been open while muted: when it closes by itself, the page opens it again, once
@@ -61,24 +60,16 @@ const act = {
     if (line?.open) return;
     line ??= new Line(api, signal, ctx, (word, detail) => {
       hud.line = word;
-      if (word === 'failed') {
-        asleep = false; // a line that fails to open is not tried again
-        hud.banner(detail);
-      } else if (word === 'open') {
-        asleep = store.state.lanes.muted;
-        hud.banner(null);
-      } else if (word === 'closed') {
-        // closed by the engine while it slept (a voice or model change): the ear needs a line, so a new one opens, once
-        const again = asleep && mode === 'live';
-        asleep = false;
-        if (again) setTimeout(() => act.call(), 300);
-      }
+      const next = lineHeard(word, { asleep, muted: store.state.lanes.muted, down: !!outage.since, live: mode === 'live' });
+      asleep = next.asleep;
+      if (next.banner !== undefined) hud.banner(next.banner === null ? null : detail);
+      if (next.again) setTimeout(() => act.call(), 300);
     });
     await line.start();
     // A call the page opened by itself may have no click behind it yet: the browser holds
     // its sound until the first one, so the first click or key anywhere lets it out.
     if (ctx.state === 'suspended') {
-      hud.banner('Click anywhere to hear Citadel.');
+      hud.banner('Click anywhere to hear Citadel.', false); // calm: nothing is broken
       const free = () => {
         ctx.resume();
         line.speaker.play().catch(() => {});
@@ -145,8 +136,9 @@ async function send(path, body, method = 'POST') {
     await api.request(method, path, body ?? (method === 'POST' ? {} : undefined));
     return true;
   } catch (err) {
+    if (outage.since) return false; // the outage's own banner stands
     hud.banner(err.message);
-    setTimeout(() => hud.banner(null), 9000);
+    setTimeout(() => outage.since || hud.banner(null), 9000);
     return false;
   }
 }
@@ -291,11 +283,9 @@ async function start() {
         hud.banner('This tab has no current key: open Citadel from Spotlight, or run `uv run citadel up`.');
       }
       else if (word === 'down') {
-        down ??= Date.now();
-        if (Date.now() - down < RELOAD_MS) hud.banner('Loading a new build… the call carries on by itself.', false);
-        else hud.banner('The engine is not answering. Start it with `citadel`; this page reconnects by itself.');
+        hud.banner(...outage.down(Date.now(), detail));
       } else if (word === 'live') {
-        down = null;
+        outage.back();
         hud.banner(null);
         api.get('/api/state').then((s) => (hud.settings = s.settings), () => {});
         // Opening Citadel is the call: the page opens its line by itself, once, unless a call is open. Muted, the

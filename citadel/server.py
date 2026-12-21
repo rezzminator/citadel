@@ -4,19 +4,23 @@
 - app_make: the FastAPI app over an Engine; every /api/* route checks the page token.
 - serve: the engine in the foreground on 127.0.0.1 (`citadel serve`), logging redacted to /tmp/citadel/engine.log.
 - log_line: a log line with the key and the page token hidden.
-- state_dir, engine_file, settings_load: where the state lives and what a running engine wrote.
+- carry_on_mark, carry_on_take: how the next engine goes on where this one ended.
+- settings_load: the adapter, model and voice in use.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hmac
 import json
 import logging
 import os
 import re
 import secrets
+import socket
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -31,6 +35,7 @@ from citadel import adapter as adapters
 from citadel import ear, key, voice, window
 from citadel.app import head as build_commit
 from citadel.journal import Journal
+from citadel.keeper import engine_file, lock, log_file, port, state_dir
 from citadel.lanes import LaneError, Lanes
 from citadel.memory import SECTIONS
 from citadel.quota import Quota
@@ -38,7 +43,7 @@ from citadel.quota import Quota
 PAGE = Path(__file__).parent.parent / "page"
 ASK_SECONDS = 180
 CHAT_CACHE_SECONDS = 5
-CARRY_ON = "carry-on"  # the mark `citadel restart` leaves in the state directory: the stopped engine's page key
+CARRY_ON = "carry-on"  # the mark an ended engine leaves in the state directory: its page key
 SAMPLE = "Good evening, my friend. I am {voice}, and the citadel is listening."
 NOT_BUILT = """<!doctype html><title>Citadel</title>
 <body style="font-family: sans-serif; padding: 2em">
@@ -47,33 +52,24 @@ NOT_BUILT = """<!doctype html><title>Citadel</title>
 </body>"""
 
 
-def state_dir() -> Path:
-    base = os.environ.get("CITADEL_STATE") or Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state") / "citadel"
-    return Path(base).expanduser()
-
-
-def log_file() -> Path:
-    """engine.log lives in /tmp/citadel (CITADEL_LOG_DIR overrides), so it is found at once when a call breaks."""
-    return Path(os.environ.get("CITADEL_LOG_DIR") or "/tmp/citadel") / "engine.log"
-
-
-def engine_file(state: Path) -> Path:
-    return state / "engine.json"
-
-
 def carry_on_mark(state: Path, page_key: str) -> None:
     _write_private(state / CARRY_ON, page_key)
 
 
 def carry_on_take(state: Path) -> str | None:
-    """The page key of the engine `citadel restart` stopped ("" when none ran), or None without a restart; the mark
-    is used once. With it the first call carries on the last one, and the open page, its key still good, reloads itself."""
+    """The page key of the engine that ended ("" when `citadel restart` found none), or None after `citadel stop`; the
+    mark is used once. An engine killed outright left no mark, but its engine.json. With the key the first call carries
+    on the last one, and the open page, its key still good, reloads itself."""
     mark = state / CARRY_ON
     try:
         page_key = mark.read_text(encoding="utf-8").strip()
         mark.unlink()
         return page_key
     except FileNotFoundError:
+        pass
+    try:
+        return json.loads(engine_file(state).read_text(encoding="utf-8"))["key"]
+    except (FileNotFoundError, ValueError, KeyError):
         return None
 
 
@@ -180,6 +176,7 @@ class Engine:
         self._unsubscribe()
         self.quota.close()
         self.journal.append("engine.stop", reason=reason)
+        carry_on_mark(self.state, self.token)  # whatever ended it, the next one goes on from here; `citadel stop` removes it
         with contextlib.suppress(FileNotFoundError):
             engine_file(self.state).unlink()
 
@@ -730,6 +727,26 @@ def log_setup(path: Path) -> None:
     logging.basicConfig(handlers=[_ToLoguru()], level=logging.INFO, force=True)
 
 
+def port_bind(number: int) -> socket.socket:
+    """The engine's port, taken before anything is written, so an engine that cannot have it leaves no trace."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("127.0.0.1", number))
+    except OSError as error:
+        sock.close()
+        if error.errno != errno.EADDRINUSE:
+            raise
+        try:
+            told = subprocess.run(["lsof", "-nP", f"-iTCP:{number}", "-sTCP:LISTEN", "-Fpc"], capture_output=True, text=True).stdout
+        except FileNotFoundError:
+            told = ""
+        pid, name = re.search(r"^p(\d+)", told, re.M), re.search(r"^c(.+)", told, re.M)
+        who = f"{name[1]} (pid {pid[1]})" if pid and name else "another program"
+        raise RuntimeError(f"port {number} is taken by {who}: quit that program") from None
+    return sock
+
+
 def serve() -> None:
     import uvicorn
 
@@ -737,11 +754,14 @@ def serve() -> None:
     state.mkdir(parents=True, exist_ok=True)
     log_file().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     log_setup(log_file())
-    port = int(os.environ.get("CITADEL_PORT", "4711"))
+    held = lock(state / "engine.lock")
+    if not held:
+        raise RuntimeError(f"another engine already runs on {state}")
     try:
-        engine = Engine(state, port)
-        config = uvicorn.Config(app_make(engine), host="127.0.0.1", port=port, log_config=None, timeout_graceful_shutdown=1)
-        uvicorn.Server(config).run()
+        sock = port_bind(port())
+        engine = Engine(state, port())
+        config = uvicorn.Config(app_make(engine), log_config=None, timeout_graceful_shutdown=1)
+        uvicorn.Server(config).run(sockets=[sock])
     except Exception:
         logger.exception("the engine failed")
         raise
