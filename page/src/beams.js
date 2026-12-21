@@ -44,7 +44,7 @@ void main() {
   gl_FragColor = vec4(uCol * a, a);
 }`;
 
-const WORDS = { chat_read: 'reading', chat_send: 'sending to', chat_status: 'checking', note: 'noting on', watch: 'watching' };
+const WORDS = { chat_read: 'reading', chat_send: 'sending to', chat_status: 'checking', chat_rename: 'renaming', note: 'noting on', watch: 'watching' };
 
 const ORIGIN = new THREE.Vector3(0, 0, 0);
 

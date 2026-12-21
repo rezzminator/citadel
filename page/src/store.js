@@ -17,6 +17,7 @@ export function blank() {
     engine: null,
     call: null, // {id, lane, mode, model, voice, adapter, context, trigger, start, end, reason, session, detail}
     lanes: { lanes: [{ id: 'main', name: 'Citadel', waiting: 0, memory: 0 }], focused: 'main', muted: false }, // the tabs, as GET /api/lanes gives them
+    wake: null, // the wake word while muted, from /api/state: {word ('' = off), fault}; null = not told
     quota: null, // the last `quota` event: {adapter, provider, model, meters}
     settings: null, // the engine's adapter, models and voices (from /api/state)
     touched: new Set(), // chats the voice read, checked or sent to on this call
@@ -57,7 +58,7 @@ export function frontierOf(state, lane) {
   return state.frontier.get(lane);
 }
 
-const TOUCH = new Set(['chat_read', 'chat_status', 'chat_send']);
+const TOUCH = new Set(['chat_read', 'chat_status', 'chat_send', 'chat_rename']);
 
 const open = (state) => state.call !== null && state.call.end === null;
 
@@ -318,6 +319,7 @@ export function seed(state, api) {
     kept.next = view.next?.text ?? null;
   }
   if (api.lanes) state.lanes = api.lanes;
+  if (api.wake !== undefined) state.wake = api.wake;
   if (api.quota) state.quota = api.quota;
   if (api.settings) state.settings = api.settings;
   if (typeof api.seq === 'number') state.seq = Math.max(state.seq, api.seq);
@@ -353,6 +355,7 @@ export class Store {
     this.events = [];
     this.state = blank();
     this.base = null; // the /api/state the view started from
+    this.loaded = false; // nothing of the engine or the recording is in yet
     this.at = null; // null = following the newest event; else the seq being looked at
     this.listeners = new Set();
   }
@@ -368,6 +371,7 @@ export class Store {
 
   // History: events that happened before the page looked; shown, never animated.
   load(events, base = null) {
+    this.loaded = true;
     this.events = events.slice();
     this.base = base;
     this.rebuild();

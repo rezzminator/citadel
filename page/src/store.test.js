@@ -169,6 +169,7 @@ test.each([
   ['the voice read it', [['chat_read', 'here:a']], true],
   ['the voice checked it', [['chat_status', 'here:a']], true],
   ['the voice sent to it', [['chat_send', 'here:a']], true],
+  ['the voice renamed it', [['chat_rename', 'here:a']], true],
   ['the voice read another chat', [['chat_read', 'here:b']], false],
   ['the voice only noted on it', [['note', 'here:a']], false],
   ['a watch is on', [{ watch: true }], true],
@@ -254,6 +255,15 @@ test('the tabs follow the engine: seeded from its state, then each lanes event, 
   expect([state.call.id, state.call.lane]).toEqual(['c-3', 'main']); // a call from before lanes is main's
 });
 
+test.each([
+  ['an engine that names its word', { wake: { word: 'Citadel', fault: null } }, { word: 'Citadel', fault: null }],
+  ['an engine whose word cannot be heard', { wake: { word: 'Citadel', fault: 'no model' } }, { word: 'Citadel', fault: 'no model' }],
+  ['an engine with the word off', { wake: { word: '', fault: null } }, { word: '', fault: null }],
+  ['an engine that does not say', {}, null],
+])('the wake word from %s', (_, api, want) => {
+  expect(seed(blank(), api).wake).toEqual(want);
+});
+
 // GET /api/calls rows, newest first
 const CALLS = [
   { call: 'c-6', lane: 'main', reason: null },
@@ -281,4 +291,11 @@ test('past calls group by tab in tab order, a closed tab’s calls last', () => 
     ['Citadel', ['c-6', 'c-4', 'c-2', 'c-1']],
     ['gone (closed)', ['c-0']],
   ]);
+});
+
+test('a store holds no real state until it is loaded: the deck draws no card before that', () => {
+  const store = new Store();
+  expect(store.loaded).toBe(false);
+  store.load([]);
+  expect(store.loaded).toBe(true);
 });
