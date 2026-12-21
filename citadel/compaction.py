@@ -11,6 +11,7 @@ Caps: the transcript sent is the newest TRANSCRIPT_CAP characters; the frontier 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from citadel import key, memory
@@ -21,6 +22,8 @@ TRANSCRIPT_CAP = 60_000
 TURNS_CAP = 4_000  # characters of the lane's last turns the wake holds, verbatim
 DEED_ARGS, DEED_RESULT, ANSWER_HEAD = 200, 400, 600
 MIN_PROOF = 12  # characters of transcript a goal's closing must quote
+# shortcut: a finish is told by these words, so a promise ("Adding it now") never closes a goal; upgrade when a real finish worded otherwise is dropped.
+FINISHED = re.compile(r"\b(done|built|merged|committed|fixed|live|written|finished|works|resolved|implemented|shipped|installed|restarted)\b", re.I)
 
 SYSTEM = f"""You keep the memory of one conversation between a voice assistant, Citadel, and its owner, who runs a fleet of coding-agent chats through it. The memory is a frontier: numbered items in sections.
 
@@ -31,7 +34,9 @@ SYSTEM = f"""You keep the memory of one conversation between a voice assistant, 
 - waiting: what waits on whom: a watched chat, an open question to him.
 - next: one line, the very next step.
 
-You get the current frontier as JSON and the transcript since it was last updated ("He:" the owner, "You:" the voice, "Tool:" a tool call and its result, "Chat:" a watched chat's answer, "News:" what a chat told the voice). Return only the changes as ops: add (section, title of 2 to 4 words, text), edit (section, n, and the new title and text), remove (section, n; every section but goals), close (a goal's n, and proof: the exact words of the He, Chat, News or Tool line that show it finished, dropped or replaced), and next (one line, or an empty string to leave it).
+You get the current frontier as JSON and the transcript since it was last updated ("He:" the owner, "You:" the voice, "Tool:" a tool call and its result, "Chat:" a watched chat's answer, "News:" what a chat told the voice). Return `check` first, then only the changes as ops: add (section, title of 2 to 4 words, text), edit (section, n, and the new title and text), remove (section, n; every section but goals), close (a goal's n, and proof: the exact words of the He, Chat, News or Tool line that show it finished, dropped or replaced), and next (one line, or an empty string to leave it).
+
+`check` has one row for every goal, in order: `line` is the exact words of the one He, Chat, News or Tool line that shows that very goal finished (or dropped or replaced), or an empty string when none does; `why` is one short sentence saying whether that line reports the goal done, or only announces, promises or hands it on; `shows_finished` is true only when it reports the goal done. A line that says "adding it now", "I will", "sent", "instructed" or "started" announces work and shows nothing finished. `close` holds only the goals whose row is true, with that line as proof.
 
 Keep what a reader starting fresh needs to carry on: his goals and rulings in his own words, facts with their numbers and names, results. Drop chatter, greetings and what is already kept. Close a goal in two cases only. Finished: a chat's answer or news says that very goal is built, merged, live, committed or fixed, a tool result shows it, or he says it works. Dropped: he said to drop it, or a later goal he gave takes its place. A closed goal moves to done with your proof by itself: add no done item for it. Every other goal stays: a promise ("I'll do it now"), work handed to a chat, a turn still running, a mention, or an answer about something else is no finish. Edit an item whose facts changed instead of adding a second. The frontier, rendered, must stay under {memory.CAP} characters: merge or remove done items first. Write every item so it stands alone."""
 
@@ -39,6 +44,14 @@ _ITEM = {"section": {"type": "string", "enum": list(memory.SECTIONS)}, "title": 
 SCHEMA = {
     "type": "object",
     "properties": {
+        "check": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"n": {"type": "integer"}, "line": {"type": "string"}, "why": {"type": "string"}, "shows_finished": {"type": "boolean"}},
+                "required": ["n", "line", "why", "shows_finished"],
+            },
+        },
         "add": {"type": "array", "items": {"type": "object", "properties": _ITEM, "required": ["section", "title", "text"]}},
         "edit": {
             "type": "array",
@@ -54,20 +67,23 @@ SCHEMA = {
         },
         "next": {"type": "string"},
     },
-    "required": ["add", "edit", "remove", "close", "next"],
+    "required": ["check", "add", "edit", "remove", "close", "next"],
 }
 
 
 def closed(ops: dict[str, Any], goals: list[dict[str, Any]], seen: str) -> dict[str, Any]:
     """`ops` with each goal it closes moved to done, its proof beside it, so a goal closed wrongly is still on
-    record. A closing whose proof is not quoted in a line of `seen` (the transcript sent) other than the voice's own
-    ("You:"), and any plain removal of a goal, is dropped."""
-    flat = " ".join(" ".join(line for line in seen.split("\n") if not line.startswith("You:")).split())
+    record. A closing is dropped unless its `check` row says the goal is finished and its proof is quoted in a
+    line of `seen` (the transcript sent) other than the voice's own ("You:") that is his ("He:") or holds a
+    finishing word; a plain removal of a goal is dropped."""
+    lines = [" ".join(line.split()) for line in seen.split("\n") if not line.startswith("You:")]
     held = {goal["n"]: goal for goal in goals}
+    shown = {row.get("n") for row in ops.get("check") or [] if row.get("shows_finished") is True}
     add, remove = list(ops.get("add") or []), [one for one in ops.get("remove") or [] if one.get("section") != "goals"]
     for one in ops.get("close") or []:
         goal, proof = held.pop(one.get("n"), None), " ".join(str(one.get("proof") or "").split())
-        if goal and len(proof) >= MIN_PROOF and proof in flat:
+        quoted = [line for line in lines if proof in line]
+        if goal and goal["n"] in shown and len(proof) >= MIN_PROOF and quoted and (quoted[0].startswith("He:") or FINISHED.search(proof)):
             remove.append({"section": "goals", "n": goal["n"]})
             add.append({"section": "done", "title": goal["title"], "text": f"{goal['text']} Closed on: {proof}"})
     return {**ops, "add": add, "remove": remove}

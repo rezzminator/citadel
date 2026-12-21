@@ -141,7 +141,7 @@ def talk(journal, call, lane="main"):
     journal.append("voice.words", call=call, turn=2, text="Two", add="Two")
     journal.append("voice.words", call=call, turn=2, text="Two are idle.", add=" are idle.")
     journal.append("user.words", call=call, turn=3, text="partial", add="partial", final=False)
-    journal.append("chat.answered", chat="alpha", head="The export is split by month.", chars=29, seconds=95.0, watched=True)
+    journal.append("chat.answered", chat="alpha", head="The export is split by month: done.", chars=29, seconds=95.0, watched=True)
     journal.append("chat.told", sender="the Professor", text="Citadel restarts in 15 seconds.")
 
 
@@ -151,7 +151,7 @@ def test_the_transcript_is_the_lanes_heard_said_and_tool_lines(journal):
         "He: Split the export by month.",
         'Tool: chat_read {"chat": "alpha"} -> alpha is idle',
         "You: Two are idle.",
-        "Chat: alpha answered: The export is split by month.",
+        "Chat: alpha answered: The export is split by month: done.",
         "News: the Professor told the voice: Citadel restarts in 15 seconds.",
     ]
     assert compaction.transcript(journal, "l-2", 0) == []
@@ -205,21 +205,24 @@ def test_a_failed_text_call_is_journaled_and_raises_and_leaves_the_frontier_alon
 
 
 @pytest.mark.parametrize(
-    "proof, moved",
+    "proof, shows, moved",
     [
-        ("Chat: alpha answered: The export is split by month.", 1),
-        ("The export is split by month.", 1),
-        ("split by week and month", 0),  # words the transcript never held
-        ("Two are idle.", 0),  # the voice's own line
-        ("", 0),
-        ("short", 0),
-        ("He: Split the export by month.", 1),
+        ("Chat: alpha answered: The export is split by month: done.", True, 1),
+        ("The export is split by month: done.", True, 1),
+        ("The export is split by month: done.", False, 0),  # the model's own check says it is no finish
+        ("split by week and month", True, 0),  # words the transcript never held
+        ("Two are idle.", True, 0),  # the voice's own line
+        ("Citadel restarts in 15 seconds.", True, 0),  # quoted, but announces: no finishing word
+        ("", True, 0),
+        ("short", True, 0),
+        ("He: Split the export by month.", True, 1),  # his own words close a goal without a finishing word
     ],
 )
-def test_a_goal_closes_only_on_words_quoted_from_the_transcript_and_moves_to_done(engine, journal, store, proof, moved):
+def test_a_goal_closes_only_on_words_quoted_from_the_transcript_and_moves_to_done(engine, journal, store, proof, shows, moved):
     talk(journal, "c-1")
     store.change("main", "add", "goals", title="Split export", text="Split the export by month.")
-    engine.adapter.answer = {"add": [], "edit": [], "remove": [{"section": "goals", "n": 1}], "close": [{"n": 1, "proof": proof}, {"n": 9, "proof": proof}], "next": ""}
+    check = [{"n": 1, "line": proof, "why": "w", "shows_finished": shows}, {"n": 9, "line": proof, "why": "w", "shows_finished": True}]
+    engine.adapter.answer = {"check": check, "add": [], "edit": [], "remove": [{"section": "goals", "n": 1}], "close": [{"n": 1, "proof": proof}, {"n": 9, "proof": proof}], "next": ""}
     asyncio.run(compaction.run(engine, "main"))
     held = store.view("main")
     kept = [] if moved else [("Split export", "Split the export by month.")]
