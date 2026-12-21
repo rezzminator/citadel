@@ -311,15 +311,24 @@ def test_lanes_keep_their_own_calls_swap_the_session_behind_one_pipeline_and_com
 
 def test_a_call_whose_saved_session_is_gone_starts_from_the_wake_and_a_later_loss_from_its_own_conversation(engine, adapter_fake):
     adapter_fake.resumes = []
+    headers = {"X-Citadel-Key": TOKEN}
+    engine.memory.change("main", "add", "findings", title="Door", text="the door code is in the blue folder")
     engine.lanes.handle_keep("main", "gone", "fake-1")
     with TestClient(app_make(engine)) as client:
-        answer = client.post("/api/ask", json={"text": "remember alpha"}, headers={"X-Citadel-Key": TOKEN}).json()["spoken"]
+        answer = client.post("/api/ask", json={"text": "remember alpha"}, headers=headers).json()["spoken"]
+        saved = engine.lanes.get("main")["handle"]  # the refused one is forgotten at once, not offered again
         opened, held = [handle for _, handle in adapter_fake.resumes], list(engine.call.messages.get_messages())
         client.portal.call(engine.call._expired)
         poll(lambda: len(adapter_fake.resumes) == 2, "the session after the second loss")
         kept = engine.call.messages.get_messages() == held
+        client.post("/api/lanes", json={"name": "Builds"}, headers=headers)
+        engine.lanes.handle_keep("main", "gone", "fake-1")  # the tab he left holds a session the service no longer knows
+        client.post("/api/focus", json={"lane": "main"}, headers=headers)
+        poll(lambda: [handle for _, handle in adapter_fake.resumes][-2:] == ["gone", None], "the tab coming back afresh")
+        back = (engine.lanes.get("main")["handle"], "the door code is in the blue folder" in str(engine.call.messages.get_messages()))
     anchors = [e["reason"] for e in engine.journal.read() if e["kind"] == "memory.anchor"]
-    assert (answer, opened, bool(held), kept, anchors) == ("Heard: remember alpha", [None], True, True, ["fresh"])
+    assert (answer, saved, opened, anchors[0], kept, back) == ("Heard: remember alpha", None, [None], "fresh", True, (None, True))
+    assert "the door code is in the blue folder" in str(held)
 
 
 async def _told(told, text):

@@ -41,6 +41,8 @@ per-run token in the URL.
 | `hangup` | Mute: end the current call and keep it ended |
 | `status` | Show whether the engine runs |
 | `stop` | Stop the engine |
+| `restart` | Stop and start on the code on disk, rebuilding the page: the page reloads and the first new call carries on the last one |
+| `dev` | Hot reload: after 10 quiet seconds, changes to the engine or the page that pass their tests go live by a restart, once nobody has spoken for 30 s |
 | `log` | Follow the journal |
 | `check` | Test tools, key, chat layer and one live session |
 
@@ -48,13 +50,17 @@ In the page:
 
 - Opening the page starts the focused tab's call at once, unless Mute was left
   on. Mute (or `M`) ends the call and keeps it ended across reloads and
-  restarts. If the browser blocks sound, the page says "Click anywhere to hear
-  Citadel".
+  restarts (see Mute and the wake word). If the browser blocks sound, the page
+  says "Click anywhere to hear Citadel".
 - Tabs are separate conversations, each with its own memory; only the focused
   tab hears the mic and speaks. `Alt+1`…`9` focus a tab, `+` adds one, a
   double-click renames it, `×` closes it (its calls stay under Past calls).
   What lands for another tab waits under its badge and is spoken when you
   return to it. `/api/ask` takes a `lane` to type into one tab.
+  `POST /api/lanes/{id}/reset` starts a tab over: its conversation, memory and
+  waiting news are dropped (the memory is set aside under
+  `{state}/memory/reset/`), its calls stay under Past calls. Tabs are not
+  opened, reset or renamed by voice.
 - The page shows only the focused tab's open call; earlier calls are under
   Past calls, by tab.
 - The text box types to the voice.
@@ -66,6 +72,27 @@ In the page:
   sample of it, made on first click and then kept on disk under
   `{state}/voices/{adapter}/`.
 - The Limit button opens the limit meter (see The limit meter).
+
+## Mute and the wake word
+
+- Mute by the button, `M`, `citadel hangup`, or by voice: "mute yourself", "go
+  to sleep", "stop listening". The voice says nothing and its session closes.
+  "Stop talking" only silences the reply; it keeps listening.
+- Muted, no session is open and the microphone is heard only by the engine on
+  this machine, which listens for "Citadel". Saying it unmutes; what you say in
+  the same breath is answered. The last 1.6 s before the word go to the new call
+  with it, and nothing older is kept.
+- News that lands while muted waits in its tab. Woken by the word, the voice
+  answers you first and tells it after; unmuted by the button, it tells it at
+  once.
+- A typed line still works while muted: it opens a text call, and the
+  microphone stays local.
+- `CITADEL_WAKE_WORD` sets the word; `0` turns it off, leaving the button.
+  Another word than Citadel is untested.
+- The word is spotted by a small sherpa-onnx keyword model, downloaded once at
+  engine start into `{state}/models/` from the k2-fsa/sherpa-onnx releases on
+  GitHub and checked against a pinned checksum. If it cannot be had, the journal
+  says why and only the button unmutes.
 
 ## The window and the app
 
@@ -118,6 +145,8 @@ Environment variables:
 | `CITADEL_VOCABULARY` | on | `0` sends no chat, machine or role names to bias transcription |
 | `CITADEL_TEXT_IDLE` | `120` | Seconds before an idle typed call closes |
 | `CITADEL_LOG_LEVEL` | | Log verbosity |
+| `CITADEL_LOG_DIR` | `/tmp/citadel` | Folder of `engine.log`, readable by you only, key and page token hidden |
+| `CITADEL_WAKE_WORD` | `Citadel` | The word that unmutes; `0` turns it off |
 
 Model, voice and adapter can also be changed from the page. A voice change
 applies at once; a model change during a call applies from the next call.
@@ -138,6 +167,14 @@ the voice is given only the owner's standing orders and the live chat list, and
 past calls stay reachable through `recall`. With `CITADEL_WAKE_HISTORY=1` the
 old behaviour returns: the starting memory (the "wake") carries storylines, and
 when the model's window slides, a fresh wake is given again.
+
+Each tab also keeps its own memory: goals, decisions, findings, done, waiting
+and the next step. The voice writes it as you speak, and when a call's context
+reaches 70% of the model's window (`CITADEL_COMPACT_AT` overrides, in tokens) a
+cheap text model updates it from the conversation and the session starts afresh
+from it; the same update runs before a tab whose session cannot be resumed
+starts again. It is kept in `{state}/memory/`, and a tab's next fresh call starts
+with it.
 
 A storyline's gist is the voice's own words right after it read that chat. No
 other model writes summaries. `recall` searches the journal of earlier calls.
@@ -188,6 +225,10 @@ settings. The tests ship a fake adapter as an example.
 ## Develop
 
 - Python tests: `uv run pytest -q`
+- The voice's exam: `uv run python tests/exam.py [WORDS]` types his kinds of
+  sentence to the real model and judges the tools it runs. It spends about
+  150,000 tokens on the key, so pytest does not run it: run it after a change to
+  `citadel/voice.md`, `citadel/voice_tools.md`, a tool or an adapter.
 - Page: `cd page && bun test && bun run build`
 - `page/?fixture=1` shows an invented demo call built by `uv run python
   page/fixtures/make.py`.
