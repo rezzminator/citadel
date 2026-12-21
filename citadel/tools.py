@@ -260,7 +260,7 @@ TOOLS = [
     ),
     Tool(
         "chat_send",
-        "Sends a prompt into a chat at once, in the owner's words. With tell_me true you will hear that chat's next answer when it arrives.",
+        "Sends a prompt into a chat at once: a complete instruction that stands alone for a reader who heard nothing of this call. With tell_me true you will hear that chat's next answer when it arrives.",
         _schema(
             {"chat": _CHAT, "prompt": {"type": "string"}, "tell_me": {"type": "boolean"}},
             ("chat", "prompt"),
