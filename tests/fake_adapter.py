@@ -132,6 +132,7 @@ class Fake(Adapter):
     answer: dict[str, Any] = {"add": [], "edit": [], "remove": [], "next": ""}  # what `text` answers; a test sets it
     texts: list[tuple[str, str, dict]] = []  # every text call: (system, user, schema)
     resumes: list[tuple[str, str | None]] = []  # every session swap: (instruction, handle)
+    seeds = True  # False: a resumed session takes no input until the test sets its `seeded`
 
     def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any, on_expired: Any, handle: str | None = None) -> Any:
         service = Service(voice=voice, on_state=on_state, on_expired=on_expired, handle=handle)
@@ -149,7 +150,11 @@ class Fake(Adapter):
     async def resume(self, service: Any, instruction: str, handle: str | None) -> None:
         service.resting = False
         self.resumes.append((instruction, handle))
-        service.seeded.set()
+        if handle == GONE:
+            service.seeded.clear()
+            service._on_expired()
+        elif self.seeds:
+            service.seeded.set()
 
     async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:
         if model:

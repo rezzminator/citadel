@@ -24,6 +24,7 @@ export class Signal {
     this.on = { user: false, voice: false };
     this.raw = new Uint8Array(128);
     this.clock = 0;
+    this.hush = false; // muted: his side stays dark, whatever the microphone hears (the engine listens only for the word)
   }
 
   // True when this side is drawn from real audio.
@@ -62,6 +63,12 @@ export class Signal {
       const out = this[who];
       const tap = this.taps[who];
       let sum = 0;
+      if (who === 'user' && this.hush) {
+        out.fill(0);
+        this.userLevel = 0;
+        this.energy.user = 0;
+        continue;
+      }
       if (tap) {
         tap.analyser.getByteFrequencyData(this.raw);
         for (let b = 0; b < BANDS; b += 1) {

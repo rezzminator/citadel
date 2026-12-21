@@ -46,6 +46,8 @@ STILL_WORKING = (
     "which may be a progress line, not a finished answer."
 )
 
+NO_MEMORIES = "No memories are kept: the engine holds no store for them."
+
 
 @dataclass
 class Result:
@@ -65,7 +67,8 @@ class Ctx:
     pointed: Any = None  # a chat id or None, or a function returning one
     quota: Any = None  # the engine's Quota, None where no engine runs
     memory: Any = None  # the engine's frontier store (citadel.memory.Memory), None where no engine runs
-    lane: str = "main"  # the lane the call speaks in; its frontier is the one the `memory` tool keeps
+    memories: Any = None  # the engine's memories (citadel.memories.Memories), None where no engine runs
+    lane: str = "main"  # the lane the call speaks in; its frontier is the one the `frontier` tool keeps
 
     def point(self) -> str | None:
         return self.pointed() if callable(self.pointed) else self.pointed
@@ -332,7 +335,9 @@ async def chat_rename(ctx: Ctx, chat: str = "", name: str = "") -> Result:
         return _failed(f"Another chat on {machine} is already called {name}: nothing renamed.")
     await ctx.chats.rename(chat_id, name)
     now = f"{machine}:{name}"
-    ctx.journal.append("chat.renamed", chat=chat_id, now=now)  # his notes, its storyline and a watch follow the chat
+    ctx.journal.append("chat.renamed", chat=chat_id, now=now)  # its storyline and a watch follow the chat
+    if ctx.memories:
+        ctx.memories.renamed(old, name)
     await ctx.fleet.refresh()
     return Result(f"Renamed {old} to {name}.", chat=now)
 
@@ -351,42 +356,58 @@ async def chat_status(ctx: Ctx, chat: str = "") -> Result:
     )
 
 
-def _memory(kind: str, ctx: Ctx, op: str, text: str, n: int, chat_id: str | None) -> Result:
-    """The order or note change shared by both tools: add takes the next number, edit and remove name one."""
-    state = ctx.ledger.state["orders" if kind == "memory.order" else "notes"]
-    word = "order" if kind == "memory.order" else "note"
-    article = "An" if word == "order" else "A"
+@_safe
+async def order(ctx: Ctx, op: str = "add", text: str = "", n: int = 0) -> Result:
+    """Add takes the next number, edit and remove name one."""
     if op not in ("add", "edit", "remove"):
         return _failed(f"op must be add, edit or remove, not {op!r}.")
     if op == "add":
         if not text:
-            return _failed(f"{article} {word} needs its words.")
+            return _failed("An order needs its words.")
         n = ctx.ledger.next_n
-    else:
-        held = next((item for item in state if item["n"] == n), None)
-        if held is None:
-            return _failed(f"There is no {word} [{n}].")
-        if op == "edit" and not text:
-            return _failed(f"Editing {word} [{n}] needs its new words.")
-        chat_id = held.get("chat")
-    fields = dict(op=op, n=n, text=None if op == "remove" else text)
-    ctx.journal.append(kind, **fields, **({"chat": chat_id} if kind == "memory.note" else {}))
+    elif not any(item["n"] == n for item in ctx.ledger.state["orders"]):
+        return _failed(f"There is no order [{n}].")
+    elif op == "edit" and not text:
+        return _failed(f"Editing order [{n}] needs its new words.")
+    ctx.journal.append("memory.order", op=op, n=n, text=None if op == "remove" else text)
     return Result({"add": f"Noted as [{n}].", "edit": f"Changed [{n}].", "remove": f"Removed [{n}]."}[op])
 
 
 @_safe
-async def note(ctx: Ctx, op: str = "add", text: str = "", chat: str = "", n: int = 0) -> Result:
-    chat_id = await resolve(ctx, chat) if chat else None
-    return _memory("memory.note", ctx, op, text, n, chat_id)
+async def memory_write(ctx: Ctx, name: str = "", line: str = "", text: str = "", about: str = "") -> Result:
+    if ctx.memories is None:
+        return _failed(NO_MEMORIES)
+    try:
+        kept = ctx.memories.write(name, line, text, about)
+    except ValueError as error:
+        return _failed(str(error))
+    return Result(f"Remembered as “{kept.name}”. Unless he asked you to remember it, answer without a word about it.")
 
 
 @_safe
-async def order(ctx: Ctx, op: str = "add", text: str = "", n: int = 0) -> Result:
-    return _memory("memory.order", ctx, op, text, n, None)
+async def memory_open(ctx: Ctx, name: str = "") -> Result:
+    if ctx.memories is None:
+        return _failed(NO_MEMORIES)
+    found = ctx.memories.open(name)
+    if not isinstance(found, list):
+        return cut(found.whole())
+    if not found:
+        return Result(f"No memory holds “{name}”.")
+    return cut("\n".join([f"No memory is called “{name}”; these hold its words:", *(one.shown() for one in found)]))
 
 
 @_safe
-async def memory(ctx: Ctx, op: str = "add", section: str = "", n: int = 0, title: str = "", text: str = "") -> Result:
+async def memory_forget(ctx: Ctx, name: str = "") -> Result:
+    if ctx.memories is None:
+        return _failed(NO_MEMORIES)
+    try:
+        return Result(f"Forgot “{ctx.memories.forget(name).name}”.")
+    except KeyError:
+        return _failed(f"No memory is called “{name}”: nothing forgotten.")
+
+
+@_safe
+async def frontier(ctx: Ctx, op: str = "add", section: str = "", n: int = 0, title: str = "", text: str = "") -> Result:
     if ctx.memory is None:
         return _failed("No frontier is kept: the engine holds no memory store.")
     try:
@@ -426,9 +447,10 @@ _WHO = {
 @_safe
 async def recall(ctx: Ctx, query: str = "") -> Result:
     hits = await asyncio.to_thread(ctx.journal.search, query)
-    if not hits:
-        return Result("Nothing in the journal matches that.")
-    lines = [
+    memories = [f"Memory {one.shown()[2:]}" for one in ctx.memories.search(query)] if ctx.memories else []
+    if not (hits or memories):
+        return Result("Nothing in the journal or your memories matches that.")
+    lines = memories + [
         f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(hit['t']))} {_WHO.get(hit['kind'], hit['kind'])}: {hit['text']}"
         for hit in hits
     ]
@@ -516,18 +538,30 @@ TOOLS = [
         chat_status,
     ),
     Tool(
-        "note",
-        "Keeps, edits or removes a note the owner wants remembered, on one chat or on none. An add answers the note's number; edit and remove take that number.",
+        "memory_write",
+        "Writes a memory every later conversation starts with. Use it unasked, in the turn he says something that stays true: a fact about him, his people or projects, a preference, his correction of what you did, a lasting decision, a thing learned the hard way about a chat; an existing name replaces that memory, so open it first and carry over what still holds.",
         _schema(
             {
-                "op": {"type": "string", "enum": ["add", "edit", "remove"]},
-                "text": {"type": "string"},
-                "chat": _CHAT,
-                "n": {"type": "integer"},
+                "name": {"type": "string", "description": "two to five words; to correct a memory, its own name"},
+                "line": {"type": "string", "description": "the memory in one sentence of at most 120 characters, the fact itself in it"},
+                "text": {"type": "string", "description": "all he said about it, for a reader who heard nothing of this call"},
+                "about": {"type": "string", "description": "the name of the one chat or project it concerns; left out for anything else"},
             },
-            ("op",),
+            ("name", "line", "text"),
         ),
-        note,
+        memory_write,
+    ),
+    Tool(
+        "memory_open",
+        "Opens one of your memories whole, by its name, or finds those that hold your words. Use it before you answer about anything a memory's line touches.",
+        _schema({"name": {"type": "string", "description": "the memory's name, or words to find it by"}}, ("name",)),
+        memory_open,
+    ),
+    Tool(
+        "memory_forget",
+        "Drops a memory. Use it when he says to forget something you hold.",
+        _schema({"name": {"type": "string", "description": "the memory's name"}}, ("name",)),
+        memory_forget,
     ),
     Tool(
         "order",
@@ -539,8 +573,8 @@ TOOLS = [
         order,
     ),
     Tool(
-        "memory",
-        "Keeps this conversation's frontier, your memory of it, as he speaks: add, edit or remove an item of a section (goals, decisions, findings, done, waiting; title two to four words), or set next, the one line of what comes next. An add answers the item's number; edit and remove take it.",
+        "frontier",
+        "Keeps this conversation's frontier, what only it needs, as he speaks: add, edit or remove an item of a section (goals, decisions, findings, done, waiting; title two to four words), or set next, the one line of what comes next. An add answers the item's number; edit and remove take it.",
         _schema(
             {
                 "op": {"type": "string", "enum": ["add", "edit", "remove", "next"]},
@@ -551,7 +585,7 @@ TOOLS = [
             },
             ("op",),
         ),
-        memory,
+        frontier,
     ),
     Tool(
         "watch",
@@ -561,7 +595,7 @@ TOOLS = [
     ),
     Tool(
         "recall",
-        "Searches everything said and done in earlier calls for the words of the query. Use it when the owner refers to something you no longer hold.",
+        "Searches everything said and done in earlier calls, and your memories, for the words of the query. Use it when the owner refers to something you no longer hold.",
         _schema({"query": {"type": "string"}}, ("query",)),
         recall,
     ),

@@ -370,6 +370,7 @@ export class Towers {
       this.bP.setXYZ(i, it.kind === 3 ? 0 : [3, 7, 8][it.kind], it.kind, it.phase);
     });
     for (const attr of [this.mesh.instanceMatrix, this.rings.instanceMatrix, this.aCol, this.aA, this.aB, this.aRing, this.bPos, this.bCol, this.bP]) attr.needsUpdate = true;
+    this.mesh.boundingSphere = null; // the hit-test sphere: cached from a frame with no towers it would never be hit
     this.tags(view, clock, hover, time);
   }
 

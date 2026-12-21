@@ -26,7 +26,7 @@ SENT_KEPT, ANSWERED_KEPT, TURNS_KEPT = 20, 10, 12
 FLEET_GIST = 140
 TOLD = "[citadel] "  # voice.md: a message starting so comes from the command center, not from him
 SENT_SHOWN = 300
-_NOTES_SKIPPED = {"voice.words"}  # saved when the turn ends instead: a word at a time would rewrite the file per word (a non-final user.words too)
+_SAVE_SKIPPED = {"voice.words"}  # saved when the turn ends instead: a word at a time would rewrite the file per word (a non-final user.words too)
 
 
 def history_on() -> bool:
@@ -59,7 +59,6 @@ def _empty() -> dict[str, Any]:
         "seq": 0,
         "next_n": 1,
         "orders": [],
-        "notes": [],
         "storylines": {},
         "watches": [],
         "last_turns": [],
@@ -94,7 +93,7 @@ class Ledger:
 
     @property
     def next_n(self) -> int:
-        """The number the next order or note takes."""
+        """The number the next order takes."""
         return self.state["next_n"]
 
     def watched(self, chat: str) -> bool:
@@ -109,8 +108,8 @@ class Ledger:
 
     def _apply(self, event: dict[str, Any]) -> None:
         state, kind, t = self.state, event["kind"], event.get("t", 0.0)
-        if kind in ("memory.order", "memory.note"):
-            self._item(state["orders" if kind == "memory.order" else "notes"], event, kind == "memory.note")
+        if kind == "memory.order":
+            self._item(state["orders"], event)
         elif kind == "memory.gist":
             story = state["storylines"].setdefault(event["chat"], _story())
             story["gist"] = {"t": t, "call": event["call"], "text": event["text"], "shared": event["shared"]}
@@ -143,7 +142,7 @@ class Ledger:
             old, now = event["chat"], event["now"]
             if old in state["storylines"]:
                 state["storylines"][now] = state["storylines"].pop(old)
-            for item in (*state["notes"], *state["watches"]):
+            for item in state["watches"]:
                 if item["chat"] == old:
                     item["chat"] = now
             self._reads = [now if chat == old else chat for chat in self._reads]
@@ -168,13 +167,10 @@ class Ledger:
         elif kind == "fleet.snapshot":
             self._faults = {f["machine"]: f["error"] for f in event["failures"]}
 
-    def _item(self, items: list[dict[str, Any]], event: dict[str, Any], is_note: bool) -> None:
+    def _item(self, items: list[dict[str, Any]], event: dict[str, Any]) -> None:
         n, op = event["n"], event["op"]
         if op == "add":
-            item = {"n": n, "t": event.get("t", 0.0)}
-            if is_note:
-                item["chat"] = event["chat"]
-            items.append({**item, "text": event["text"]})
+            items.append({"n": n, "t": event.get("t", 0.0), "text": event["text"]})
             self.state["next_n"] = max(self.state["next_n"], n + 1)
         elif op == "edit":
             for item in items:
@@ -194,7 +190,7 @@ class Ledger:
         kind = event["kind"]
         with self._lock:
             self.apply(event)
-            if kind not in _NOTES_SKIPPED and not (kind == "user.words" and not event["final"]):
+            if kind not in _SAVE_SKIPPED and not (kind == "user.words" and not event["final"]):
                 self._save()
             follow: list[tuple[str, dict[str, Any]]] = []
             if kind == "voice.speaking" and not event["on"]:
@@ -270,7 +266,7 @@ class Ledger:
         """The text the voice starts from; each section is cut from the bottom up to fit the budget. Without
         `history` it holds no past call: no storylines, no closing turns, nothing the voice said before;
         `closing` adds back only the last call's closing turns, so a call after a restart carries on that conversation.
-        `frontier` is the lane's memory as lines, set after the standing orders; `turns` replaces the closing turns with a lane's own."""
+        `frontier` is the memories' lines and the lane's own, set after the standing orders; `turns` replaces the closing turns with a lane's own."""
         now = time.time() if now is None else now
         with self._lock:
             state = copy.deepcopy(self.state)
@@ -305,13 +301,11 @@ class Ledger:
         def latest(chat: str, story: dict[str, Any]) -> float:
             stamps = [story["gist"]["t"]] if story["gist"] else []
             stamps += [e["t"] for e in story["sent"][-1:] + story["answered"][-1:]]
-            stamps += [n["t"] for n in state["notes"] if n["chat"] == chat]
             return max(stamps, default=0.0)
 
         found = []
         for chat, story in state["storylines"].items():
-            notes = [f"[{n['n']}] {n['text']}" for n in state["notes"] if n["chat"] == chat]
-            parts = ["notes " + ", ".join(notes)] if notes else []
+            parts = []
             if story["sent"]:
                 parts.append(f'you sent {_clock(story["sent"][-1]["t"])}: "{_short(story["sent"][-1]["text"], SENT_SHOWN)}"')
             if story["answered"]:

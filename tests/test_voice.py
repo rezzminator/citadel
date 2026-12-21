@@ -250,7 +250,7 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
 
         journal = Journal(tmp_path)
         engine = SimpleNamespace(
-            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None, quota=None, memory=None
+            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None, quota=None, memory=None, memories=None
         )
         call = Call(engine, "audio")
 
@@ -364,7 +364,7 @@ def test_the_vocabulary_is_cut_at_a_hundred_terms_and_off_when_the_env_says_zero
     assert _call(adapter_fake, many, Journal(tmp_path))._vocabulary() == []
 
 
-ALL = {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "note", "order", "memory", "watch", "recall", "limit"}
+ALL = {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "memory_write", "memory_open", "memory_forget", "order", "frontier", "watch", "recall", "limit"}
 
 
 @pytest.mark.parametrize(
@@ -407,7 +407,7 @@ def test_a_deed_that_ends_after_he_left_its_lane_waits_in_that_lane(tmp_path, ad
         fleet = SimpleNamespace(rows=lambda: {born["id"]: born})
         lanes = SimpleNamespace(wait=lambda lane, text: held.append((lane, text)))
         engine = SimpleNamespace(
-            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path), chats=Chats(), fleet=fleet, ledger=None, pointed=None, quota=None, memory=None, lanes=lanes
+            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path), chats=Chats(), fleet=fleet, ledger=None, pointed=None, quota=None, memory=None, memories=None, lanes=lanes
         )
         call = Call(engine, "audio")
         got = []
