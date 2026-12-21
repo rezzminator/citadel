@@ -3,7 +3,26 @@
 
 import { h, clock, span, count, parts } from './dom.js';
 
-const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', memory_write: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅' };
+const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', chat_rename: '✐', memory_write: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅', mute: '⊘' };
+
+// System lines: quiet, and folded into one when two or more follow each other.
+export const quiet = (it) => it.kind === 'call' || it.kind === 'anchor' || it.kind === 'compact' || it.kind === 'remembered' || (it.kind === 'session' && it.state !== 'lost') || (it.kind === 'fault' && !it.error);
+
+// The chronicle's lines as the page shows them: each id alone, or a run of quiet lines folded together.
+export function groupLines(lines) {
+  const out = [];
+  let run = null;
+  for (const it of lines) {
+    if (quiet(it) && run && quiet(run.last)) run.ids.push(it.id);
+    else out.push((run = { ids: [it.id] }).ids);
+    run.last = it;
+  }
+  return out;
+}
+
+// A time is shown when two minutes or more passed since the last one shown (every line carries its time on hover).
+export const STAMP_S = 120;
+export const stamp = (last, t) => last == null || t - last >= STAMP_S;
 
 // What a deed is, in words: [while it runs, once it is done].
 function phrase(deed, name) {
@@ -41,6 +60,10 @@ function phrase(deed, name) {
       return a.on === false ? [['letting go of ', who], ['stopped watching ', who]] : [['watching ', who], ['watching ', who, ' for its next answer']];
     case 'stop_talking':
       return [['going silent'], ['silent until you speak']];
+    case 'chat_rename':
+      return [['renaming ', who], ['renamed ', who, ' to ', h('b', {}, a.name ?? '…')]];
+    case 'mute':
+      return [['muting itself'], ['muted itself']];
     case 'tool_search':
       return [[`looking for a tool: “${a.words ?? ''}”`], [`looked for a tool: “${a.words ?? ''}”`]];
     case 'recall':
@@ -50,17 +73,27 @@ function phrase(deed, name) {
   }
 }
 
+// A quiet line carries the few words its fold shows when it is the newest of the run.
+const quietly = (el, say) => {
+  el.dataset.say = say;
+  return el;
+};
+
 const block = (title, text) => h('section', {}, h('h4', {}, title), h('pre', {}, text));
 
 export class Chronicle {
+  // `root` holds #lines and #newer. `lane`: the lane whose conversation it shows (a reset line of another lane stays out).
   constructor(root, { onChat }) {
     this.root = root;
     this.list = root.querySelector('#lines');
     this.newer = root.querySelector('#newer');
     this.onChat = onChat;
+    this.lane = null;
     this.els = new Map();
     this.done = 0;
     this.stick = true;
+    this.tail = null; // the last thing appended: {el, quiet, fold}
+    this.stampAt = null; // when the last time shown was
     this.list.addEventListener('scroll', () => {
       this.stick = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 90;
       if (this.stick) this.newer.hidden = true;
@@ -78,26 +111,37 @@ export class Chronicle {
     }
   }
 
+  clear() {
+    this.list.replaceChildren();
+    this.tail = null;
+    this.stampAt = null;
+  }
+
   handle(ev, state, live) {
     if (ev.kind === 'reset') {
-      this.list.replaceChildren();
+      this.clear();
       this.els.clear();
       this.done = 0;
-      if (state.lines.length === 0) this.list.append(h('div', { class: 'line empty' }, 'No call in this tab yet. Speak once it opens (Unmute first when muted), or type below.'));
     }
     const touched = { 'user.words': 'u', 'user.typed': 'u', 'voice.words': 'v', interrupt: 'v', 'memory.gist': 'v' }[ev.kind];
     if (touched) this.patch(state.byId.get(`${touched}:${ev.call}:${ev.turn}`), live);
     if (ev.kind === 'deed.end') this.patch(state.byId.get(`d:${ev.call}:${ev.deed}`), live);
     if (ev.kind === 'call.end') for (const el of this.list.querySelectorAll('.deed.run')) el.classList.replace('run', 'bad');
-    if (this.done < state.lines.length && this.done === 0) this.list.querySelector('.empty')?.remove();
     for (; this.done < state.lines.length; this.done += 1) {
       const it = state.lines[this.done];
       if (this.els.has(it.id)) continue;
+      // the lane started over: its older lines go; another lane's start-over is not this conversation's
+      if (it.kind === 'reset') {
+        if (it.lane && this.lane && it.lane !== this.lane) continue;
+        this.clear();
+      }
       const el = this.make(it);
       if (live) el.classList.add('fresh');
       this.els.set(it.id, el);
-      this.list.append(el);
+      this.add(it, el);
     }
+    if (!this.list.querySelector('.line:not(.empty)') && !this.list.querySelector('.empty')) this.list.append(h('div', { class: 'line empty' }, 'Nothing said in this conversation yet. Speak once the call opens (Unmute first when muted), or type below.'));
+    else if (this.list.querySelector('.line:not(.empty)')) this.list.querySelector('.empty')?.remove();
     this.now?.classList.remove('now');
     const last = [...state.lines].reverse().find((l) => l.kind === 'user' || l.kind === 'voice');
     this.now = last ? this.els.get(last.id) : null;
@@ -105,16 +149,47 @@ export class Chronicle {
     this.bottom(ev.kind === 'reset');
   }
 
+  // Appends a line; quiet lines that follow each other fold into one, opened by a click.
+  add(it, el) {
+    const q = quiet(it);
+    const tail = this.tail;
+    if (q && tail?.quiet && tail.el.isConnected) {
+      if (!tail.fold) {
+        const inside = h('div', { class: 'inside' });
+        const label = h('span', {});
+        const fold = h('div', { class: 'line fold' }, h('button', { class: 'head', 'aria-expanded': 'false', onclick: (e) => e.currentTarget.setAttribute('aria-expanded', String(fold.classList.toggle('open'))) }, h('i', {}, '⋯'), label, h('em', {})), inside);
+        tail.el.replaceWith(fold);
+        inside.append(tail.el);
+        tail.fold = { el: fold, inside, label, n: 1 };
+      }
+      const f = tail.fold;
+      f.inside.append(el);
+      f.n += 1;
+      f.label.textContent = `${f.n} system notes`;
+      f.el.querySelector('em').textContent = el.dataset.say ?? '';
+      return;
+    }
+    this.list.append(el);
+    this.tail = { el, quiet: q, fold: null };
+  }
+
+  // The time a line shows: always on hover, on the line only when two minutes passed since the last shown.
+  at(t) {
+    const show = stamp(this.stampAt, t);
+    if (show) this.stampAt = t;
+    return h('time', { title: clock(t), class: show ? '' : 'hush' }, clock(t).slice(0, 5));
+  }
+
   name(chat) {
     return chat ? h('b', { class: 'chat', onclick: (e) => (e.stopPropagation(), this.onChat(chat)) }, parts(chat)[1]) : null;
   }
 
   make(it) {
-    const at = h('time', {}, clock(it.t));
+    const at = this.at(it.t);
     switch (it.kind) {
       case 'user':
       case 'voice': {
-        const el = h('div', { class: `line said ${it.kind}` }, h('header', {}, h('i', {}, it.kind === 'user' ? (it.typed ? 'you, typed' : 'you') : 'power agent'), at, h('span', { class: 'lag' })), h('p', {}));
+        const el = h('div', { class: `line said ${it.kind}`, title: clock(it.t) }, h('header', {}, h('i', {}, it.kind === 'user' ? (it.typed ? 'You, typed' : 'You') : 'Power agent'), at, h('span', { class: 'lag' })), h('p', {}));
         el.text = '';
         this.words(el, it, false);
         return el;
@@ -133,23 +208,25 @@ export class Chronicle {
       case 'error':
         return h('div', { class: 'line error' }, h('header', {}, h('i', {}, '!'), `failed: ${it.where}`, at), h('p', {}, it.text));
       case 'fault':
-        return h('div', { class: `line small${it.error ? ' bad' : ''}` }, it.error ? `${it.machine} could not be listed: ${it.error}` : `${it.machine} answers again`, at);
+        return quietly(h('div', { class: `line small${it.error ? ' bad' : ''}` }, it.error ? `${it.machine} could not be listed: ${it.error}` : `${it.machine} answers again`, at), `${it.machine} answers again`);
       case 'order': {
         const did = { add: 'standing order', edit: 'order changed', remove: 'order dropped' }[it.op];
         return h('div', { class: 'line memory' }, h('header', {}, h('i', {}, '§'), `${did} [${it.n}]`, at), it.text ? h('p', {}, it.text) : null);
       }
       case 'remembered':
-        return h('div', { class: 'line remembered' }, it.text, at);
+        return quietly(h('div', { class: 'line small remembered' }, it.text, at), it.text);
       case 'compact':
-        return h('div', { class: 'line small compact' }, `memory compacted · ${it.window == null ? '—' : count(it.window)} tokens → ${count(it.chars)} characters · +${it.add} ✎${it.edit} −${it.remove}`, at);
+        return quietly(h('div', { class: 'line small compact' }, `memory compacted · ${it.window == null ? '—' : count(it.window)} tokens → ${count(it.chars)} characters · +${it.add} ✎${it.edit} −${it.remove}`, at), 'memory compacted');
       case 'anchor': {
         const why = { start: 'the voice is given its starting memory', window: 'the oldest turns dropped out of the voice’s window, so its memory was given to it again', manual: 'memory given to the voice again, on request' }[it.reason];
-        return h('div', { class: 'line small anchor' }, `${why} · ${count(it.chars)} characters`, at);
+        return quietly(h('div', { class: 'line small anchor' }, `${why} · ${count(it.chars)} characters`, at), it.reason === 'start' ? 'memory given' : 'memory given again');
       }
       case 'session':
-        return h('div', { class: `line small${it.state === 'lost' ? ' bad' : ''}` }, `session ${it.state}${it.detail ? `: ${it.detail}` : ''}`, at);
+        return quietly(h('div', { class: `line small${it.state === 'lost' ? ' bad' : ''}` }, `session ${it.state}${it.detail ? `: ${it.detail}` : ''}`, at), `session ${it.state}`);
       case 'call':
-        return h('div', { class: 'line rule' }, it.on ? `call opened · ${it.mode} · ${String(it.model).replace('models/', '')} · ${it.voice}` : `call closed · ${it.reason}`, at);
+        return quietly(h('div', { class: 'line rule' }, it.on ? `call opened · ${it.mode} · ${String(it.model).replace('models/', '')} · ${it.voice}` : `call closed · ${it.reason}`, at), it.on ? 'call opened' : `call closed · ${it.reason}`);
+      case 'reset':
+        return h('div', { class: 'line rule restart' }, 'conversation started over', at);
       default:
         return h('div', { class: 'line small' }, it.kind);
     }
