@@ -1,0 +1,277 @@
+import asyncio
+import time
+
+import pytest
+
+from citadel import tools
+from citadel.chats import ChatError, Unconfirmed
+from citadel.journal import Journal
+from citadel.ledger import Ledger
+from citadel.tools import TOOLS, Ctx
+
+T0 = 1766300000.0
+BY_NAME = {tool.name: tool for tool in TOOLS}
+
+
+class FakeChats:
+    def __init__(self):
+        self.sent = []
+        self.answer = "The export is split by month."
+        self.entries = [
+            {"role": "user", "text": "split it", "timestamp": "t1"},
+            {"role": "tool", "tool": "Bash", "input": "x" * 121, "timestamp": "t2"},
+            {"role": "tool", "tool": "Read", "input": "y" * 120, "timestamp": "t2"},
+            {"role": "assistant", "text": "done", "timestamp": "t3"},
+        ]
+        self.fail = None  # a ChatError every call raises
+
+    def _check(self):
+        if self.fail:
+            raise self.fail
+
+    async def last(self, chat):
+        self._check()
+        return self.answer
+
+    async def history(self, chat, n):
+        self._check()
+        return self.entries[:n], "/p/a.jsonl"
+
+    async def send(self, chat, text):
+        self._check()
+        self.sent.append((chat, text))
+
+    async def status(self, chat):
+        self._check()
+        return {"state": "working", "model": "m1", "cwd": "~/projects/x", "idle_seconds": 3}
+
+
+class FakeFleet:
+    def __init__(self, rows):
+        self.held = {r["id"]: r for r in rows}
+        self.refreshed = 0
+
+    def rows(self):
+        return self.held
+
+    async def refresh(self):
+        self.refreshed += 1
+
+
+def row(machine, name, state="idle"):
+    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": "~/projects/x", "engine": "cc", "model": "m1",
+            "last_prompt": "Split the export.", "since": time.time() - 120, "work": None}  # fmt: skip
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    journal = Journal(tmp_path / "journal", clock=lambda: T0)
+    fleet = FakeFleet([row("machine-one", "alpha", "working"), row("machine-one", "beta"), row("machine-two", "beta")])
+    return Ctx(FakeChats(), fleet, Ledger(journal, tmp_path / "ledger.json"), journal, "c-1", None)
+
+
+def call(ctx, tool, **args):
+    return asyncio.run(BY_NAME[tool].handler(ctx, **args))
+
+
+def appended(ctx, kind):
+    return [{k: v for k, v in e.items() if k not in ("seq", "t")} for e in ctx.journal.read() if e["kind"] == kind]
+
+
+def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_arguments():
+    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_send", "chat_status", "note", "order", "watch", "recall"]
+    for tool in TOOLS:
+        assert tool.description.count(". ") <= 1 and tool.description.endswith(".")
+        assert tool.parameters["type"] == "object"
+        assert set(tool.parameters["required"]) <= set(tool.parameters["properties"])
+    assert BY_NAME["chat_send"].parameters["required"] == ["chat", "prompt"]
+
+
+CUTS = [
+    (90, "x" * 90, "x" * 90, None),  # at the cap: whole
+    (90, "x" * 91, "x" * 60 + "\n[… 1 characters cut; ask for history or a narrower read …]\n" + "x" * 30, "x" * 91),
+    (90, "a" * 40 + "b" * 100, "a" * 40 + "b" * 20 + "\n[… 50 characters cut; ask for history or a narrower read …]\n" + "b" * 30, "a" * 40 + "b" * 100),
+]
+
+
+@pytest.mark.parametrize(("cap", "text", "shown", "full"), CUTS)
+def test_a_text_over_the_read_cap_keeps_its_first_two_thirds_and_last_third_around_a_note(monkeypatch, cap, text, shown, full):
+    monkeypatch.setenv("CITADEL_READ_CAP", str(cap))
+    result = tools.cut(text, "machine-one:alpha")
+    assert (result.text, result.full, result.chat, result.ok) == (shown, full, "machine-one:alpha", True)
+
+
+def test_the_read_cap_defaults_to_6000(monkeypatch):
+    monkeypatch.delenv("CITADEL_READ_CAP", raising=False)
+    assert tools.cut("y" * 6000).full is None
+    assert tools.cut("y" * 6001).full == "y" * 6001
+
+
+@pytest.mark.parametrize(("tool", "args"), [("fleet", {}), ("chat_send", {"chat": "newborn", "prompt": "go"})])
+def test_a_listing_that_fails_is_a_failure_never_an_old_or_empty_fleet(ctx, tool, args):
+    async def refresh():
+        ctx.fleet.refreshed += 1
+        raise ChatError("pfm: no fleet")
+
+    ctx.fleet.refresh = refresh
+    result = call(ctx, tool, **args)
+    assert (result.text, result.ok, ctx.fleet.refreshed, ctx.chats.sent) == ("The chat layer failed: pfm: no fleet", False, 1, [])
+
+
+def test_fleet_lists_after_a_fresh_listing(ctx):
+    result = call(ctx, "fleet")
+    assert ctx.fleet.refreshed == 1
+    assert result.text.split("\n")[:2] == ["The fleet now (3 chats on 2 machines):", "machine-one"]
+    assert result.text.split("\n")[2] == '  alpha · working 2 min · not read yet'
+
+
+def test_chat_read_answers_with_the_last_finished_answer_and_says_when_the_chat_is_working(ctx):
+    working = call(ctx, "chat_read", chat="alpha")
+    assert (working.text, working.chat, working.ok) == (
+        "STATE: this chat is working on a new answer right now; below is its last FINISHED answer.\n\nThe export is split by month.",
+        "machine-one:alpha",
+        True,
+    )
+    ctx.fleet.held["machine-one:alpha"]["state"] = "idle"
+    assert call(ctx, "chat_read", chat="alpha").text == "The export is split by month."
+
+
+def test_chat_read_history_gives_he_and_it_lines_and_n_entries(ctx):
+    assert call(ctx, "chat_read", chat="alpha", what="history").text == "He: split it\nTool: Bash " + "x" * 120 + "…\nTool: Read " + "y" * 120 + "\nIt: done"
+    assert call(ctx, "chat_read", chat="alpha", what="history", n=1).text == "He: split it"
+    ctx.chats.entries = []
+    assert call(ctx, "chat_read", chat="alpha", what="history").text == "alpha has no messages yet."
+
+
+FAILURES = [
+    ("chat_read", {"chat": "alpha", "what": "tail"}, "what must be last or history, not 'tail'."),
+    ("chat_read", {"chat": "nobody"}, "No chat is called “nobody”."),
+    ("chat_read", {"chat": "beta"}, "More than one chat fits “beta”: machine-one:beta, machine-two:beta. Name the machine or point at one."),
+    ("chat_send", {"chat": "nobody", "prompt": "x"}, "No chat is called “nobody”."),
+    ("chat_status", {"chat": "this"}, "No chat is pointed at: say which chat you mean."),
+    ("note", {"op": "edit", "n": 5, "text": "x"}, "There is no note [5]."),
+    ("note", {"op": "add"}, "A note needs its words."),
+    ("note", {"op": "swap", "text": "x"}, "op must be add, edit or remove, not 'swap'."),
+    ("order", {"op": "remove", "n": 5}, "There is no order [5]."),
+    ("order", {"op": "add", "text": ""}, "An order needs its words."),
+    ("watch", {"chat": "nobody", "on": True}, "No chat is called “nobody”."),
+]
+
+
+@pytest.mark.parametrize(("tool", "args", "words"), FAILURES)
+def test_a_tool_that_cannot_do_its_job_answers_in_words_and_raises_nothing(ctx, tool, args, words):
+    result = call(ctx, tool, **args)
+    assert (result.text, result.ok) == (words, False)
+
+
+def test_a_failing_chat_layer_is_told_in_its_own_words_never_raised(ctx):
+    ctx.chats.fail = ChatError("timed out")
+    assert [(call(ctx, t, chat="alpha").text, call(ctx, t, chat="alpha").ok) for t in ("chat_read", "chat_status")] == [
+        ("The chat layer failed: timed out", False)
+    ] * 2
+    sent = call(ctx, "chat_send", chat="alpha", prompt="go", tell_me=True)
+    assert (sent.text, sent.ok, sent.chat) == ("NOT delivered to alpha: timed out", False, "machine-one:alpha")
+    assert appended(ctx, "watch") == []  # a send that did not go out waits for no answer
+    ctx.chats.fail = Unconfirmed("no acknowledgement")
+    sent = call(ctx, "chat_send", chat="alpha", prompt="go", tell_me=True)
+    assert (sent.text, sent.ok) == ("Sent to alpha, but its arrival is unconfirmed: read the chat before sending again. (no acknowledgement)", False)
+    assert [(w["chat"], w["on"]) for w in appended(ctx, "watch")] == [("machine-one:alpha", True)]  # it may have gone in
+
+
+def test_an_unforeseen_failure_still_comes_back_as_a_result(ctx, monkeypatch):
+    def broken(*args):
+        raise KeyError("boom")
+
+    monkeypatch.setattr(tools.chat_door, "resolve", broken)
+    result = call(ctx, "chat_read", chat="alpha")
+    assert (result.text, result.ok) == ("chat_read failed: KeyError: 'boom'", False)
+
+
+def test_chat_send_goes_in_at_once_and_with_tell_me_asks_to_hear_the_answer(ctx):
+    plain = call(ctx, "chat_send", chat="machine-two:beta", prompt="Pick a date format.")
+    assert (plain.text, plain.chat, plain.ok) == ("Sent to beta.", "machine-two:beta", True)
+    assert appended(ctx, "watch") == []
+    told = call(ctx, "chat_send", chat="alpha", prompt="Go on.", tell_me=True)
+    assert told.text == "Sent to alpha."
+    assert ctx.chats.sent == [("machine-two:beta", "Pick a date format."), ("machine-one:alpha", "Go on.")]
+    assert appended(ctx, "watch") == [{"kind": "watch", "chat": "machine-one:alpha", "on": True, "by": "voice"}]
+
+
+def test_chat_status_gives_state_how_long_model_folder_and_last_prompt(ctx):
+    result = call(ctx, "chat_status", chat="alpha")
+    assert result.text == 'alpha is working for 2 min. Model: m1. Folder: ~/projects/x. Last prompt: "Split the export."'
+
+
+def test_this_chat_is_the_one_pointed_at_even_through_a_function(ctx):
+    ctx.pointed = lambda: "machine-two:beta"
+    assert call(ctx, "chat_status", chat="this chat").chat == "machine-two:beta"
+    ctx.pointed = "machine-one:alpha"
+    assert call(ctx, "chat_status", chat="here").chat == "machine-one:alpha"
+
+
+def test_notes_are_added_numbered_edited_and_removed(ctx):
+    assert call(ctx, "note", op="add", text="Split by month.", chat="alpha").text == "Noted as [1]."
+    assert call(ctx, "note", op="add", text="Ask about dates.").text == "Noted as [2]."
+    assert call(ctx, "note", op="edit", n=1, text="Split by week.").text == "Changed [1]."
+    assert call(ctx, "note", op="remove", n=2).text == "Removed [2]."
+    assert appended(ctx, "memory.note") == [
+        {"kind": "memory.note", "op": "add", "n": 1, "chat": "machine-one:alpha", "text": "Split by month."},
+        {"kind": "memory.note", "op": "add", "n": 2, "chat": None, "text": "Ask about dates."},
+        {"kind": "memory.note", "op": "edit", "n": 1, "chat": "machine-one:alpha", "text": "Split by week."},
+        {"kind": "memory.note", "op": "remove", "n": 2, "chat": None, "text": None},
+    ]
+
+
+def test_orders_share_the_numbers_of_notes(ctx):
+    call(ctx, "note", op="add", text="a note")
+    assert call(ctx, "order", op="add", text="Be brief.").text == "Noted as [2]."
+    assert call(ctx, "order", op="edit", n=2, text="Be very brief.").text == "Changed [2]."
+    assert appended(ctx, "memory.order") == [
+        {"kind": "memory.order", "op": "add", "n": 2, "text": "Be brief."},
+        {"kind": "memory.order", "op": "edit", "n": 2, "text": "Be very brief."},
+    ]
+    assert call(ctx, "order", op="remove", n=2).text == "Removed [2]."
+    assert ctx.ledger.state["orders"] == []
+
+
+def test_watch_starts_and_stops_waiting_for_an_answer(ctx):
+    assert call(ctx, "watch", chat="alpha", on=True).text == "I will tell you when alpha answers."
+    assert ctx.ledger.watched("machine-one:alpha")
+    assert call(ctx, "watch", chat="alpha", on=False).text == "No longer waiting on alpha."
+    assert [(e["on"], e["by"]) for e in ctx.journal.read() if e["kind"] == "watch"] == [(True, "voice"), (False, "voice")]
+
+
+def test_recall_renders_what_was_said_and_done_as_dated_lines(ctx, monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    ctx.journal.append("user.typed", call="c-1", turn=1, text="split the export by month")
+    ctx.journal.append("voice.words", call="c-1", turn=2, text="Splitting the export now.", add="x")
+    ctx.journal.append("user.typed", call="c-1", turn=3, text="what is the weather")
+    assert call(ctx, "recall", query="export month").text == (
+        "2025-12-21 06:53 He typed: split the export by month\n"
+        "2025-12-21 06:53 You said: Splitting the export now."
+    )
+    assert call(ctx, "recall", query="zebra").text == "Nothing in the journal matches that."
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_a_long_read_is_cut_and_the_whole_text_travels_with_it(ctx, monkeypatch):
+    monkeypatch.setenv("CITADEL_READ_CAP", "30")
+    ctx.chats.answer = "a" * 20 + "b" * 40
+    ctx.fleet.held["machine-one:alpha"]["state"] = "idle"
+    result = call(ctx, "chat_read", chat="alpha")
+    assert result.text == "a" * 20 + "\n[… 30 characters cut; ask for history or a narrower read …]\n" + "b" * 10
+    assert result.full == "a" * 20 + "b" * 40
+
+
+def test_a_name_no_row_carries_is_looked_for_in_one_fresh_listing(ctx):
+    born = row("machine-one", "newborn")
+
+    async def refresh():
+        ctx.fleet.refreshed += 1
+        ctx.fleet.held[born["id"]] = born
+
+    ctx.fleet.refresh = refresh
+    sent = call(ctx, "chat_send", chat="newborn", prompt="go")
+    assert (sent.text, sent.ok, ctx.fleet.refreshed) == ("Sent to newborn.", True, 1)

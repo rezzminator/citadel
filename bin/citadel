@@ -1,0 +1,4 @@
+#!/bin/sh
+# Citadel's launcher: the `citadel` command from this repository's uv project.
+repo=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+exec uv run --project "$repo" python -m citadel.cli "$@"

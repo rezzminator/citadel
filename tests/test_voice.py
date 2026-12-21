@@ -1,0 +1,283 @@
+import asyncio
+
+import pytest
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    ErrorFrame,
+    InterruptionFrame,
+    MetricsFrame,
+    TranscriptionFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
+    TTSTextFrame,
+    VADUserStartedSpeakingFrame,
+)
+from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
+
+from citadel.journal import Journal
+from citadel.tools import Result
+from citadel.voice import DOWN, QUOTA, UP, Reply, Tap, deed, finish, window_slid
+
+CALL = "c-test"
+
+
+def bare(events):
+    """Events without seq and t, which the journal stamps."""
+    return [{k: v for k, v in event.items() if k not in ("seq", "t")} for event in events]
+
+
+def heard(journal):
+    return bare(journal.read(since=0))
+
+
+def said(text):
+    return TTSTextFrame(text=text, text_type="sentence")
+
+
+def usage(prompt):
+    value = LLMTokenUsage(prompt_tokens=prompt, completion_tokens=7, total_tokens=prompt + 7, reasoning_tokens=2, input_audio_tokens=0, output_audio_tokens=30)
+    return MetricsFrame(data=[LLMUsageMetricsData(processor="llm", value=value)])
+
+
+@pytest.mark.parametrize(
+    "mode, frames, expected",
+    [
+        (
+            "text",
+            [
+                ("llm", TranscriptionFrame(text="which chats", user_id="", timestamp=""), UP),
+                ("llm", TranscriptionFrame(text="are running", user_id="", timestamp=""), UP),
+                ("llm", TranscriptionFrame(text="are running", user_id="", timestamp=""), DOWN),  # the same words on their way down: no event
+                ("llm", TTSStartedFrame(), DOWN),
+                ("llm", said("Two"), DOWN),
+                ("llm", said(" are."), DOWN),
+                ("llm", usage(900), DOWN),
+                ("llm", TTSStoppedFrame(), DOWN),
+            ],
+            [
+                {"kind": "user.words", "call": CALL, "turn": 1, "text": "which chats", "add": "which chats", "final": False},
+                {"kind": "user.words", "call": CALL, "turn": 1, "text": "which chats are running", "add": "are running", "final": False},
+                {"kind": "user.words", "call": CALL, "turn": 1, "text": "which chats are running", "add": "", "final": True},
+                {"kind": "voice.speaking", "call": CALL, "turn": 2, "on": True},
+                {"kind": "voice.words", "call": CALL, "turn": 2, "text": "Two", "add": "Two"},
+                {"kind": "voice.words", "call": CALL, "turn": 2, "text": "Two are.", "add": " are."},
+                {"kind": "usage", "call": CALL, "prompt": 900, "completion": 7, "reasoning": 2, "audio_in": 0, "audio_out": 30, "window": 900},
+                {"kind": "voice.speaking", "call": CALL, "turn": 2, "on": False},
+            ],
+        ),
+        (
+            "audio",
+            [
+                ("vad", VADUserStartedSpeakingFrame(), DOWN),
+                ("llm", InterruptionFrame(), DOWN),  # his speech starting while the voice is silent cuts nothing
+                ("llm", TTSStartedFrame(), DOWN),
+                ("out", BotStartedSpeakingFrame(), DOWN),
+                ("out", BotStartedSpeakingFrame(), UP),  # pushed both ways by the transport: one event
+                ("llm", said("Yes."), DOWN),
+                ("llm", InterruptionFrame(), DOWN),
+                ("llm", TTSStoppedFrame(), DOWN),  # the service's end of turn is not what he hears in audio
+                ("out", BotStoppedSpeakingFrame(), DOWN),
+            ],
+            [
+                {"kind": "user.speaking", "call": CALL, "on": True},
+                {"kind": "voice.speaking", "call": CALL, "turn": 1, "on": True},
+                {"kind": "voice.words", "call": CALL, "turn": 1, "text": "Yes.", "add": "Yes."},
+                {"kind": "interrupt", "call": CALL, "turn": 1},
+                {"kind": "voice.speaking", "call": CALL, "turn": 1, "on": False},
+            ],
+        ),
+    ],
+)
+def test_tap_turns_frames_into_events(tmp_path, mode, frames, expected):
+    journal = Journal(tmp_path)
+    tap = Tap(journal, CALL, mode)
+    for role, frame, direction in frames:
+        tap.frame(role, frame, direction)
+    assert heard(journal) == expected, tmp_path
+
+
+def test_tap_reports_an_error_once_and_ends_the_call_on_quota(tmp_path):
+    journal = Journal(tmp_path)
+    fatal = []
+    tap = Tap(journal, CALL, "text", on_fatal=fatal.append)
+    passing = ErrorFrame(error="the socket closed")
+    quota = ErrorFrame(error="429 RESOURCE_EXHAUSTED")
+    for frame in (passing, passing, quota, quota):  # each seen again at the next processor up
+        tap.frame("llm", frame, UP)
+    assert heard(journal) == [
+        {"kind": "error", "where": "voice", "text": "the socket closed"},
+        {"kind": "error", "where": "voice", "text": QUOTA + "429 RESOURCE_EXHAUSTED"},
+    ]
+    assert fatal == ["quota"]
+
+
+class Tool:
+    def __init__(self, handler):
+        self.name, self.handler = "chat_read", handler
+
+
+@pytest.mark.parametrize(
+    "handler, answer, end",
+    [
+        (
+            lambda ctx, **args: _result(Result("cut text", full="whole text", chat="mac:alpha")),
+            "cut text",
+            {"ok": True, "result": "cut text", "full": "whole text", "error": None},
+        ),
+        (
+            lambda ctx, **args: _result(Result("alpha could not be read", ok=False)),
+            "alpha could not be read",
+            {"ok": False, "result": "alpha could not be read", "full": None, "error": "alpha could not be read"},
+        ),
+        (
+            lambda ctx, **args: _raise(),
+            "The chat_read tool failed: pfm vanished",
+            {"ok": False, "result": "The chat_read tool failed: pfm vanished", "full": None, "error": "pfm vanished"},
+        ),
+    ],
+)
+def test_deed_wraps_a_handler_between_start_and_end(tmp_path, handler, answer, end):
+    journal = Journal(tmp_path)
+    args = {"chat": "alpha"}
+    got = asyncio.run(deed(journal, CALL, 3, Tool(handler), None, args, "mac:alpha"))
+    events = heard(journal)
+    seconds = events[1].pop("seconds")
+    assert got == answer
+    assert events == [
+        {"kind": "deed.start", "call": CALL, "deed": 3, "tool": "chat_read", "args": {"chat": "alpha"}, "chat": "mac:alpha"},
+        {"kind": "deed.end", "call": CALL, "deed": 3, "tool": "chat_read", **end},
+    ], tmp_path
+    assert isinstance(seconds, float) and 0 <= seconds < 5, seconds
+
+
+async def _result(result):
+    return result
+
+
+async def _raise():
+    raise RuntimeError("pfm vanished")
+
+
+def test_reply_ends_only_after_a_voice_turn_that_follows_the_last_deed(tmp_path):
+    async def run():
+        journal = Journal(tmp_path)
+        reply = Reply(journal, CALL, settle=0.01)
+        steps = [
+            ("voice.speaking", {"turn": 1, "on": True}, False),
+            ("voice.words", {"turn": 1, "text": "Let me look.", "add": "Let me look."}, False),
+            ("deed.start", {"deed": 1, "tool": "fleet", "args": {}, "chat": None}, False),
+            ("voice.speaking", {"turn": 1, "on": False}, False),  # spoke while the deed runs
+            ("deed.end", {"deed": 1, "tool": "fleet", "ok": True, "seconds": 0.5, "result": "r", "full": None, "error": None}, False),
+            ("voice.speaking", {"turn": 2, "on": True}, False),
+            ("voice.words", {"turn": 2, "text": "Alpha runs.", "add": "Alpha runs."}, False),
+            ("voice.speaking", {"turn": 2, "on": False}, True),
+        ]
+        seen = []
+        for kind, fields, _ in steps:
+            journal.append(kind, call=CALL, **fields)
+            seen.append(reply.done())
+        assert seen == [done for _, _, done in steps]
+        return await reply.wait(2)
+
+    assert asyncio.run(run()) == {
+        "spoken": "Let me look. Alpha runs.",
+        "deeds": [{"tool": "fleet", "chat": None, "ok": True, "seconds": 0.5}],
+        "call": CALL,
+    }
+
+
+@pytest.mark.parametrize(
+    "before, now, slid",
+    [(None, 10, False), (1000, 801, False), (1000, 800, True), (1000, 799, True), (1000, 1200, False),
+     (900, 400, True), (899, 400, False)],  # a fall from far below the trigger is a tool turn's summed passes
+)  # fmt: skip
+def test_window_slid_when_it_falls_by_a_fifth_from_near_the_trigger(before, now, slid):
+    assert window_slid(before, now, trigger=1000) is slid
+
+
+def test_finish_lets_the_work_end_when_its_waiter_is_cancelled():
+    async def scene():
+        gate, ended = asyncio.Event(), []
+
+        async def work():
+            await gate.wait()
+            ended.append("sent")
+            return "sent"
+
+        waiter = asyncio.ensure_future(finish(work()))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        gate.set()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        return list(ended), await finish(work())
+
+    assert asyncio.run(scene()) == (["sent"], "sent")
+
+
+def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_how(tmp_path):
+    """The chat a fresh listing found is the deed's chat, and a cancelled waiter still tells the outcome."""
+    from types import SimpleNamespace
+
+    from citadel import tools
+    from citadel.voice import Call
+
+    born = {"id": "machine-one:newborn", "machine": "machine-one", "name": "newborn", "state": "idle"}
+
+    class Fleet:
+        held: dict = {}
+
+        def rows(self):
+            return dict(self.held)
+
+        async def refresh(self):
+            self.held = {born["id"]: born}
+
+    async def scene():
+        gate, told = asyncio.Event(), []
+
+        class Chats:
+            async def send(self, chat, text):
+                await gate.wait()
+
+        journal = Journal(tmp_path)
+        engine = SimpleNamespace(settings={"model": "m", "voice": "v"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None)
+        call = Call(engine, "audio")
+
+        async def tell(text):
+            told.append(text)
+
+        call.tell = tell
+        answered = []
+
+        async def result_callback(text):
+            answered.append(text)
+
+        params = SimpleNamespace(arguments={"chat": "newborn", "prompt": "go"}, result_callback=result_callback)
+        waiter = asyncio.ensure_future(call._runner_of(next(t for t in tools.TOOLS if t.name == "chat_send"))(params))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        gate.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return told, answered, [e["chat"] for e in journal.read() if e["kind"] == "deed.start"]
+
+    assert asyncio.run(scene()) == (
+        ["The chat_send call his interruption cut off ran to its end: Sent to newborn."],
+        [],
+        ["machine-one:newborn"],
+    )
+
+
+def test_calls_opened_within_one_second_have_their_own_ids(monkeypatch):
+    from citadel import voice
+
+    monkeypatch.setattr(voice.time, "strftime", lambda fmt, *args: "20261221-120000")
+    monkeypatch.setattr(voice, "_ids", {})
+    assert [voice._call_id() for _ in range(3)] == ["c-20261221-120000", "c-20261221-120000-2", "c-20261221-120000-3"]

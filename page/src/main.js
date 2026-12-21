@@ -1,0 +1,205 @@
+// The page's entry: reads how it was opened, builds the parts, and runs the frame loop.
+//
+//   /#k={token}            live: the engine's events as they happen
+//   /?replay={call}#k=…    a recorded call, played back
+//   /?fixture=1            the invented call shipped with the page; needs no engine
+
+import './style.css';
+import { Store } from './store.js';
+import { Api, live, Player, lines } from './feed.js';
+import { Scene } from './scene.js';
+import { Chronicle } from './chronicle.js';
+import { Hud } from './hud.js';
+import { Sound } from './sound.js';
+import { Signal, Line } from './voice.js';
+
+const query = new URLSearchParams(location.search);
+const key = new URLSearchParams(location.hash.slice(1)).get('k') ?? sessionStorage.getItem('citadel.key');
+if (key) sessionStorage.setItem('citadel.key', key);
+const mode = query.has('fixture') ? 'fixture' : query.has('replay') ? 'replay' : 'live';
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+document.body.classList.toggle('calm', calm);
+
+const $ = (id) => document.getElementById(id);
+const store = new Store();
+const api = new Api(key);
+const sound = new Sound();
+const signal = new Signal();
+let player = null;
+let line = null;
+let scene = null;
+let held = null; // the chat whose readout is open
+
+const act = {
+  async call() {
+    const ctx = sound.wake();
+    const open = store.state.call && store.state.call.end === null;
+    if (line?.open || open) {
+      await line?.stop();
+      await send('/api/hangup');
+      return;
+    }
+    line ??= new Line(api, signal, ctx, (word, detail) => {
+      hud.line = word;
+      if (word === 'failed') hud.banner(detail);
+      else if (word === 'open') hud.banner(null);
+    });
+    hud.muted = false;
+    line.start();
+  },
+  mute() {
+    if (!line?.open) return;
+    hud.muted = !line.muted;
+    line.mute(hud.muted);
+  },
+  sound() {
+    sound.wake();
+    sound.toggle();
+  },
+  say: (text) => send('/api/say', { text }),
+  anchor: () => send('/api/anchor'),
+  watch: (chat, on) => send('/api/watch', { chat, on }),
+  async settings(change) {
+    await send('/api/settings', { model: change.model ?? null, voice: change.voice ?? null });
+    hud.settings = { ...hud.settings, ...change };
+    hud.popped = null;
+    hud.pop('voice');
+  },
+  // Holds a chat: its readout opens, and the engine learns that "this chat" means it.
+  pick(chat) {
+    held = chat;
+    hud.select(chat, now());
+    layout();
+    if (mode === 'live') send('/api/point', { chat });
+    else store.push({ kind: 'point', chat, seq: store.state.seq, t: store.state.t });
+  },
+  // Looks at the call as it was at time `t`; null returns to now.
+  seek(t) {
+    if (player) {
+      if (t !== null) player.seek(t);
+      return;
+    }
+    if (t === null) store.seek(null);
+    else store.seek(store.events.findLast((ev) => ev.t <= t)?.seq ?? 0);
+  },
+};
+
+async function send(path, body) {
+  try {
+    await api.post(path, body);
+    return true;
+  } catch (err) {
+    hud.banner(err.message);
+    setTimeout(() => hud.banner(null), 9000);
+    return false;
+  }
+}
+
+const hud = new Hud({ store, api, mode, act });
+const chronicle = new Chronicle($('chronicle'), { onChat: (chat) => act.pick(chat) });
+try {
+  scene = new Scene($('stage'), $('tags'), { calm, onHover: () => {}, onPick: (chat) => act.pick(chat) });
+} catch (err) {
+  hud.banner(`The 3D view could not start in this browser (${err.message}). The words and controls below still work.`);
+}
+
+// The view's clock: the wall clock when live, the recording's own time otherwise.
+const now = () => (player ? player.now : store.at !== null ? store.state.t : Date.now() / 1000);
+
+store.on((ev, state, isLive) => {
+  signal.note(ev);
+  chronicle.handle(ev, state, isLive);
+  scene?.handle(ev, state, isLive);
+  if (isLive) sound.handle(ev, state, (chat) => scene?.pan(chat) ?? 0);
+  if (ev.kind === 'reset' && state.call?.end === null && !line?.open) hud.line = 'closed';
+  const touches = ev.kind === 'reset' || ev.kind === 'fleet.snapshot' || ev.kind === 'fleet.fault' || ((ev.kind === 'fleet.change' || ev.kind === 'memory.gist' || ev.kind === 'watch') && ev.chat === held);
+  if (held && touches) hud.select(held, now());
+});
+
+function layout() {
+  const w = innerWidth;
+  const h = innerHeight;
+  const tall = w / h < 0.8;
+  document.body.classList.toggle('tall', tall);
+  const top = $('top').getBoundingClientRect().bottom;
+  const chron = $('chronicle').getBoundingClientRect();
+  const foot = $('foot').getBoundingClientRect();
+  const read = $('readout').hidden ? 0 : $('readout').getBoundingClientRect().width;
+  const free = tall ? { x: 0, y: top, w, h: chron.top - top } : { x: chron.right, y: top, w: w - chron.right - read, h: foot.top - top };
+  scene?.resize(w, h, free);
+}
+addEventListener('resize', layout);
+
+addEventListener('keydown', (ev) => {
+  sound.wake();
+  const typing = ev.target instanceof HTMLInputElement;
+  if (ev.key === 'Escape') {
+    if (typing) ev.target.blur();
+    else if (hud.popped) hud.pop(null);
+    else if (held) act.pick(null);
+    return;
+  }
+  if (typing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (ev.key === '/') {
+    ev.preventDefault();
+    $('say').querySelector('input').focus();
+  } else if (ev.key === ' ' && player) {
+    ev.preventDefault();
+    player.toggle();
+  } else if (ev.key === 'm' || ev.key === 'M') act.mute();
+  else if (ev.key === 's' || ev.key === 'S') act.sound();
+  else if (ev.key === '?') hud.pop('key');
+});
+addEventListener('pointerdown', () => sound.wake(), { once: true });
+
+async function start() {
+  if (mode === 'live') {
+    if (!key) {
+      hud.banner('This page was opened without its key. Start it with the command `citadel`, which opens it with one.');
+      store.load([]);
+      return;
+    }
+    live(store, api, (word, detail) => {
+      hud.conn = { word, detail };
+      if (word === 'refused') hud.banner('The engine refused this page’s key: it was restarted since. Run `citadel` again to open a fresh page.');
+      else if (word === 'down') hud.banner('The engine is not answering. Start it with `citadel`; this page reconnects by itself.');
+      else if (word === 'live') {
+        hud.banner(null);
+        api.get('/api/state').then((s) => (hud.settings = s.settings), () => {});
+      }
+    });
+    return;
+  }
+  try {
+    const events = mode === 'fixture' ? lines(await (await fetch('./fixture.jsonl')).text()) : await api.call(query.get('replay'));
+    if (events.length === 0) throw new Error('that call holds no events');
+    player = new Player(store, events);
+    if (mode === 'replay') api.get('/api/state').then((s) => store.state.rows.size || store.load(store.events, { fleet: s.fleet }), () => {});
+    if (query.has('at')) player.seek(player.start + Number(query.get('at')));
+    else player.play();
+  } catch (err) {
+    hud.banner(`The recording could not be read: ${err.message}`);
+    store.load([]);
+  }
+}
+
+let before = performance.now();
+let painted = 0;
+function frame(at) {
+  const dt = Math.min(0.1, (at - before) / 1000);
+  before = at;
+  player?.tick(dt);
+  scene?.draw(dt, signal.read(dt), now());
+  if (at - painted > 250) {
+    painted = at;
+    hud.render(store.state, now(), signal, sound, player);
+  }
+  requestAnimationFrame(frame);
+}
+
+layout();
+start().then(() => {
+  layout();
+  requestAnimationFrame(frame);
+});
+window.citadel = { store, scene, player: () => player }; // for looking inside from the console

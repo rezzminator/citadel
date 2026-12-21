@@ -1,0 +1,17 @@
+"""Citadel: one voice that hears its owner, speaks, and works a fleet of coding-agent chats.
+
+- events.py   the event contract: every kind of event and its fields
+- journal.py  the append-only record of everything that happens; replay and recall read it
+- key.py      the API key: loaded once, redacted everywhere
+- chats.py    the chat door: the only code that runs the chat layer
+- fleet.py    the fleet watcher: listings become fleet events, a finished answer becomes chat.answered
+- ledger.py   memory: standing orders, storylines, notes, watches, and the wake a call starts from
+- tools.py    the tools the voice holds
+- voice.py    one call: the voice pipeline, and its frames turned into events
+- server.py   the local HTTP server: the page, the audio connection, the events socket
+- cli.py      the `citadel` command
+"""
+
+from importlib.metadata import version
+
+__version__ = version("citadel")

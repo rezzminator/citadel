@@ -1,0 +1,239 @@
+"""The event contract: every kind of event Citadel records, and each kind's fields.
+
+- make: the one constructor; refuses an unknown kind, a missing or extra field, a wrong type.
+- KINDS: kind -> field -> accepted types; NULL among them marks a field that may be null.
+- CHOICES: the fields that take one word of a fixed set.
+- ROW, check_row: a fleet row.
+- EXAMPLES: one filled event per kind.
+- text_of: the words an event carries, which recall searches.
+
+An event on disk is {"seq": 412, "t": 1766338801.204, "kind": "deed.start", ...the kind's fields};
+the journal assigns seq and t.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+
+class ContractError(ValueError):
+    """An event that breaks the contract."""
+
+
+NULL = type(None)
+_S, _I, _B, _N = (str,), (int,), (bool,), (int, float)
+_SN, _IN, _NN = (str, NULL), (int, NULL), (int, float, NULL)
+
+KINDS: dict[str, dict[str, tuple[type, ...]]] = {
+    "engine.start": {"version": _S, "pid": _I, "port": _I},
+    "engine.stop": {"reason": _S},
+    "call.start": {"call": _S, "mode": _S, "model": _S, "voice": _S},
+    "call.end": {"call": _S, "reason": _S},
+    "session.state": {"call": _S, "state": _S, "detail": _SN},
+    "user.speaking": {"call": _S, "on": _B},
+    "user.words": {"call": _S, "turn": _I, "text": _S, "add": _S, "final": _B},
+    "user.typed": {"call": _S, "turn": _I, "text": _S},
+    "voice.speaking": {"call": _S, "turn": _I, "on": _B},
+    "voice.words": {"call": _S, "turn": _I, "text": _S, "add": _S},
+    "voice.thought": {"call": _S, "turn": _I, "text": _S},
+    "interrupt": {"call": _S, "turn": _I},
+    "deed.start": {"call": _S, "deed": _I, "tool": _S, "args": (dict,), "chat": _SN},
+    "deed.end": {
+        "call": _S,
+        "deed": _I,
+        "tool": _S,
+        "ok": _B,
+        "seconds": _N,
+        "result": _S,
+        "full": _SN,
+        "error": _SN,
+    },
+    "usage": {
+        "call": _S,
+        "prompt": _I,
+        "completion": _I,
+        "reasoning": _IN,
+        "audio_in": _IN,
+        "audio_out": _IN,
+        "window": _I,
+    },
+    "memory.order": {"op": _S, "n": _I, "text": _SN},
+    "memory.note": {"op": _S, "n": _I, "chat": _SN, "text": _SN},
+    "memory.gist": {"chat": _S, "text": _S, "call": _S, "turn": _I, "shared": _B},
+    "memory.anchor": {"call": _S, "reason": _S, "chars": _I, "window": _IN},
+    "watch": {"chat": _S, "on": _B, "by": _S},
+    "point": {"chat": _SN},
+    "fleet.snapshot": {"chats": (list,), "failures": (list,)},
+    "fleet.change": {"chat": _S, "row": (dict, NULL), "changed": (list,)},
+    "fleet.fault": {"machine": _S, "error": _SN},
+    "chat.answered": {"chat": _S, "head": _S, "chars": _I, "seconds": _NN, "watched": _B},
+    "chat.told": {"sender": _S, "text": _S},
+    "error": {"where": _S, "text": _S},
+}
+
+_OPS = {"add", "edit", "remove"}
+CHOICES: dict[tuple[str, str], set[str]] = {
+    ("call.start", "mode"): {"audio", "text"},
+    ("session.state", "state"): {"connecting", "ready", "reconnecting", "lost"},
+    ("memory.order", "op"): _OPS,
+    ("memory.note", "op"): _OPS,
+    ("memory.anchor", "reason"): {"start", "window", "manual"},
+    ("watch", "by"): {"voice", "page", "engine"},
+}
+
+# id is always machine:name; state is the chat layer's own word; since is when this state was first
+# seen; work is the transcript's size in bytes where it can be read.
+ROW: dict[str, tuple[type, ...]] = {
+    "id": _S,
+    "machine": _S,
+    "name": _S,
+    "state": _S,
+    "dir": _SN,
+    "engine": _SN,
+    "model": _SN,
+    "last_prompt": _SN,
+    "since": _N,
+    "work": _IN,
+}
+
+_ROW = {
+    "id": "machine-two:alpha",
+    "machine": "machine-two",
+    "name": "alpha",
+    "state": "working",
+    "dir": "~/projects/x",
+    "engine": "cc",
+    "model": "some-model",
+    "last_prompt": "Split the export by month.",
+    "since": 1766338000.0,
+    "work": 48211,
+}
+
+EXAMPLES: dict[str, dict[str, Any]] = {
+    "engine.start": {"version": "0.1.0", "pid": 4242, "port": 4711},
+    "engine.stop": {"reason": "stop"},
+    "call.start": {"call": "c-1", "mode": "audio", "model": "models/some-live", "voice": "Charon"},
+    "call.end": {"call": "c-1", "reason": "hangup"},
+    "session.state": {"call": "c-1", "state": "ready", "detail": None},
+    "user.speaking": {"call": "c-1", "on": True},
+    "user.words": {"call": "c-1", "turn": 1, "text": "which chats", "add": " chats", "final": False},
+    "user.typed": {"call": "c-1", "turn": 3, "text": "read alpha"},
+    "voice.speaking": {"call": "c-1", "turn": 2, "on": True},
+    "voice.words": {"call": "c-1", "turn": 2, "text": "Two are", "add": " are"},
+    "voice.thought": {"call": "c-1", "turn": 2, "text": "He wants the list first."},
+    "interrupt": {"call": "c-1", "turn": 2},
+    "deed.start": {
+        "call": "c-1",
+        "deed": 1,
+        "tool": "chat_read",
+        "args": {"chat": "alpha", "what": "last"},
+        "chat": "mac:alpha",
+    },
+    "deed.end": {
+        "call": "c-1",
+        "deed": 1,
+        "tool": "chat_read",
+        "ok": True,
+        "seconds": 0.7,
+        "result": "The export is split by month.",
+        "full": None,
+        "error": None,
+    },
+    "usage": {
+        "call": "c-1",
+        "prompt": 5120,
+        "completion": 210,
+        "reasoning": None,
+        "audio_in": 96,
+        "audio_out": 180,
+        "window": 5120,
+    },
+    "memory.order": {"op": "add", "n": 1, "text": "Answer in one or two short sentences."},
+    "memory.note": {"op": "add", "n": 2, "chat": "mac:alpha", "text": "He wants it split by month."},
+    "memory.gist": {
+        "chat": "mac:alpha",
+        "text": "Alpha finished the export.",
+        "call": "c-1",
+        "turn": 4,
+        "shared": False,
+    },
+    "memory.anchor": {"call": "c-1", "reason": "start", "chars": 5200, "window": None},
+    "watch": {"chat": "mac:alpha", "on": True, "by": "voice"},
+    "point": {"chat": None},
+    "fleet.snapshot": {
+        "chats": [_ROW],
+        "failures": [{"machine": "machine-three", "error": "timed out"}],
+    },
+    "fleet.change": {"chat": "machine-two:alpha", "row": _ROW, "changed": ["state"]},
+    "fleet.fault": {"machine": "machine-three", "error": "timed out"},
+    "chat.answered": {
+        "chat": "mac:alpha",
+        "head": "The export is split by month.",
+        "chars": 2210,
+        "seconds": 95.0,
+        "watched": True,
+    },
+    "chat.told": {"sender": "alpha", "text": "The deploy needs your go."},
+    "error": {"where": "fleet", "text": "The chat list could not be read: timed out."},
+}
+
+
+def _fits(value: Any, types: tuple[type, ...]) -> bool:
+    if isinstance(value, bool):  # a bool is an int to Python, never to the contract
+        return bool in types
+    return isinstance(value, types)
+
+
+def _check(what: str, spec: dict[str, tuple[type, ...]], fields: dict[str, Any]) -> None:
+    missing = sorted(set(spec) - set(fields))
+    if missing:
+        raise ContractError(f"{what}: missing {missing}")
+    extra = sorted(set(fields) - set(spec))
+    if extra:
+        raise ContractError(f"{what}: not in the contract {extra}")
+    for name, types in spec.items():
+        value = fields[name]
+        if not _fits(value, types):
+            wanted = " or ".join(t.__name__ for t in types)
+            raise ContractError(f"{what}.{name}: {type(value).__name__} is not {wanted}")
+        allowed = CHOICES.get((what, name))
+        if allowed and value not in allowed:
+            raise ContractError(f"{what}.{name}: {value!r} is not one of {sorted(allowed)}")
+
+
+def check_row(row: dict[str, Any]) -> None:
+    """Raises ContractError unless `row` is a fleet row."""
+    _check("fleet row", ROW, row)
+
+
+def make(kind: str, **fields: Any) -> dict[str, Any]:
+    """The event of `kind` with `fields`, in the contract's field order; raises ContractError."""
+    spec = KINDS.get(kind)
+    if spec is None:
+        raise ContractError(f"unknown event kind {kind!r}")
+    _check(kind, spec, fields)
+    if kind == "fleet.snapshot":
+        for row in fields["chats"]:
+            check_row(row)
+    if kind == "fleet.change" and fields["row"] is not None:
+        check_row(fields["row"])
+    return {"kind": kind, **{name: fields[name] for name in spec}}
+
+
+def text_of(event: dict[str, Any]) -> str | None:
+    """The words `event` carries, or None when it carries none worth recalling."""
+    kind = event["kind"]
+    if kind == "user.words":
+        return event["text"] if event["final"] else None
+    if kind in ("user.typed", "voice.words", "voice.thought", "chat.told", "error", "memory.gist"):
+        return event["text"]
+    if kind in ("memory.order", "memory.note"):
+        return event["text"]
+    if kind == "deed.start":
+        return f"{event['tool']} {json.dumps(event['args'], ensure_ascii=False)}"
+    if kind == "deed.end":
+        return event["full"] or event["result"]
+    if kind == "chat.answered":
+        return event["head"]
+    return None

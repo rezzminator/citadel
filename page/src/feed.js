@@ -1,0 +1,190 @@
+// Where the page's events come from: the engine (live), a recorded call (replay), or the fixture.
+//
+// - Api: the engine's HTTP routes and its event socket, every request carrying the page token.
+// - live(store, api, status): history, then the socket, reconnecting for as long as the page is open.
+// - Player: plays a recorded list of events on its own clock, with seek and speed.
+// - lines(text): a body of JSON lines as a list of events.
+
+export const lines = (text) => text.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+
+export class ApiError extends Error {
+  constructor(status, text) {
+    super(text);
+    this.status = status;
+  }
+}
+
+export class Api {
+  constructor(key, origin = location.origin) {
+    this.key = key;
+    this.origin = origin;
+  }
+
+  headers(extra = {}) {
+    return new Headers({ 'X-Citadel-Key': this.key ?? '', ...extra });
+  }
+
+  async request(method, path, body) {
+    let res;
+    try {
+      res = await fetch(this.origin + path, {
+        method,
+        headers: this.headers(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (err) {
+      throw new ApiError(0, `The engine did not answer (${err.message}).`);
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      let said = text;
+      try {
+        said = JSON.parse(text).detail ?? text;
+      } catch {
+        /* the engine's plain words stay as they are */
+      }
+      throw new ApiError(res.status, typeof said === 'string' && said ? said : `HTTP ${res.status}`);
+    }
+    return res;
+  }
+
+  async get(path) {
+    return (await this.request('GET', path)).json();
+  }
+
+  async post(path, body = {}) {
+    const res = await this.request('POST', path, body);
+    return res.headers.get('content-type')?.includes('json') ? res.json() : null;
+  }
+
+  async call(id) {
+    return lines(await (await this.request('GET', `/api/calls/${encodeURIComponent(id)}`)).text());
+  }
+
+  socket(since) {
+    const url = new URL('/api/events', this.origin);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.searchParams.set('since', String(since));
+    url.searchParams.set('k', this.key ?? '');
+    return new WebSocket(url);
+  }
+}
+
+// Fills the store from the engine and keeps it filled. `status(word, detail)` is told
+// 'connecting', 'live', 'down' (engine unreachable; it keeps trying) or 'refused' (no valid token).
+export async function live(store, api, status) {
+  let wait = 500;
+  let stopped = false;
+  let last = 0;
+
+  async function history() {
+    const base = await api.get('/api/state');
+    let id = base.call?.call ?? base.call?.id ?? null;
+    if (!id) id = (await api.get('/api/calls'))[0]?.call ?? null;
+    const past = id ? (await api.call(id)).filter((ev) => ev.seq <= base.seq) : [];
+    store.at = null;
+    store.load(past, base);
+    return base;
+  }
+
+  async function run() {
+    while (!stopped) {
+      status('connecting');
+      try {
+        const base = await history();
+        last = base.seq;
+        await new Promise((resolve, reject) => {
+          const ws = api.socket(last);
+          ws.onmessage = (msg) => {
+            const data = JSON.parse(msg.data);
+            if (data.hello) {
+              status('live', data.hello);
+              wait = 500;
+              return;
+            }
+            if (data.seq <= last) return;
+            last = data.seq;
+            store.push(data);
+          };
+          ws.onclose = resolve;
+          ws.onerror = () => reject(new ApiError(0, 'The event socket closed.'));
+        });
+      } catch (err) {
+        if (err.status === 403) {
+          status('refused', err.message);
+          return;
+        }
+        status('down', err.message);
+      }
+      if (stopped) return;
+      status('down', 'The engine stopped answering.');
+      await new Promise((r) => setTimeout(r, wait));
+      wait = Math.min(wait * 2, 8000);
+    }
+  }
+
+  run();
+  return () => {
+    stopped = true;
+  };
+}
+
+// A recorded call on its own clock. Silences longer than `gap` seconds are crossed in one step,
+// so the page never sits still; the timeline keeps the real times.
+export class Player {
+  constructor(store, events, { speed = 1, gap = 4 } = {}) {
+    this.store = store;
+    this.events = events;
+    this.speed = speed;
+    this.gap = gap;
+    this.i = 0;
+    this.playing = false;
+    this.start = events[0]?.t ?? 0;
+    this.end = events.at(-1)?.t ?? 0;
+    this.now = this.start;
+    this.onchange = () => {};
+    store.at = null;
+    store.load([], null);
+  }
+
+  play() {
+    if (this.i >= this.events.length) this.seek(this.start);
+    this.playing = true;
+    this.onchange();
+  }
+
+  pause() {
+    this.playing = false;
+    this.onchange();
+  }
+
+  toggle() {
+    if (this.playing) this.pause();
+    else this.play();
+  }
+
+  // Called once a frame with the seconds since the last frame.
+  tick(dt) {
+    if (!this.playing) return;
+    const next = this.events[this.i];
+    if (!next) {
+      this.pause();
+      return;
+    }
+    this.now += dt * this.speed;
+    if (next.t - this.now > this.gap) this.now = next.t - 1;
+    while (this.i < this.events.length && this.events[this.i].t <= this.now) {
+      this.store.push(this.events[this.i]);
+      this.i += 1;
+    }
+  }
+
+  seek(t) {
+    this.now = Math.min(Math.max(t, this.start), this.end);
+    this.i = this.events.findIndex((ev) => ev.t > this.now);
+    if (this.i < 0) this.i = this.events.length;
+    this.store.at = null;
+    this.store.load(this.events.slice(0, this.i), null);
+    this.onchange();
+  }
+}

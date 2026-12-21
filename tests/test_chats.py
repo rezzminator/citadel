@@ -1,0 +1,265 @@
+import asyncio
+import json
+import stat
+
+import pytest
+
+from citadel import chats
+
+SCRIPT = """#!/usr/bin/env python3
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+argv = sys.argv[1:]
+with open(os.path.join(here, "calls.log"), "a") as log:
+    log.write(json.dumps(argv) + "\\n")
+plan = json.load(open(os.path.join(here, "plan.json")))
+step = plan.get(" ".join(argv[:2]) if argv[0] == "link" else argv[1], {"code": 99, "err": "unplanned " + " ".join(argv)})
+time.sleep(step.get("sleep", 0))
+sys.stdout.write(step.get("out", ""))
+sys.stderr.write(step.get("err", ""))
+sys.exit(step.get("code", 0))
+"""
+
+
+@pytest.fixture
+def pfm(tmp_path, monkeypatch):
+    """A fake `pfm` behind CITADEL_PFM: `plan(...)` says what each verb prints; `calls()` what it was run with."""
+    script = tmp_path / "pfm"
+    script.write_text(SCRIPT)
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("CITADEL_PFM", str(script))
+    steps = {"link self": {"out": "machine-one\n"}}
+
+    def plan(**verbs):
+        steps.update({verb.replace("_", " ") if verb == "link_self" else verb: step for verb, step in verbs.items()})
+        (tmp_path / "plan.json").write_text(json.dumps(steps))
+
+    def calls():
+        return [json.loads(line) for line in (tmp_path / "calls.log").read_text().splitlines()]
+
+    plan()
+    plan.calls = calls
+    return plan
+
+
+def run(coroutine):
+    return asyncio.run(coroutine)
+
+
+def row(machine, name, state="idle"):
+    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state}
+
+
+ROWS = [
+    row("machine-one", "kappa notes files"),
+    row("machine-one", "omega command center"),
+    row("machine-one", "alpha"),
+    row("machine-one", "alpha_drafts", "dead"),
+    row("machine-one", "beta"),
+    row("machine-one", "beta drafts"),
+    row("machine-one", "gamma:rr"),
+    row("machine-one", "UI_FLOW"),
+    row("machine-two", "UI_FLOW"),
+    row("machine-two", "gamification techniques for learning languages", "blocked"),
+    row("machine-two", ""),  # a chat its machine lists without a name
+]
+
+RESOLVED = [
+    ("kappa notes files", "machine-one:kappa notes files"),  # listed: itself
+    ("kappa notes file", "machine-one:kappa notes files"),  # the listing's cut name
+    ("kappa", "machine-one:kappa notes files"),  # a spoken beginning
+    ("omega comand center", "machine-one:omega command center"),  # misheard by a letter
+    ("alpha", "machine-one:alpha"),  # listed, though another name starts with it
+    ("ALPHA", "machine-one:alpha"),  # spoken without capitals
+    ("alpha-drafts", "machine-one:alpha_drafts"),  # a dash for an underscore
+    ("alph", "machine-one:alpha"),  # two chats start with it, one nearly spelled by it
+    ("bet", "machine-one:beta"),
+    ("gamma:rr", "machine-one:gamma:rr"),  # a colon that is part of the name
+    ("machine-one:kappa", "machine-one:kappa notes files"),  # the machine spoken
+    ("Machine Two:ui flow", "machine-two:UI_FLOW"),  # the same name on two machines: the machine decides
+    ("gamification-techniques", "machine-two:gamification techniques for learning languages"),
+    ("machine-two:gamification techniques for learning languages", "machine-two:gamification techniques for learning languages"),
+]
+
+REFUSED = [
+    ("ui flow", "More than one chat fits “ui flow”: machine-one:UI_FLOW, machine-two:UI_FLOW. Name the machine or point at one."),
+    ("al", "No chat is called “al”. Closest: machine-one:alpha, machine-one:alpha_drafts."),
+    ("b", "No chat is called “b”. Closest: machine-one:beta, machine-one:beta drafts."),
+    ("payroll", "No chat is called “payroll”."),
+    ("this", "No chat is pointed at: say which chat you mean."),
+    ("", "No chat is pointed at: say which chat you mean."),
+]
+
+
+@pytest.mark.parametrize(("spoken", "chat"), RESOLVED)
+def test_resolve_names_the_one_chat_spoken(spoken, chat):
+    assert chats.resolve(spoken, ROWS, None) == chat
+
+
+@pytest.mark.parametrize(("spoken", "words"), REFUSED)
+def test_resolve_refuses_what_no_single_chat_fits(spoken, words):
+    with pytest.raises(chats.NoSuchChat) as refused:
+        chats.resolve(spoken, ROWS, None)
+    assert str(refused.value) == words
+
+
+@pytest.mark.parametrize("spoken", ["this", "this chat", "this one", "here", ""])
+def test_resolve_takes_the_pointed_chat_for_this(spoken):
+    assert chats.resolve(spoken, ROWS, "machine-two:UI_FLOW") == "machine-two:UI_FLOW"
+
+
+def test_resolve_lets_the_pointed_chat_settle_a_name_on_two_machines():
+    assert chats.resolve("ui flow", ROWS, "machine-two:UI_FLOW") == "machine-two:UI_FLOW"
+    assert chats.resolve("ui flow", {r["id"]: r for r in ROWS}, "machine-one:UI_FLOW") == "machine-one:UI_FLOW"
+    with pytest.raises(chats.NoSuchChat):  # a pointed chat that is not among the candidates settles nothing
+        chats.resolve("ui flow", ROWS, "machine-one:alpha")
+
+
+def test_resolve_names_the_closest_chats_when_none_fits():
+    with pytest.raises(chats.NoSuchChat) as refused:
+        chats.resolve("gama", [row("machine-one", "delta"), row("machine-one", "gamma:rr")], None)
+    assert str(refused.value) == "No chat is called “gama”. Closest: machine-one:gamma:rr."
+
+
+LISTING = {
+    "chats": [
+        {
+            "machine": "machine-one",
+            "name": "alpha",
+            "session": "alpha",
+            "state": "working",
+            "presence": "native",
+            "dir": "~/projects/x",
+            "lastPrompt": "p" * 250,
+        },
+        {"machine": "machine-two", "name": "beta", "session": "beta", "state": "idle", "presence": "native", "dir": None},
+    ],
+    "failures": [],
+}
+
+
+def test_list_reads_every_chat_of_every_machine(pfm):
+    pfm(ls={"out": json.dumps(LISTING)})
+    rows, failures = run(chats.list())
+    assert rows == [
+        {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "working", "dir": "~/projects/x", "last_prompt": "p" * 200},
+        {"id": "machine-two:beta", "machine": "machine-two", "name": "beta", "state": "idle", "dir": None, "last_prompt": None},
+    ]
+    assert failures == []
+    assert pfm.calls() == [["chat", "ls", "--all", "--json"]]
+
+
+FAILURES = [
+    ({"machine": "machine-two", "error": "timed out"}, {"machine": "machine-two", "error": "timed out"}),
+    ({"machine": "machine-two", "reason": "unreachable"}, {"machine": "machine-two", "error": "unreachable"}),
+    ("machine-two: link down", {"machine": "machine-two", "error": "link down"}),
+    ({"host": "machine-two"}, {"machine": "?", "error": '{"host": "machine-two"}'}),
+    (7, {"machine": "?", "error": "7"}),
+]
+
+
+@pytest.mark.parametrize(("entry", "failure"), FAILURES)
+def test_list_reports_a_machine_it_could_not_list_as_a_failure(pfm, entry, failure):
+    pfm(ls={"out": json.dumps({"chats": [], "failures": [entry]})})
+    assert run(chats.list()) == ([], [failure])
+
+
+FAILED_LISTINGS = [
+    ({"code": 1, "err": "pfm: no fleet\n"}, "pfm: no fleet"),
+    ({"code": 1, "out": "only stdout words"}, "only stdout words"),
+    ({"code": 3}, "pfm chat ls failed with exit 3"),
+    ({"out": "not json"}, "pfm chat ls did not answer in JSON: 'not json'"),
+    ({"out": "[]"}, "the chat listing has an unknown shape: []"),
+    ({"out": '{"chats": [{"machine": "machine-one", "state": "idle"}]}'}, 'the chat listing holds a row without machine, name or state: {"machine": "machine-one", "state": "idle"}'),
+    ({"sleep": 5}, "pfm chat ls timed out after 0.3 s"),
+]
+
+
+@pytest.mark.parametrize(("step", "words"), FAILED_LISTINGS)
+def test_list_raises_when_the_listing_itself_fails(pfm, monkeypatch, step, words):
+    if "sleep" in step:  # only the listing that never answers runs against a short deadline
+        monkeypatch.setattr(chats, "LIST_TIMEOUT", 0.3)
+    pfm(ls=step)
+    with pytest.raises(chats.ChatError) as failed:
+        run(chats.list())
+    assert str(failed.value) == words
+
+
+def test_list_raises_when_the_chat_layer_cannot_start(monkeypatch, tmp_path):
+    monkeypatch.setenv("CITADEL_PFM", str(tmp_path / "missing"))
+    with pytest.raises(chats.ChatError, match="^the chat layer could not be started: "):
+        run(chats.list())
+
+
+def test_commands_address_a_chat_here_by_its_name_and_one_elsewhere_by_machine_and_name(pfm):
+    status = {"name": "alpha", "state": "idle", "idle_seconds": 4, "engine": "cc", "model": "m", "cwd": "~/projects/x", "session_id": "s-1", "last": "x"}
+    entries = [{"role": "user", "text": "hi", "timestamp": "t1"}, {"role": "assistant", "text": "hello", "timestamp": "t2"}]
+    pfm(
+        status={"out": json.dumps(status)},
+        last={"out": "The whole answer.\nSecond line.\n"},
+        read={"out": json.dumps({"engine": "cc", "entries": entries, "name": "alpha", "path": "/p/a.jsonl", "truncated": False})},
+        call={"out": "sent\n"},
+    )
+    assert run(chats.status("machine-one:alpha")) == status
+    assert run(chats.last("machine-two:alpha")) == "The whole answer.\nSecond line."
+    assert run(chats.history("machine-one:alpha", 4)) == (entries, "/p/a.jsonl")
+    assert run(chats.send("machine-two:alpha", "do it now")) is None
+    assert run(chats.send("machine-one:gamma:rr", "x")) is None
+    assert pfm.calls() == [
+        ["link", "self"],
+        ["chat", "status", "alpha", "--json"],
+        ["chat", "last", "machine-two:alpha"],
+        ["chat", "read", "alpha", "--tail", "4", "--condensed", "--json"],
+        ["chat", "call", "--allow-unsigned", "machine-two:alpha", "do it now"],
+        ["chat", "call", "--allow-unsigned", "gamma:rr", "x"],
+    ]
+
+
+def test_send_raises_with_the_layers_words_when_it_refuses(pfm):
+    pfm(call={"code": 1, "err": "refusing to send: chat is dead\n"})
+    with pytest.raises(chats.ChatError) as failed:
+        run(chats.send("machine-one:alpha", "hello"))
+    assert (type(failed.value), str(failed.value)) == (chats.ChatError, "refusing to send: chat is dead")
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        'herdr agent.prompt for "w1:p2" unconfirmed: i/o timeout',
+        'typed text into "w1:p2" but could not confirm submission after 3 Enter attempts',
+        'typing into "w1:p2" failed after 2 command chunk(s): exit 1 — the composer may hold part of the text and nothing was submitted; do not retry blindly',
+        "Herdr raw submit cancelled: context canceled",
+        "Herdr raw confirmation failed: no echo",
+        "pfm chat call timed out after 0.3 s",
+    ],
+)
+def test_send_whose_arrival_is_unknown_raises_unconfirmed(pfm, monkeypatch, words):
+    if words.startswith("pfm chat call timed out"):
+        monkeypatch.setattr(chats, "TIMEOUT", 0.3)
+        pfm(call={"sleep": 5})
+    else:
+        pfm(call={"code": 1, "err": words + "\n"})
+    with pytest.raises(chats.ChatError) as failed:
+        run(chats.send("machine-one:alpha", "hello"))
+    assert (type(failed.value), str(failed.value)) == (chats.Unconfirmed, words)
+
+
+def test_a_machine_name_that_cannot_be_read_is_an_error_never_a_guess(pfm):
+    pfm(link_self={"code": 1, "err": "no links\n"}, last={"out": "x"})
+    with pytest.raises(chats.ChatError) as failed:
+        run(chats.last("machine-one:alpha"))
+    assert str(failed.value) == "no links"
+
+
+def test_work_finds_the_transcript_of_a_session_and_its_size(tmp_path, monkeypatch):
+    first, second = tmp_path / "one" / "projects", tmp_path / "two" / "projects"
+    (first / "-p-a").mkdir(parents=True)
+    (second / "-p-b").mkdir(parents=True)
+    (second / "-p-b" / "s-2.jsonl").write_bytes(b"x" * 1234)
+    (first / "-p-a" / "s-1.jsonl").write_bytes(b"")
+    monkeypatch.setenv("CITADEL_TRANSCRIPTS", f"{first}:{tmp_path}/t*/projects")
+    assert chats.work({"session_id": "s-2"}) == 1234
+    assert chats.work({"session_id": "s-1"}) == 0
+    assert chats.work({"session_id": "s-3"}) is None
+    assert chats.work({"session_id": "../s-2"}) is None
+    assert chats.work({"session_id": None}) is None
