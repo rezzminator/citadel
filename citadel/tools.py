@@ -29,6 +29,7 @@ from loguru import logger
 from citadel import chats as chat_door
 from citadel import memory as memory_store
 from citadel.ledger import ago, history_on
+from citadel.signature import HERE, signed
 
 HISTORY_ENTRIES = 6
 OUTLINE_ENTRIES = 150
@@ -43,10 +44,6 @@ WHOLE = 1_000_000  # entries asked of the chat layer to have the whole transcrip
 STILL_WORKING = (
     "STATE: this chat is working right now; below is what it has written so far in a turn still running, "
     "which may be a progress line, not a finished answer."
-)
-SENDER = (
-    "From Power Agent (Citadel), the owner's voice command center, written from what he said aloud. "
-    'Where it says "you" he may have meant Power Agent.'
 )
 
 
@@ -264,8 +261,12 @@ async def _search_every_chat(ctx: Ctx, terms: list[str], words: str) -> Result:
 @_safe
 async def chat_send(ctx: Ctx, chat: str = "", prompt: str = "", tell_me: bool = False) -> Result:
     chat_id = await resolve(ctx, chat)
+    if not prompt.strip():
+        return _failed("There is nothing to send: the prompt is empty.", chat_id)
+    way = await ctx.chats.way_back(chat_id.partition(":")[0])
+    tell_me = tell_me or way.none  # its signature promises that Citadel reads the final message
     try:
-        await ctx.chats.send(chat_id, f"{SENDER}\n\n{prompt}")
+        await ctx.chats.send(chat_id, signed(prompt, _name(chat_id), way), way)
     except chat_door.Unconfirmed as error:
         if tell_me:
             ctx.journal.append("watch", chat=chat_id, on=True, by="voice")
@@ -306,7 +307,7 @@ async def chat_new(ctx: Ctx, name: str = "", folder: str = "", prompt: str = "")
     path = await _folder(ctx, folder)
     if isinstance(path, Result):
         return path
-    await ctx.chats.new(name, path, f"{SENDER}\n\n{prompt}" if prompt else "")
+    await ctx.chats.new(name, path, signed(prompt, name, HERE) if prompt else "")
     chat_id = f"{here}:{name}"
     try:
         blocked = (await ctx.chats.status(chat_id)).get("state") == "blocked"
@@ -581,6 +582,11 @@ async def stop_talking(ctx: Ctx) -> Result:
 @_safe
 async def mute(ctx: Ctx) -> Result:
     return Result("Muted: you hear nothing more until he wakes you.")
+
+
+async def not_his(ctx: Ctx, **args: Any) -> Result:
+    """What any tool answers while the voice passes on a chat's words."""
+    return _failed("Not done: a chat's words are news for him, and only he starts anything. Tell him what the chat says.")
 
 
 def _usage(tool: Tool) -> str:

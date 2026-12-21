@@ -1,0 +1,79 @@
+"""Where the engine's state lives and what it leaves there, for the engine and for every command beside it.
+
+It imports no voice library: `citadel tell` runs beside each chat and is polled.
+
+- state_dir, log_file, engine_file: the paths; settings_load: the adapter, model and voice in force.
+- carry_on_mark, carry_on_take: what `citadel restart` tells the next engine.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from loguru import logger
+
+from citadel import adapter as adapters
+
+PAGE = Path(__file__).parent.parent / "page"
+CARRY_ON = "carry-on"  # the mark `citadel restart` leaves in the state directory: the stopped engine's page key
+
+
+def state_dir() -> Path:
+    base = os.environ.get("CITADEL_STATE") or Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state") / "citadel"
+    return Path(base).expanduser()
+
+
+def log_file() -> Path:
+    """engine.log lives in /tmp/citadel (CITADEL_LOG_DIR overrides), so it is found at once when a call breaks."""
+    return Path(os.environ.get("CITADEL_LOG_DIR") or "/tmp/citadel") / "engine.log"
+
+
+def engine_file(state: Path) -> Path:
+    return state / "engine.json"
+
+
+def carry_on_mark(state: Path, page_key: str) -> None:
+    write_private(state / CARRY_ON, page_key)
+
+
+def carry_on_take(state: Path) -> str | None:
+    """The page key of the engine `citadel restart` stopped ("" when none ran), or None without a restart; the mark
+    is used once. With it the first call carries on the last one, and the open page, its key still good, reloads itself."""
+    mark = state / CARRY_ON
+    try:
+        page_key = mark.read_text(encoding="utf-8").strip()
+        mark.unlink()
+        return page_key
+    except FileNotFoundError:
+        return None
+
+
+def settings_load(state: Path) -> dict[str, str]:
+    """settings.json's adapter, model and voice, else CITADEL_ADAPTER, CITADEL_MODEL and CITADEL_VOICE,
+    else the defaults; a model or voice the adapter does not offer gives way to the adapter's default.
+    Raises ValueError for an adapter that is not registered."""
+    try:
+        stored = json.loads((state / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stored = {}
+    name = stored.get("adapter") or os.environ.get("CITADEL_ADAPTER") or adapters.DEFAULT
+    found = adapters.load(name)
+    model = stored.get("model") or os.environ.get("CITADEL_MODEL") or found.model
+    voice_name = stored.get("voice") or os.environ.get("CITADEL_VOICE") or found.voice
+    if not found.model_of(model):
+        logger.warning(f"{found.label} offers no model {model!r}; using {found.model}")
+        model = found.model
+    if voice_name not in {v.id for v in found.voices}:
+        logger.warning(f"{found.label} offers no voice {voice_name!r}; using {found.voice}")
+        voice_name = found.voice
+    return {"adapter": name, "model": model, "voice": voice_name}
+
+
+def write_private(path: Path, text: str) -> None:
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        file.write(text)
+    os.replace(tmp, path)

@@ -1,0 +1,17 @@
+{
+  "name": "citadel",
+  "description": "Citadel, a voice command center for a fleet of coding-agent chats.",
+  "owner": {
+    "name": "rezzminator",
+    "url": "https://github.com/rezzminator"
+  },
+  "plugins": [
+    {
+      "name": "citadel",
+      "source": "./plugins/citadel",
+      "description": "Your voice in the chat: a message you speak through Citadel draws as a card, the model can speak back to you, and /citadel opens, stops and checks the command center.",
+      "homepage": "https://github.com/rezzminator/citadel",
+      "keywords": ["claude-code", "claude-code-plugin", "voice", "function-hooks", "claude-mods", "professor"]
+    }
+  ]
+}

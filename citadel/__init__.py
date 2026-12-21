@@ -13,6 +13,10 @@
 - voice.py    one call: the voice pipeline, and its frames turned into events
 - ear.py      the wake word: what listens on this machine while Citadel is muted
 - server.py   the local HTTP server: the page, the audio connection, the events socket
+- told.py     what chats tell the owner: kept on disk, handed to the voice one at a time
+- signature.py  the signature under every message Citadel sends a chat, with the way back
+- mcp.py      the tool tell_owner over MCP, beside each chat
+- state.py    where the state lives and what an engine leaves there
 - cli.py      the `citadel` command
 - dev.py      hot reload: the newest code of a checkout, live after each quiet moment
 - window.py   where the page's window sits, saved and restored

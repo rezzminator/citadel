@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "citadel": {
+      "command": "/bin/sh",
+      "args": ["-c", "PATH=\"$PATH:$HOME/.local/bin\"; exec citadel mcp"],
+      "env_vars": ["CITADEL_STATE", "CITADEL_PFM", "XDG_STATE_HOME", "TMUX", "TMUX_PANE"]
+    }
+  }
+}

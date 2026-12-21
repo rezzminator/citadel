@@ -6,6 +6,7 @@ import pytest
 from citadel import tools
 from citadel.chats import ChatError, Unconfirmed
 from citadel.memory import Memory
+from citadel.signature import HERE, NONE, signed
 from citadel.journal import Journal
 from citadel.ledger import Ledger
 from citadel.tools import TOOLS, Ctx
@@ -39,7 +40,10 @@ class FakeChats:
         self._check()
         return self.entries[:n], "/p/a.jsonl"
 
-    async def send(self, chat, text):
+    async def way_back(self, machine):
+        return HERE if machine == "machine-one" else NONE
+
+    async def send(self, chat, text, way):
         self._check()
         self.sent.append((chat, text))
 
@@ -318,14 +322,17 @@ def test_an_unforeseen_failure_still_comes_back_as_a_result(ctx, monkeypatch):
 
 
 def test_chat_send_goes_in_at_once_and_with_tell_me_asks_to_hear_the_answer(ctx):
-    plain = call(ctx, "chat_send", chat="machine-two:beta", prompt="Pick a date format.")
-    assert (plain.text, plain.chat, plain.ok) == ("Sent to beta.", "machine-two:beta", True)
+    plain = call(ctx, "chat_send", chat="machine-one:beta", prompt="Pick a date format.")
+    assert (plain.text, plain.chat, plain.ok) == ("Sent to beta.", "machine-one:beta", True)
     assert appended(ctx, "watch") == []
     told = call(ctx, "chat_send", chat="alpha", prompt="Go on.", tell_me=True)
     assert told.text == "Sent to alpha."
-    sender = 'From Power Agent (Citadel), the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Power Agent.\n\n'
-    assert ctx.chats.sent == [("machine-two:beta", sender + "Pick a date format."), ("machine-one:alpha", sender + "Go on.")]
+    empty = call(ctx, "chat_send", chat="alpha", prompt=" ")
+    assert (empty.text, empty.ok) == ("There is nothing to send: the prompt is empty.", False)
+    assert ctx.chats.sent == [("machine-one:beta", signed("Pick a date format.", "beta", HERE)), ("machine-one:alpha", signed("Go on.", "alpha", HERE))]
     assert appended(ctx, "watch") == [{"kind": "watch", "chat": "machine-one:alpha", "on": True, "by": "voice"}]
+    call(ctx, "chat_send", chat="machine-two:beta", prompt="Go on.")  # no way back: its final message is its answer, so it is watched unasked
+    assert appended(ctx, "watch")[1:] == [{"kind": "watch", "chat": "machine-two:beta", "on": True, "by": "voice"}]
 
 
 def test_chat_status_gives_state_how_long_model_folder_and_last_prompt(ctx):
@@ -455,9 +462,6 @@ def test_limit_tells_what_this_citadel_spent_against_the_provider_line(ctx, adap
     )
 
 
-SENDER_LINE = 'From Power Agent (Citadel), the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Power Agent.\n\n'
-
-
 @pytest.fixture
 def dirs(tmp_path, ctx, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -494,7 +498,7 @@ def test_chat_new_starts_a_chat_in_the_folder_the_owner_means(ctx, dirs):
 
 def test_chat_new_hands_its_prompt_over_with_the_sender_line(ctx, dirs):
     call(ctx, "chat_new", name="fresh", folder=str(dirs / "plain"), prompt="Check the build.")
-    assert ctx.chats.started == [("fresh", str(dirs / "plain"), SENDER_LINE + "Check the build.")]
+    assert ctx.chats.started == [("fresh", str(dirs / "plain"), signed("Check the build.", "fresh", HERE))]
 
 
 def test_chat_new_starts_nothing_for_a_missing_folder_an_empty_name_or_a_name_in_use(ctx, dirs):

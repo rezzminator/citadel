@@ -17,7 +17,9 @@ import time
 from pathlib import Path
 
 from citadel import key
-from citadel.server import Engine, state_dir
+from citadel.server import Engine
+from citadel.state import state_dir
+from citadel.signature import HERE
 
 ANSWERS = {"payments": "The refund bug is fixed: 12 tests pass.", "search": "Which engine should I compare first?", "Citadel": "The tab bar is built."}
 STATES = {"payments": "idle", "search": "waiting", "Citadel": "working"}
@@ -44,7 +46,10 @@ class Chats:
     async def history(self, chat, n):
         return [{"role": "assistant", "text": self.answers[self._name(chat)], "timestamp": "2025-12-21T17:30:00Z"}], None
 
-    async def send(self, chat, text):
+    async def way_back(self, machine):
+        return HERE
+
+    async def send(self, chat, text, way):
         self.did.append(("send", self._name(chat)))
 
     async def new(self, name, folder, prompt=""):

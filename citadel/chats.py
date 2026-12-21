@@ -2,6 +2,7 @@
 
 - list, status, last, history, send, new: one pfm command each; a failure raises ChatError with the layer's words.
 - resolve: a spoken chat name and the fleet's rows -> one chat id, or NoSuchChat naming the closest.
+- way_back: how a chat of a machine reaches this one's `citadel` command.
 - work: the transcript size of a chat on this machine.
 
 A chat id is `machine:name`; the layer addresses a chat here by its bare name and one elsewhere as
@@ -16,8 +17,14 @@ import glob
 import json
 import os
 import re
+import time
 from typing import Any
 
+from loguru import logger
+
+from citadel import signature
+
+_list = list  # `list` below is the door's own function
 LIST_TIMEOUT = 25
 TIMEOUT = 30
 NEW_TIMEOUT = 120  # pfm chat new waits up to 30 s for the TUI to draw, then a step per rename and prompt
@@ -25,10 +32,12 @@ ROW_PROMPT = 200
 _THIS = {"", "this", "this chat", "this one", "here"}
 _ERROR_KEYS = ("error", "reason", "message", "why", "detail", "text")
 _here: dict[str, str] = {}  # pfm binary -> this machine's name
+WAY_SECONDS = 600  # how long a way back found, or found missing, is trusted
+_ways: dict[tuple[str, str], tuple[float, signature.WayBack]] = {}  # (pfm binary, machine) -> (when, the way)
+REPLY = "citadel tell"  # pfm ends a message with `to reply: call "{this}" <message>`: the command that reaches him
 # pfm's words for a prompt typed or handed over with its submission unknown (its typed_unconfirmed results),
 # and the deadline cutting a send off: the prompt may be in the chat.
 _UNKNOWN = ("unconfirmed", "could not confirm", "do not retry blindly", "submit cancelled", "confirmation failed", "timed out after")
-_list = list  # `list` below is the door's own function
 
 
 class ChatError(Exception):
@@ -51,14 +60,18 @@ def _pfm() -> str:
     return os.environ.get("CITADEL_PFM", "pfm")
 
 
-async def _run(*args: str, timeout: float = TIMEOUT, group: str = "chat") -> str:
-    command = [_pfm(), group, *args]
+async def _run(*args: str, timeout: float = TIMEOUT, group: str = "chat", env: dict[str, str] | None = None) -> str:
+    return await _command([_pfm(), group, *args], f"pfm {group} {args[0]}", timeout, env)
+
+
+async def _command(command: _list[str], said: str, timeout: float, env: dict[str, str] | None = None) -> str:
     try:
         proc = await asyncio.create_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, **env} if env else None,
         )
     except OSError as error:
         raise ChatError(f"the chat layer could not be started: {error}") from error
@@ -67,10 +80,10 @@ async def _run(*args: str, timeout: float = TIMEOUT, group: str = "chat") -> str
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        raise ChatError(f"pfm {group} {args[0]} timed out after {timeout:g} s") from None
+        raise ChatError(f"{said} timed out after {timeout:g} s") from None
     text, errors = out.decode(errors="replace"), err.decode(errors="replace")
     if proc.returncode:
-        raise ChatError((errors or text).strip() or f"pfm {group} {args[0]} failed with exit {proc.returncode}")
+        raise ChatError((errors or text).strip() or f"{said} failed with exit {proc.returncode}")
     return text
 
 
@@ -150,10 +163,41 @@ async def history(chat_id: str, n: int) -> tuple[list[dict[str, Any]], str | Non
     return data.get("entries") or [], data.get("path")
 
 
-async def send(chat_id: str, text: str) -> None:
-    target = await address(chat_id)
+async def way_back(machine: str) -> signature.WayBack:
+    """How a chat on `machine` reaches this machine's `citadel`: here, over an ssh host that machine already has for this
+    one (tried from there, with `citadel` found at its end), or none; WAY_SECONDS old at most."""
+    if machine == await here():
+        return signature.HERE
+    kept = _ways.get((_pfm(), machine))
+    if not kept or time.monotonic() - kept[0] > WAY_SECONDS:
+        kept = _ways[(_pfm(), machine)] = (time.monotonic(), await _way_over(machine))
+    return kept[1]
+
+
+def _links(listed: str) -> dict[str, str]:
+    """`pfm link ls`: link name -> ssh host."""
+    return {cells[0]: cells[1] for cells in (line.split() for line in listed.splitlines()) if len(cells) > 1}
+
+
+async def _way_over(machine: str) -> signature.WayBack:
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
     try:
-        await _run("call", "--allow-unsigned", target, text, timeout=TIMEOUT)
+        there = _links(await _run("ls", group="link")).get(machine)
+        back = _links(await _command([*ssh, there, "pfm link ls"], f"ssh {there}", TIMEOUT)).get(await here()) if there else None
+        if back and re.fullmatch(r"[\w.@-]+", back):
+            await _command([*ssh, there, f"{' '.join(ssh)} {back} test -x .local/bin/citadel"], f"ssh {there}", TIMEOUT)
+            return signature.WayBack(back)
+    except ChatError as error:
+        logger.warning(f"no way back from {machine} to this machine, its chats answer in their final message: {error}")
+    return signature.NONE
+
+
+async def send(chat_id: str, text: str, way: signature.WayBack = signature.HERE) -> None:
+    target = await address(chat_id)
+    # Stated, so pfm neither calls Citadel unsigned nor signs with the chat the engine was started from.
+    sender = {"CHAT_SENDER_SESSION": "Citadel", "CHAT_SENDER_SID": "", "CHAT_SENDER_LABEL": "" if way.none else REPLY}
+    try:
+        await _run("call", "--allow-unsigned", target, text, timeout=TIMEOUT, env=sender)
     except ChatError as error:
         if any(words in str(error) for words in _UNKNOWN):
             raise Unconfirmed(str(error)) from None
