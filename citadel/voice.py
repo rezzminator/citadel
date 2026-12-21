@@ -631,6 +631,7 @@ class Call:
 
     def _expired(self) -> None:
         if not (self.closed or self.asleep):
+            self.engine.lanes.handle_drop(self.lane)  # refused: offered again by nothing, even if no new one follows
             self._spawn(self._afresh())
 
     async def _afresh(self) -> None:

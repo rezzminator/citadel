@@ -55,3 +55,9 @@ def test_one_process_restarts_the_engine_again_and_again_and_each_new_one_answer
     kinds = [json.loads(line)["kind"] for path in (state / "journal").glob("*.jsonl") for line in path.read_text().splitlines()]
     assert (len(set(pids)), len(set(keys)), engine_found(state)) == (3, 1, None)
     assert (kinds.count("engine.start"), kinds.count("engine.stop")) == (4, 4)
+
+
+def test_the_usage_says_hanging_up_mutes(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    assert "hangup mute: end the current call and keep it ended" in " ".join(capsys.readouterr().out.split())
