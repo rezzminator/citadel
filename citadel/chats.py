@@ -2,6 +2,7 @@
 
 - list, status, last, history, send, new: one pfm command each; a failure raises ChatError with the layer's words.
 - resolve: a spoken chat name and the fleet's rows -> one chat id, or NoSuchChat naming the closest.
+- project, project_root: the project a chat's folder belongs to, and that project's folder.
 - work: the transcript size of a chat on this machine.
 
 A chat id is `machine:name`; the layer addresses a chat here by its bare name and one elsewhere as
@@ -29,6 +30,27 @@ _here: dict[str, str] = {}  # pfm binary -> this machine's name
 # and the deadline cutting a send off: the prompt may be in the chat.
 _UNKNOWN = ("unconfirmed", "could not confirm", "do not retry blindly", "submit cancelled", "confirmation failed", "timed out after")
 _list = list  # `list` below is the door's own function
+_WORKTREES = ("/.claude/worktrees/", "/.worktrees/")
+HOME_PROJECT = "home"
+
+
+def project_root(folder: str | None) -> str | None:
+    """The folder of the project `folder` sits in: a worktree's path cut back to its repository."""
+    if not folder:
+        return None
+    for mark in _WORKTREES:
+        folder = folder.split(mark, 1)[0]
+    return folder.rstrip("/") or "/"
+
+
+def project(folder: str | None) -> str | None:
+    """A project's name: its root's last folder; the home folder itself is `home`; no folder is None."""
+    root = project_root(folder)
+    if root is None:
+        return None
+    if root in ("~", os.path.expanduser("~").rstrip("/")):
+        return HOME_PROJECT
+    return os.path.basename(root) or root
 
 
 class ChatError(Exception):
@@ -114,6 +136,7 @@ async def list() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:  # noqa: 
                 "name": chat["name"],
                 "state": chat["state"],
                 "dir": chat.get("dir"),
+                "project": project(chat.get("dir")),
                 "last_prompt": prompt[:ROW_PROMPT] if isinstance(prompt, str) else None,
             }
         )

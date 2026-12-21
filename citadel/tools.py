@@ -139,7 +139,7 @@ def _name(chat: str) -> str:
 @_safe
 async def fleet(ctx: Ctx) -> Result:
     await ctx.fleet.refresh()
-    return cut("\n".join(ctx.ledger.fleet_section(ctx.fleet.rows(), history=history_on())))
+    return cut(ctx.ledger.fleet_map(ctx.fleet.rows(), history=history_on()))
 
 
 @_safe
@@ -289,10 +289,26 @@ async def _folder(ctx: Ctx, folder: str) -> str | Result:
             return _failed("Which folder should it start in? Name a folder or one of his chats: nothing started.")
         spoken = row["dir"]
     elif not spoken.startswith(("/", "~")):
+        here = await ctx.chats.here()
+        roots = sorted(
+            {
+                chat_door.project_root(row["dir"])
+                for row in ctx.fleet.rows().values()
+                if row["machine"] == here and row.get("dir") and (row.get("project") or "").lower() == spoken.lower()
+            }
+        )
+        if len(roots) > 1:
+            return _failed(f"Folders {', '.join(roots[:-1])} and {roots[-1]} both hold a project called {spoken}: name the folder. Nothing started.")
+        if roots:
+            return _folder_found(roots[0])
         try:
             spoken = ctx.fleet.rows()[await resolve(ctx, spoken)].get("dir") or spoken
         except chat_door.NoSuchChat:  # no chat of that name: it is a path
             pass
+    return _folder_found(spoken)
+
+
+def _folder_found(spoken: str) -> str | Result:
     path = os.path.expanduser(spoken)
     return path if os.path.isdir(path) else _failed(f"No folder {path}: nothing started.")
 
@@ -472,7 +488,7 @@ async def limit(ctx: Ctx) -> Result:
 TOOLS = [
     Tool(
         "fleet",
-        "Lists every chat on every machine with its state and how long. Use it when the owner asks what is running or before you pick a chat.",
+        "Gives the fleet map: which chats are running, each under its project with its machine and its state since when, and the messages between chats of the last hour. The map you were given is kept current; call this only when it may lack what he asks.",
         _schema({}),
         fleet,
     ),
@@ -513,11 +529,11 @@ TOOLS = [
     ),
     Tool(
         "chat_new",
-        "Starts a new Claude chat on this Mac. Use it when the owner asks to open, start or create a new chat or session, or when work you lead belongs to no existing chat; folder is a path or a chat's name (default: the pointed chat's folder), prompt its first instruction.",
+        "Starts a new Claude chat on this Mac. Use it when the owner asks to open, start or create a new chat or session, or when work you lead belongs to no existing chat; folder is a path, a project's name or a chat's name (default: the pointed chat's folder), prompt its first instruction.",
         _schema(
             {
                 "name": {"type": "string", "description": "the new chat's name"},
-                "folder": {"type": "string", "description": "a path, or the name of a chat whose folder to use"},
+                "folder": {"type": "string", "description": "a path, a project's name from the map, or the name of a chat whose folder to use"},
                 "prompt": {"type": "string"},
             },
             ("name",),

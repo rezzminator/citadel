@@ -49,7 +49,7 @@ def test_every_field_of_every_kind_is_required():
         (
             "fleet.snapshot",
             {"chats": [ROW, {"id": "mac:alpha"}], "failures": []},
-            "fleet row: missing ['dir', 'engine', 'last_prompt', 'machine', 'model', 'name', "
+            "fleet row: missing ['dir', 'engine', 'last_prompt', 'machine', 'model', 'name', 'project', "
             "'since', 'state', 'work']",
         ),
     ],
