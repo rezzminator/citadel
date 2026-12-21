@@ -99,6 +99,7 @@ def test_the_vocabulary_biases_the_input_transcription_and_none_leaves_pipecats_
         ("1006 None. abnormal closure [internal]", "h-1", [], 0),
         ("1008 None. BidiGenerateContent session is already connected to an existing client", None, [3.0], 1),
         ("1008 None. BidiGenerateContent session not found or expired", None, [], 1),
+        ("1008 None. BidiGenerateContent session not found", None, [], 1),  # what a handle it never issued gets
     ],
 )
 def test_a_handle_google_refuses_is_given_up_at_once_while_other_drops_resume_with_it(monkeypatch, error, handle, waits, expired):
@@ -177,7 +178,8 @@ def test_text_that_is_not_a_json_object_is_an_error_naming_the_model(monkeypatch
         asyncio.run(Gemini().text("k", "s", "u", {}))
 
 
-def test_another_voice_takes_a_fresh_session_seeded_from_the_context_never_the_resumption_handle():
+@pytest.mark.parametrize(("context", "calls"), [(object(), [("calls", False)]), (None, [])])  # None: no context frame has reached the session yet
+def test_another_voice_takes_a_fresh_session_seeded_from_the_context_never_the_resumption_handle(context, calls):
     import asyncio
     from types import SimpleNamespace
 
@@ -190,6 +192,7 @@ def test_another_voice_takes_a_fresh_session_seeded_from_the_context_never_the_r
         Settings = SimpleNamespace
         _sent_system_instruction = "be brief"
         _session_resumption_handle = "h-old"
+        _context = context
 
         async def _update_settings(self, delta):
             steps.append(("settings", getattr(delta, "voice", None), getattr(delta, "system_instruction", None)))
@@ -198,7 +201,8 @@ def test_another_voice_takes_a_fresh_session_seeded_from_the_context_never_the_r
             steps.append(("reconnect", self._session_resumption_handle))
 
         async def _process_completed_function_calls(self, send_new_results):
+            assert self._context is not None  # as pipecat's does
             steps.append(("calls", send_new_results))
 
     asyncio.run(Gemini().reconfigure(Live(), None, "Zephyr"))
-    assert steps == [("settings", "Zephyr", None), ("settings", None, "be brief"), ("reconnect", None), ("calls", False)]
+    assert steps == [("settings", "Zephyr", None), ("settings", None, "be brief"), ("reconnect", None), *calls]

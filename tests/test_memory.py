@@ -8,6 +8,7 @@ from citadel import compaction, memory
 from citadel.compaction import CompactionFailed
 from citadel.journal import Journal
 from citadel.ledger import Ledger
+from citadel.memories import Memories
 from citadel.memory import Memory
 
 
@@ -123,6 +124,7 @@ class Engine:
         self.journal, self.memory, self.adapter, self.key, self.call = journal, store, adapter, "k", call
         self.fleet = SimpleNamespace(rows=lambda: {})
         self.ledger = Ledger(journal, tmp_path / "ledger.json")
+        self.memories = Memories(journal, tmp_path / "memories")
 
 
 @pytest.fixture
@@ -130,6 +132,11 @@ def engine(journal, store, adapter_fake, tmp_path):
     adapter_fake.texts.clear()
     adapter_fake.answer = {"add": [], "edit": [], "remove": [], "next": ""}
     return Engine(journal, store, adapter_fake, tmp_path, SimpleNamespace(id="c-1", window=92400))
+
+
+def asked(engine):
+    """The compaction's own text calls; the look for memories beside it is tests/test_remember.py's."""
+    return [text for text in engine.adapter.texts if text[2] is compaction.SCHEMA]
 
 
 def talk(journal, call, lane="main"):
@@ -159,7 +166,7 @@ def test_the_transcript_is_the_lanes_heard_said_and_tool_lines(journal):
 
 def test_the_transcript_sent_to_the_model_keeps_the_newest_lines_within_the_cap():
     lines = [f"line {i:03} " + "x" * 90 for i in range(10)]
-    kept = compaction._newest(lines, 350)
+    kept = compaction.newest(lines, 350)
     assert (len(kept), kept[-1][:8], kept[0][:8]) == (3, "line 009", "line 007")
 
 
@@ -172,8 +179,8 @@ def test_run_asks_the_text_model_once_applies_its_ops_and_returns_the_wake(engin
         "next": "Read alpha.",
     }
     wake = asyncio.run(compaction.run(engine, "main"))
-    system, user, schema = engine.adapter.texts[0]
-    assert len(engine.adapter.texts) == 1 and schema is compaction.SCHEMA and system == compaction.SYSTEM
+    [(system, user, _)] = asked(engine)
+    assert system == compaction.SYSTEM
     assert user.startswith('Current frontier (JSON):\n{"goals": [], ') and user.endswith("News: the Professor told the voice: Citadel restarts in 15 seconds.")
     compacted = next(e for e in journal.read() if e["kind"] == "memory.compact")
     assert {k: v for k, v in compacted.items() if k not in ("seq", "t")} == {
@@ -189,7 +196,7 @@ def test_a_second_compaction_sends_only_what_came_after_the_first(engine, journa
     asyncio.run(compaction.run(engine, "main"))
     journal.append("user.typed", call="c-1", turn=4, text="And by year.")
     asyncio.run(compaction.run(engine, "main"))
-    assert engine.adapter.texts[1][1].endswith("Transcript since it was last updated:\nHe: And by year.")
+    assert asked(engine)[1][1].endswith("Transcript since it was last updated:\nHe: And by year.")
 
 
 def test_a_failed_text_call_is_journaled_and_raises_and_leaves_the_frontier_alone(engine, journal, store):

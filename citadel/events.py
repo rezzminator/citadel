@@ -61,7 +61,8 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
         "tokens": _I,
     },
     "memory.order": {"op": _S, "n": _I, "text": _SN},
-    "memory.note": {"op": _S, "n": _I, "chat": _SN, "text": _SN},
+    "memory.write": {"name": _S, "line": _S, "about": _SN, "by": _S},  # a memory written or corrected
+    "memory.forget": {"name": _S, "by": _S},
     "memory.gist": {"chat": _S, "text": _S, "call": _S, "turn": _I, "shared": _B},
     "memory.anchor": {"call": _S, "reason": _S, "chars": _I, "window": _IN},
     "memory.frontier": {"lane": _S, "op": _S, "section": _S, "n": _I, "title": _SN, "text": _SN, "by": _S},
@@ -85,7 +86,8 @@ CHOICES: dict[tuple[str, str], set[str]] = {
     ("call.start", "mode"): {"audio", "text"},
     ("session.state", "state"): {"connecting", "ready", "reconnecting", "lost"},
     ("memory.order", "op"): _OPS,
-    ("memory.note", "op"): _OPS,
+    ("memory.write", "by"): {"voice", "compaction"},
+    ("memory.forget", "by"): {"voice", "page"},
     ("memory.anchor", "reason"): {"start", "window", "manual", "fresh"},  # fresh: a session started anew behind an open call (a lane switch, a compaction)
     ("memory.frontier", "op"): _OPS | {"next"},
     ("memory.frontier", "section"): {"goals", "decisions", "findings", "done", "waiting", "next"},
@@ -172,7 +174,8 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "tokens": 5330,
     },
     "memory.order": {"op": "add", "n": 1, "text": "Answer in one or two short sentences."},
-    "memory.note": {"op": "add", "n": 2, "chat": "mac:alpha", "text": "He wants it split by month."},
+    "memory.write": {"name": "Export by month", "line": "He wants the export split by month, never by week.", "about": "alpha", "by": "voice"},
+    "memory.forget": {"name": "Export by month", "by": "voice"},
     "memory.gist": {
         "chat": "mac:alpha",
         "text": "Alpha finished the export.",
@@ -276,7 +279,7 @@ def text_of(event: dict[str, Any]) -> str | None:
         return event["text"] if event["final"] else None
     if kind in ("user.typed", "voice.words", "voice.thought", "chat.told", "error", "memory.gist"):
         return event["text"]
-    if kind in ("memory.order", "memory.note"):
+    if kind in ("memory.order", "memory.note"):  # notes: journals from before the memories hold them
         return event["text"]
     if kind == "memory.frontier":
         return event["text"] and f"{event['title']}: {event['text']}"

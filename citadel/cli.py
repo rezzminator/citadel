@@ -403,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     tell_verb.add_argument("text", nargs="+")
     tell_verb.add_argument("--from", dest="sender", default="shell")
     for name, what in (
-        ("hangup", "close the open call"),
+        ("hangup", "mute: end the current call and keep it ended"),
         ("status", "engine, call and fleet counts"),
         ("stop", "stop the engine; it stays stopped until up, the app or a restart"),
         ("restart", "stop and start again on the code on disk: the open page reloads in place and the new call carries on the last one"),

@@ -5,6 +5,7 @@
 //   returns { stop, reload }, reload() showing the focused lane's conversation afresh.
 // - Outage: what the page says while the engine is gone: calm while it heals itself, red once it needs its owner.
 // - Player: plays a recorded list of events on its own clock, with seek and speed.
+// - lineHeard(word, page): what a change of the audio line asks of the page.
 // - lines(text): a body of JSON lines as a list of events.
 
 import { laneChain } from './store.js';
@@ -93,6 +94,17 @@ export class Outage {
   back() {
     this.since = this.cause = null;
   }
+}
+
+// What a Line's `word` asks of a page: {asleep, banner, again}. `asleep` in: the line has been open while muted;
+// `down`: the engine is known to be gone. `banner`: undefined leaves it, null clears it, 'detail' shows why.
+export function lineHeard(word, { asleep, muted, down, live }) {
+  // a line that fails to open is not tried again; with the engine gone the outage's own banner stands
+  if (word === 'failed') return { asleep: false, banner: down ? undefined : 'detail', again: false };
+  if (word === 'open') return { asleep: muted, banner: null, again: false };
+  // closed by the engine while it slept (a voice or model change): the ear needs a line, so a new one opens, once
+  if (word === 'closed') return { asleep: false, banner: undefined, again: asleep && live };
+  return { asleep, banner: undefined, again: false };
 }
 
 // Fills the store from the engine and keeps it filled. `status(word, detail)` is told
