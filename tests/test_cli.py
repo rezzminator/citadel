@@ -25,7 +25,7 @@ def state(tmp_path, monkeypatch):
     for name, value in {"CITADEL_STATE": directory, "CITADEL_PORT": port, "CITADEL_PFM": pfm, "CITADEL_LOG_DIR": tmp_path, "GEMINI_API_KEY": "invented"}.items():
         monkeypatch.setenv(name, str(value))
 
-    monkeypatch.setattr(cli, "page_build", lambda: None)
+    monkeypatch.setattr(cli, "page_build", lambda page: None)
     monkeypatch.setattr(cli, "page_close", lambda: None)
     monkeypatch.setattr(cli, "page_open", lambda url, place: None)
     monkeypatch.setattr(cli.window, "live_read", lambda: None)

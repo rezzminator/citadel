@@ -1,11 +1,12 @@
 """Hot reload: what a change on disk runs, and when it may restart the owner's call."""
 
 import os
+import subprocess
 import sys
 
 import pytest
 
-from citadel import dev
+from citadel import dev, keeper
 
 
 def test_the_engines_code_its_prompts_and_the_page_are_watched_and_nothing_else(tmp_path):
@@ -31,23 +32,58 @@ def test_a_change_runs_the_tests_of_the_side_it_touched(tmp_path, changed, suite
     assert dev.checks(tmp_path, changed) == [known[suite] for suite in suites]
 
 
+def test_the_tests_run_without_the_running_engines_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("CITADEL_KEY_FILE", "/his/key")
+    look = "import os, sys; sys.exit([n for n in os.environ if n.startswith('CITADEL_')] != [] or 'PATH' not in os.environ)"
+    monkeypatch.setattr(dev, "checks", lambda repo, changed: [([sys.executable, "-c", look], tmp_path)])
+    assert dev.passes(tmp_path, {"citadel/voice.py"}) is True
+
+
+@pytest.mark.parametrize(("extra", "code", "said"), [([], 1, "citadel dev: a hot reload already runs here; it writes to dev.log beside engine.log"), (["--kept", "1"], 0, "")], ids=["by hand", "its keeper gone"])
+def test_a_second_loop_by_hand_is_refused_and_a_kept_one_waits_then_leaves_with_its_keeper(tmp_path, monkeypatch, extra, code, said):
+    monkeypatch.setenv("CITADEL_STATE", str(tmp_path))
+    held = keeper.lock(tmp_path / "dev.lock")
+    loop = subprocess.Popen([sys.executable, "-m", "citadel.cli", "dev", *extra], stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+    if extra:
+        with pytest.raises(subprocess.TimeoutExpired):
+            loop.wait(4)
+        held.close()
+    last = loop.communicate(timeout=60)[1].strip().splitlines()[-1]
+    assert (loop.returncode, last if said else "") == (code, said)
+
+
 class Stop(Exception):
     pass
 
 
-@pytest.mark.parametrize(("passing", "restarts"), [(True, 1), (False, 0)])
-def test_a_settled_change_goes_live_once_and_one_that_fails_its_tests_never_does(tmp_path, monkeypatch, passing, restarts):
+@pytest.mark.parametrize(
+    ("passing", "wish", "engine_since", "edit_at_look", "restarts"),
+    [(True, "up", None, 2, 1), (False, "up", None, 2, 0), (True, "stopped", None, 2, 0), (True, "up", 1500, 0, 1), (True, "up", 2500, 0, 0)],
+    ids=["passes", "fails its tests", "he stopped the engine", "made while no loop ran", "already in the engine"],
+)
+def test_a_settled_change_goes_live_once_unless_its_tests_fail_or_he_stopped_the_engine(tmp_path, monkeypatch, passing, wish, engine_since, edit_at_look, restarts):
     code = tmp_path / "citadel" / "voice.py"
     code.parent.mkdir()
     code.write_text("old")
     os.utime(code, (1000, 1000))
     looks, went = [], []
+    keeper.wish_write(tmp_path, wish)
+    if engine_since:
+        (tmp_path / "engine.json").write_text("{}")
+        os.utime(tmp_path / "engine.json", (engine_since, engine_since))
+        monkeypatch.setattr(keeper, "engine_found", lambda state: {"pid": 1})
+
+    def edit():
+        code.write_text("new")
+        os.utime(code, (2000, 2000))
+
+    if edit_at_look == 0:
+        edit()
 
     def look(_):
         looks.append(1)
-        if len(looks) == 2:
-            code.write_text("new")
-            os.utime(code, (2000, 2000))
+        if len(looks) == edit_at_look:
+            edit()
         if len(looks) == 8:
             raise Stop
 

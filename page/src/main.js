@@ -6,7 +6,7 @@
 
 import './style.css';
 import { Store, seed } from './store.js';
-import { Api, live, Player, lines } from './feed.js';
+import { Api, live, Outage, Player, lines } from './feed.js';
 import { Scene } from './scene.js';
 import { Chronicle } from './chronicle.js';
 import { Hud } from './hud.js';
@@ -19,7 +19,6 @@ const query = new URLSearchParams(location.search);
 const key = new URLSearchParams(location.hash.slice(1)).get('k') ?? localStorage.getItem('citadel.key');
 if (key) localStorage.setItem('citadel.key', key);
 const mode = query.has('fixture') ? 'fixture' : query.has('replay') ? 'replay' : 'live';
-const RELOAD_MS = 20000; // an engine gone for less is a restart, not a fault
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 document.body.classList.toggle('calm', calm);
 
@@ -33,7 +32,7 @@ let line = null;
 let scene = null;
 let held = null; // the chat whose readout is open
 let called = false; // the page has started its own call once
-let down = null; // when the engine stopped answering
+const outage = new Outage(); // the engine gone, and what the banner says of it
 let feed = null; // the live feed: { stop, reload }
 let shown = null; // the lane whose conversation the view shows
 
@@ -56,7 +55,7 @@ const act = {
     if (line?.open) return;
     line ??= new Line(api, signal, ctx, (word, detail) => {
       hud.line = word;
-      if (word === 'failed') hud.banner(detail);
+      if (word === 'failed' && !outage.since) hud.banner(detail);
       else if (word === 'open') hud.banner(null);
     });
     await line.start();
@@ -130,8 +129,9 @@ async function send(path, body, method = 'POST') {
     await api.request(method, path, body ?? (method === 'POST' ? {} : undefined));
     return true;
   } catch (err) {
+    if (outage.since) return false; // the outage's own banner stands
     hud.banner(err.message);
-    setTimeout(() => hud.banner(null), 9000);
+    setTimeout(() => outage.since || hud.banner(null), 9000);
     return false;
   }
 }
@@ -222,11 +222,9 @@ async function start() {
         hud.banner('This tab has no current key: open Citadel from Spotlight, or run `uv run citadel up`.');
       }
       else if (word === 'down') {
-        down ??= Date.now();
-        if (Date.now() - down < RELOAD_MS) hud.banner('Loading a new build… the call carries on by itself.', false);
-        else hud.banner('The engine is not answering. Start it with `citadel`; this page reconnects by itself.');
+        hud.banner(...outage.down(Date.now(), detail));
       } else if (word === 'live') {
-        down = null;
+        outage.back();
         hud.banner(null);
         api.get('/api/state').then((s) => (hud.settings = s.settings), () => {});
         // Opening Citadel is the call: the page starts one by itself, once, unless one is open or he muted.

@@ -3,6 +3,7 @@
 // - Api: the engine's HTTP routes and its event socket, every request carrying the page token.
 // - live(store, api, status): history, then the socket, reconnecting for as long as the page is open;
 //   returns { stop, reload }, reload() showing the focused lane's conversation afresh.
+// - Outage: what the page says while the engine is gone: calm while it heals itself, red once it needs its owner.
 // - Player: plays a recorded list of events on its own clock, with seek and speed.
 // - lines(text): a body of JSON lines as a list of events.
 
@@ -74,8 +75,28 @@ export class Api {
   }
 }
 
+const GONE_MS = 60000; // a start that fails is explained by the keeper long before; past this not even the keeper answers
+
+export class Outage {
+  since = null; // when the engine stopped answering
+  cause = null; // why it cannot come back alone, in the keeper's words (it answers 503 in the engine's place)
+
+  // The banner for an engine that does not answer at `now`: its words, and whether it needs him.
+  down(now, cause = null) {
+    this.since ??= now;
+    this.cause = cause ?? this.cause;
+    if (this.cause) return [this.cause, true];
+    if (now - this.since < GONE_MS) return ['Citadel is coming back… the call carries on by itself.', false];
+    return ['Citadel has not come back for a minute. Open Citadel from Spotlight; `uv run citadel status` says why.', true];
+  }
+
+  back() {
+    this.since = this.cause = null;
+  }
+}
+
 // Fills the store from the engine and keeps it filled. `status(word, detail)` is told
-// 'connecting', 'live', 'down' (engine unreachable; it keeps trying) or 'refused' (no valid token).
+// 'connecting', 'live', 'down' (engine unreachable; it keeps trying; `detail` is the cause when the keeper gave one, else null) or 'refused' (no valid token).
 // `renewed()` is called once another engine answers than the first one met: the page's own code may be older than it.
 export async function live(store, api, status, renewed = () => {}) {
   let wait = 500;
@@ -126,10 +147,10 @@ export async function live(store, api, status, renewed = () => {}) {
           status('refused', err.message);
           return;
         }
-        status('down', err.message);
+        status('down', err.status === 503 ? err.message : null);
       }
       if (stopped) return;
-      status('down', 'The engine stopped answering.');
+      status('down', null);
       await new Promise((r) => setTimeout(r, wait));
       wait = Math.min(wait * 2, 2000);
     }
@@ -140,7 +161,7 @@ export async function live(store, api, status, renewed = () => {}) {
     stop: () => {
       stopped = true;
     },
-    reload: () => history().catch((err) => status('down', err.message)),
+    reload: () => history().catch((err) => status('down', err.status === 503 ? err.message : null)),
   };
 }
 
