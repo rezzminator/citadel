@@ -234,6 +234,16 @@ class Gemini(Adapter):
         if service._context:  # pipecat private: none has reached a session switched right after it opened, which has no tool call to forget
             await service._process_completed_function_calls(send_new_results=False)  # pipecat private: the disconnect forgot which tool calls were answered
 
+    async def inform(self, service: Any, text: str) -> bool:
+        if not service.seeded.is_set() or not service._session:  # pipecat private
+            return False
+        try:
+            await service._session.send_client_content(turns={"role": "user", "parts": [{"text": text}]}, turn_complete=False)
+        except Exception as error:  # the socket is going: its own loss is reported by the session, and the caller gives the text again
+            logger.warning(f"the session did not take the context: {key.redact(str(error))}")
+            return False
+        return True
+
     async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:
         """A new model or voice takes a new session, seeded from the pipeline's context: Google's session pages
         do not say a resumed session takes a changed speech_config voice, so no resumption handle is sent."""

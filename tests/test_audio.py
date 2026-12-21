@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import uvicorn
 from microphone import RATE, Microphone
-from test_server import TOKEN, FakeFleet, FakeLedger
+from test_server import TOKEN, FakeFleet, FakeLedger, FakeLinks
 
 from citadel import voice
 from citadel.server import Engine, app_make
@@ -23,7 +23,7 @@ async def served(state):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    engine = Engine(state, port, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger())
+    engine = Engine(state, port, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger(), links=FakeLinks())
     server = uvicorn.Server(uvicorn.Config(app_make(engine), host="127.0.0.1", port=port, log_config=None, timeout_graceful_shutdown=1))
     running = asyncio.ensure_future(server.serve())
 

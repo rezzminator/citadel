@@ -65,6 +65,7 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "memory.forget": {"name": _S, "by": _S},
     "memory.gist": {"chat": _S, "text": _S, "call": _S, "turn": _I, "shared": _B},
     "memory.anchor": {"call": _S, "reason": _S, "chars": _I, "window": _IN},
+    "memory.map": {"call": _S, "chars": _I, "window": _IN},  # the changed fleet map went into the open session; no anchor, which the page shows and sounds
     "memory.frontier": {"lane": _S, "op": _S, "section": _S, "n": _I, "title": _SN, "text": _SN, "by": _S},
     "memory.compact": {"lane": _S, "call": _SN, "add": _I, "edit": _I, "remove": _I, "window": _IN, "chars": _I},
     "lanes": {"lanes": (list,), "focused": _S, "muted": _B},
@@ -74,6 +75,9 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "fleet.snapshot": {"chats": (list,), "failures": (list,)},
     "fleet.change": {"chat": _S, "row": (dict, NULL), "changed": (list,)},
     "fleet.fault": {"machine": _S, "error": _SN},
+    # who messaged whom in the last day: links [{from, to, kind call|spawn, count, last, text}] between chats listed
+    # now (`citadel` is Citadel), messages this hour by project, messages with an end no chat listed, why none could be read
+    "fleet.links": {"links": (list,), "hour": (dict,), "unplaced": _I, "fault": _SN},
     "chat.answered": {"chat": _S, "head": _S, "chars": _I, "seconds": _NN, "watched": _B},
     "chat.renamed": {"chat": _S, "now": _S},  # both machine:name
     "chat.told": {"sender": _S, "text": _S},
@@ -103,6 +107,7 @@ ROW: dict[str, tuple[type, ...]] = {
     "name": _S,
     "state": _S,
     "dir": _SN,
+    "project": _SN,
     "engine": _SN,
     "model": _SN,
     "last_prompt": _SN,
@@ -116,6 +121,7 @@ _ROW = {
     "name": "alpha",
     "state": "working",
     "dir": "~/projects/x",
+    "project": "x",
     "engine": "cc",
     "model": "some-model",
     "last_prompt": "Split the export by month.",
@@ -184,6 +190,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "shared": False,
     },
     "memory.anchor": {"call": "c-1", "reason": "start", "chars": 5200, "window": None},
+    "memory.map": {"call": "c-1", "chars": 1548, "window": 9800},
     "memory.frontier": {"lane": "main", "op": "add", "section": "goals", "n": 1, "title": "Export by month", "text": "Split the export by month.", "by": "voice"},
     "memory.compact": {"lane": "main", "call": "c-1", "add": 3, "edit": 2, "remove": 1, "window": 92400, "chars": 9800},
     "lanes": {"lanes": [{"id": "main", "name": "Citadel", "waiting": 0, "memory": 3}], "focused": "main", "muted": False},
@@ -196,6 +203,12 @@ EXAMPLES: dict[str, dict[str, Any]] = {
     },
     "fleet.change": {"chat": "machine-two:alpha", "row": _ROW, "changed": ["state"]},
     "fleet.fault": {"machine": "machine-three", "error": "timed out"},
+    "fleet.links": {
+        "links": [{"from": "citadel", "to": "machine-two:alpha", "kind": "call", "count": 3, "last": 1766338000, "text": "Split the export by month."}],
+        "hour": {"x": 3},
+        "unplaced": 1,
+        "fault": None,
+    },
     "chat.answered": {
         "chat": "mac:alpha",
         "head": "The export is split by month.",

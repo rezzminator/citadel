@@ -111,11 +111,12 @@ def _write_private_bytes(path: Path, data: bytes) -> None:
 
 
 class Engine:
-    def __init__(self, state: Path, port: int, token: str | None = None, chats: Any = None, fleet: Any = None, ledger: Any = None):
-        """`chats`, `fleet` and `ledger` are built from piece B's modules unless a test hands its own."""
+    def __init__(self, state: Path, port: int, token: str | None = None, chats: Any = None, fleet: Any = None, ledger: Any = None, links: Any = None):
+        """`chats`, `fleet`, `ledger` and `links` are built from piece B's modules unless a test hands its own."""
         from citadel import chats as chat_door
         from citadel.fleet import Fleet
         from citadel.ledger import Ledger
+        from citadel.links import Links
         from citadel.memories import Memories
         from citadel.memory import Memory
 
@@ -133,6 +134,7 @@ class Engine:
         self.watchers: dict[str, str] = {}  # chat → the lane that watched it; shortcut: not kept across restarts, a restart sends answers to the focused lane
         self.chats = chats or chat_door
         self.fleet = fleet or Fleet(self.chats, self.journal, self.ledger)
+        self.links = links or Links(self.chats, self.fleet, self.journal)
         mark = carry_on_take(state)
         self.token = token or mark or secrets.token_urlsafe(24)
         self.carry_on = mark is not None
@@ -146,6 +148,7 @@ class Engine:
         self._opening = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._fleet_task: asyncio.Task | None = None
+        self._links_task: asyncio.Task | None = None
         self._chat_cache: dict[str, tuple[float, dict]] = {}
         self._samples: dict[tuple[str, str], asyncio.Lock] = {}
 
@@ -157,6 +160,7 @@ class Engine:
         _write_private(engine_file(self.state), json.dumps({"pid": os.getpid(), "port": self.port, "key": self.token, "commit": build_commit(Path(citadel.__file__).parents[1])}))
         self._unsubscribe = self.journal.subscribe(self._on_event)
         self._fleet_task = asyncio.ensure_future(self.fleet.run())
+        self._links_task = asyncio.ensure_future(self.links.run())
         if self.word:
             self._spawn(self._spotter_load())
 
@@ -164,10 +168,11 @@ class Engine:
         for call in (self.call, self.asleep):
             if call:
                 await call.close("engine stop")
-        if self._fleet_task:
-            self._fleet_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self._fleet_task
+        for task in (self._fleet_task, self._links_task):
+            if task:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
         self._unsubscribe()
         self.quota.close()
         self.journal.append("engine.stop", reason=reason)
@@ -514,7 +519,7 @@ def app_make(engine: Engine) -> FastAPI:
         return {
             "engine": {"version": citadel.__version__, "pid": os.getpid(), "port": engine.port, "pages": engine.pages},
             "call": engine.call_view(),
-            "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures()},
+            "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures(), "links": engine.links.view()},
             "ledger": engine.ledger.state,
             "frontier": engine.memory.all(),
             "memories": memories_view(),
