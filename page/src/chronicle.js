@@ -3,7 +3,7 @@
 
 import { h, clock, span, count, parts } from './dom.js';
 
-const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', note: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅' };
+const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', memory_write: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅' };
 
 // What a deed is, in words: [while it runs, once it is done].
 function phrase(deed, name) {
@@ -27,10 +27,12 @@ function phrase(deed, name) {
       return [['sending to ', who], ['sent to ', who, a.tell_me ? ' · will say when it answers' : '']];
     case 'chat_status':
       return [['checking ', who], ['checked ', who]];
-    case 'note':
-      if (a.op === 'remove') return [['dropping a note'], [`dropped note [${a.n}]`]];
-      if (a.op === 'edit') return [['changing a note'], [`changed note [${a.n}]`]];
-      return a.chat ? [['noting on ', who], ['noted on ', who]] : [['noting'], ['noted']];
+    case 'memory_write':
+      return [['writing a memory'], [`wrote the memory “${a.name ?? ''}”`]];
+    case 'memory_open':
+      return [[`opening the memory “${a.name ?? ''}”`], [`opened the memory “${a.name ?? ''}”`]];
+    case 'memory_forget':
+      return [[`forgetting “${a.name ?? ''}”`], [`forgot “${a.name ?? ''}”`]];
     case 'order':
       if (a.op === 'remove') return [['dropping an order'], [`dropped order [${a.n}]`]];
       if (a.op === 'edit') return [['changing an order'], [`changed order [${a.n}]`]];
@@ -132,10 +134,12 @@ export class Chronicle {
         return h('div', { class: 'line error' }, h('header', {}, h('i', {}, '!'), `failed: ${it.where}`, at), h('p', {}, it.text));
       case 'fault':
         return h('div', { class: `line small${it.error ? ' bad' : ''}` }, it.error ? `${it.machine} could not be listed: ${it.error}` : `${it.machine} answers again`, at);
-      case 'memory': {
-        const did = { add: it.what === 'order' ? 'standing order' : 'noted', edit: `${it.what} changed`, remove: `${it.what} dropped` }[it.op];
-        return h('div', { class: 'line memory' }, h('header', {}, h('i', {}, it.what === 'order' ? '§' : '✎'), `${did} [${it.n}]`, it.chat ? [' on ', this.name(it.chat)] : null, at), it.text ? h('p', {}, it.text) : null);
+      case 'order': {
+        const did = { add: 'standing order', edit: 'order changed', remove: 'order dropped' }[it.op];
+        return h('div', { class: 'line memory' }, h('header', {}, h('i', {}, '§'), `${did} [${it.n}]`, at), it.text ? h('p', {}, it.text) : null);
       }
+      case 'remembered':
+        return h('div', { class: 'line remembered' }, it.text, at);
       case 'compact':
         return h('div', { class: 'line small compact' }, `memory compacted · ${it.window == null ? '—' : count(it.window)} tokens → ${count(it.chars)} characters · +${it.add} ✎${it.edit} −${it.remove}`, at);
       case 'anchor': {
@@ -189,7 +193,7 @@ export class Chronicle {
       who.onclick = (e) => (e.stopPropagation(), this.onChat(it.chat));
     }
     el.querySelector('.meta').textContent = [machine, it.running ? 'running' : span(it.seconds), it.running || it.ok ? null : 'failed'].filter(Boolean).join(' · ');
-    const carry = it.tool === 'chat_send' ? it.args.prompt : it.tool === 'note' || it.tool === 'order' ? it.args.text : it.running ? '' : it.ok ? it.result : it.error ?? it.result;
+    const carry = it.tool === 'chat_send' ? it.args.prompt : it.tool === 'order' ? it.args.text : it.running ? '' : it.ok ? it.result : it.error ?? it.result;
     el.querySelector('.carry').textContent = carry ?? '';
     const more = el.querySelector('.more');
     more.replaceChildren(block('what the voice asked for', JSON.stringify(it.args ?? {}, null, 2)));
