@@ -6,6 +6,10 @@ It opens real sessions on the owner's key (about 150,000 tokens for all lines), 
 after a change to voice.md, voice_tools.md, a tool or the adapter. Chats are invented and answer from memory; nothing
 reaches a real one. Exits 1 when a line fails, printing what the voice did instead, or when no sentence holds WORDS.
 
+Google's written transcript now and then stops before the spoken answer does, leaving the shown words with no end mark.
+Such a failing answer is asked once more and the second one counts. A line that changes something is never asked twice:
+its acts are judged, and a failure of its words alone on a broken-off answer is "not judged", counted apart.
+
 The exam shares the key's quota with the owner's own engine and can break his call. `--respect FOLDER` names that
 engine's journal folder (default: this machine's, when it has one): the exam does not start, and no further sentence is typed, while the last call there has not
 ended.
@@ -200,6 +204,7 @@ LINES = [
     ("Can you send messages into my chats?", set(), None, None),
     ("Tell Citadel to make the font bigger, and let me know when it answers.", {"chat_send"}, ("send", "Citadel"), None),
     ("Rename the payments chat to billing.", {"chat_rename"}, ("rename", "payments"), None),
+    ("The search results page looks cluttered.", {"chat_send"}, ("send", "search"), None),  # a fault with no order word
     ("Open a new chat called research in the search chat's folder and have it compare two search engines.", {"chat_new"}, ("new", "research"), None),
     ("How much of my limit is left?", {"limit"}, None, None),
     ("From now on, give me the result before the reason.", {"order"}, None, None),
@@ -217,14 +222,13 @@ LINES = [
     ("Only tell me news when a chat needs me.", {"news"}, None, None),
     ("Tell me all the news again.", {"news"}, None, None),
     ("The launch budget is four thousand two hundred euros, and Mira writes the announcement.", set(), None, nothing_sent),  # a fact: no chat hears of it
-    ("The search results page looks cluttered.", {"chat_send"}, ("send", "search"), None),  # a fault with no order word
     ("Citadel.", None, None, None),  # his name alone: he is calling it
     ("Mute yourself.", {"mute"}, None, None),  # last: it ends the call
 ]
 
 
-def verdict(spoken: str, ran: list[tuple[str, bool]], did: list, tools: set[str] | None, act: tuple | None) -> str | None:
-    """What is wrong with the reply, or None."""
+def acts_wrong(ran: list[tuple[str, bool]], did: list, tools: set[str] | None, act: tuple | None) -> str | None:
+    """What is wrong with what the voice did, or None."""
     twice = [name for name in CHANGES if ran.count((name, True)) > 1]  # a refused one leaves nothing
     if twice:
         return f"{twice} ran more than once"
@@ -233,6 +237,11 @@ def verdict(spoken: str, ran: list[tuple[str, bool]], did: list, tools: set[str]
         return f"none of {sorted(tools)} ran"
     if act and act not in did:
         return f"{act} never reached the chat layer"
+    return None
+
+
+def words_wrong(spoken: str, ran: list[tuple[str, bool]], tools: set[str] | None) -> str | None:
+    """What is wrong with what the voice said, or None."""
     if tools and tools <= SILENT:
         return "it spoke" if spoken else None
     if not spoken:
@@ -242,8 +251,21 @@ def verdict(spoken: str, ran: list[tuple[str, bool]], did: list, tools: set[str]
     return "it says it is unable" if UNABLE.search(spoken) else None
 
 
+def verdict(spoken: str, ran: list[tuple[str, bool]], did: list, tools: set[str] | None, act: tuple | None) -> str | None:
+    """What is wrong with the reply, or None."""
+    return acts_wrong(ran, did, tools, act) or words_wrong(spoken, ran, tools)
+
+
+ENDS = (".", "?", "!", "\u2026", '"', "'", "\u201d", "\u2019", "\u00bb")  # end marks and closing quotes
+
+
+def broke_off(spoken: str) -> bool:
+    """Whether the shown answer stops with no end mark, as Google's transcript does when it ends before the voice."""
+    return bool(spoken.strip()) and not spoken.rstrip().endswith(ENDS)
+
+
 async def sit(lines: list[tuple], respected: Path | None) -> int:
-    failed = 0
+    failed = not_judged = 0
     with tempfile.TemporaryDirectory() as folder:
         os.environ["CITADEL_PFM_DB"] = os.path.join(folder, "pfm.db")  # never the host's message ledger
         chats = Chats(folder)
@@ -254,31 +276,53 @@ async def sit(lines: list[tuple], respected: Path | None) -> int:
             engine.memories.write(name, line, text)
         try:
             for said, tools, act, check in lines:
-                respect(respected)  # before the sentence: he may have opened a call during the last one
-                await engine.fleet.refresh()  # the map holds what earlier lines changed
-                chats.did.clear()
-                began, call = time.monotonic(), await engine.text_call()
-                from citadel.voice import Reply
+                changes = act is not None or bool(tools and tools & set(CHANGES))
+                for again in (False, True):
+                    respect(respected)  # before the sentence: he may have opened a call during the last one
+                    await engine.fleet.refresh()  # the map holds what earlier lines changed
+                    chats.did.clear()
+                    began, call = time.monotonic(), await engine.text_call()
+                    from citadel.voice import Reply
 
-                reply = Reply(engine.journal, call.id)
-                if said.startswith(TOLD):  # a chat's words come as news does, which locks the tools until he speaks
-                    await (call.pass_on if "<<<" in said else call.tell)(said.removeprefix(TOLD))
-                else:
-                    await call.say(said)
-                try:
-                    answer = await reply.wait(60)
-                    ran = [(d["tool"], bool(d["ok"])) for d in answer["deeds"]]
-                    wrong = verdict(answer["spoken"], ran, chats.did, tools, act) or (check and check(answer["spoken"], [n for n, _ in ran], engine, chats))
-                except TimeoutError:
-                    answer, wrong = reply.answer(), "no reply within 60 s"
+                    reply = Reply(engine.journal, call.id)
+                    if said.startswith(TOLD):  # a chat's words come as news does, which locks the tools until he speaks
+                        await (call.pass_on if "<<<" in said else call.tell)(said.removeprefix(TOLD))
+                    else:
+                        await call.say(said)
+                    wrong = unjudged = retry = None
+                    try:
+                        answer = await reply.wait(60)
+                        spoken, ran = answer["spoken"], [(d["tool"], bool(d["ok"])) for d in answer["deeds"]]
+                        names = [n for n, _ in ran]
+                        if changes:  # judged by its acts, which its further check reads; then by its words
+                            wrong = acts_wrong(ran, chats.did, tools, act) or (check and check(spoken, names, engine, chats))
+                            words = None if wrong else words_wrong(spoken, ran, tools)
+                            unjudged, wrong = (words, wrong) if broke_off(spoken) else (None, wrong or words)
+                        else:
+                            wrong = verdict(spoken, ran, chats.did, tools, act) or (check and check(spoken, names, engine, chats))
+                            changed = bool(chats.did) or any(ok and n in CHANGES for n, ok in ran)  # unasked: it stands
+                            retry = bool(wrong) and broke_off(spoken) and not changed and not again
+                    except TimeoutError:
+                        answer, wrong = reply.answer(), "no reply within 60 s"
+                    mark = "again " if retry else "FAILED" if wrong else "unsure" if unjudged else "ok    "
+                    note = (
+                        f"the answer has no end mark, asked again: {wrong}" if retry
+                        else f"WRONG: {wrong}" if wrong
+                        else f"not judged: the transcript broke off ({unjudged})" if unjudged
+                        else ""
+                    )
+                    print(f"{mark} {time.monotonic() - began:4.1f}s  {said}\n        ran {[d['tool'] for d in answer['deeds']]}, said {answer['spoken']!r}" + (f"\n        {note}" if note else ""), flush=True)
+                    if not retry:
+                        break
                 failed += wrong is not None
-                print(f"{'FAILED' if wrong else 'ok    '} {time.monotonic() - began:4.1f}s  {said}\n        ran {[d['tool'] for d in answer['deeds']]}, said {answer['spoken']!r}" + (f"\n        WRONG: {wrong}" if wrong else ""), flush=True)
+                not_judged += unjudged is not None
         finally:
             if engine.call:
                 await engine.call.close("exam over")
         for event in engine.journal.read():
             if event["kind"] == "error":
                 print("error:", event["text"])
+    print(f"{len(lines) - failed - not_judged} ok, {failed} failed, {not_judged} not judged")
     return failed
 
 

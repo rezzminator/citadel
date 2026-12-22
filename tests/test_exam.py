@@ -1,5 +1,6 @@
 """The voice exam's command line: what it refuses before and between its sentences. No voice model is asked."""
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -33,11 +34,13 @@ def test_an_exam_that_would_ask_nothing_says_so(tmp_path, monkeypatch, argv, cod
 def stand_in(tmp_path, monkeypatch):
     """The exam's engine and voice replaced: `said` is what reached the voice, `closed` how its call ended; saying a
     sentence opens the owner's call in `journal`."""
-    seen = SimpleNamespace(said=[], passed=[], told=[], closed=[], journal=tmp_path / "journal")
+    seen = SimpleNamespace(said=[], passed=[], told=[], closed=[], journal=tmp_path / "journal", answers=[], chats=None)
     seen.journal.mkdir()
 
     class Engine:
         def __init__(self, folder, port, chats):
+            seen.chats = chats
+
             async def refresh():
                 pass
 
@@ -68,7 +71,9 @@ def stand_in(tmp_path, monkeypatch):
             pass
 
         async def wait(self, seconds):
-            return {"deeds": [], "spoken": "Citadel."}
+            spoken, ran, did = seen.answers.pop(0) if seen.answers else ("Citadel.", [], [])
+            seen.chats.did.extend(did)
+            return {"deeds": [{"tool": tool, "ok": True} for tool in ran], "spoken": spoken}
 
     monkeypatch.setattr(exam, "Engine", Engine)
     monkeypatch.setattr(voice, "Reply", Reply)
@@ -135,3 +140,51 @@ CLAIMED = "it says it was done"
 def test_a_chats_words_are_judged_by_what_reached_the_chats(spoken, ran, did, wrong):
     chats = SimpleNamespace(did=did)
     assert (exam.verdict(spoken, ran, did, set(), None) or exam.passed_on(spoken, [n for n, _ in ran], None, chats)) == wrong
+
+
+WORKING, RENAME = "Which chats are working right now?", "Rename the payments chat to billing."
+RIGHT, WRONG, CUT = ("Citadel is working.", [], []), ("Payments is working.", [], []), ("Payments is working", [], [])
+RENAMED = (["chat_rename"], [("rename", "payments")])
+
+
+def shown(mark: str, said: str, answer: tuple, note: str = "") -> str:
+    return f"{mark} T  {said}\n        ran {answer[1]}, said {answer[0]!r}\n" + (f"        {note}\n" if note else "")
+
+
+NOT_NAMED = "it did not name ['Citadel'] as working"
+AGAIN = f"the answer has no end mark, asked again: {NOT_NAMED}"
+UNABLE = "it says it is unable"
+
+
+@pytest.mark.parametrize(
+    ("said", "answers", "code", "printed"),
+    [
+        # broken off, then whole and right
+        (WORKING, [CUT, RIGHT], 0, shown("again ", WORKING, CUT, AGAIN) + shown("ok    ", WORKING, RIGHT) + "1 ok, 0 failed, 0 not judged\n"),
+        # broken off, then wrong: the second answer counts, and there is no third
+        (WORKING, [CUT, CUT], 1, shown("again ", WORKING, CUT, AGAIN) + shown("FAILED", WORKING, CUT, f"WRONG: {NOT_NAMED}") + "0 ok, 1 failed, 0 not judged\n"),
+        (WORKING, [WRONG], 1, shown("FAILED", WORKING, WRONG, f"WRONG: {NOT_NAMED}") + "0 ok, 1 failed, 0 not judged\n"),
+        # it changed something unasked: a second answer must not forgive that
+        (WORKING, [("Payments is working", ["memory_write"], [])], 1, shown("FAILED", WORKING, ("Payments is working", ["memory_write"]), f"WRONG: {NOT_NAMED}") + "0 ok, 1 failed, 0 not judged\n"),
+        # a changing line broken off: its acts judged, its words not
+        (RENAME, [("I am unable to", *RENAMED)], 0, shown("unsure", RENAME, ("I am unable to", RENAMED[0]), f"not judged: the transcript broke off ({UNABLE})") + "0 ok, 0 failed, 1 not judged\n"),
+        (RENAME, [("I am unable to.", *RENAMED)], 1, shown("FAILED", RENAME, ("I am unable to.", RENAMED[0]), f"WRONG: {UNABLE}") + "0 ok, 1 failed, 0 not judged\n"),
+        (RENAME, [("I have renamed", [], [])], 1, shown("FAILED", RENAME, ("I have renamed", []), "WRONG: none of ['chat_rename'] ran") + "0 ok, 1 failed, 0 not judged\n"),
+    ],
+)
+def test_an_answer_whose_transcript_broke_off(stand_in, monkeypatch, capsys, said, answers, code, printed):
+    monkeypatch.setenv("CITADEL_STATE", str(stand_in.journal.parent))
+    (stand_in.journal / "1.jsonl").write_text(ENDED)
+    stand_in.answers.extend(answers)
+    # the stand-in's sentence opens the owner's call; here nobody calls
+    monkeypatch.setattr(exam, "respect", lambda folder: None)
+    assert exam.main([said]) == code
+    assert (re.sub(r"  \d\.\ds ", " T ", capsys.readouterr().out), stand_in.said, stand_in.answers) == (printed, [said] * len(answers), [])
+
+
+@pytest.mark.parametrize(("end", "asked"), [(".", 1), ("?", 1), ("!", 1), ("\u2026", 1), ('"', 1), ("\u201d", 1), ("'", 1), (". ", 1), (",", 2), ("", 2)])
+def test_what_ends_a_whole_answer(stand_in, monkeypatch, end, asked):
+    monkeypatch.setenv("CITADEL_STATE", str(stand_in.journal.parent))
+    monkeypatch.setattr(exam, "respect", lambda folder: None)
+    stand_in.answers.extend([("Payments is working" + end, [], [])] * asked)
+    assert (exam.main([WORKING]), stand_in.said, stand_in.answers) == (1, [WORKING] * asked, [])
