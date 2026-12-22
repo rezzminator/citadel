@@ -23,16 +23,16 @@ def model():
 @pytest.mark.parametrize(
     ("said", "recording", "wakes"),
     [
-        ("Citadel", "samantha_word", 1),  # "Citadel"
-        ("Citadel", "eddy_word", 1),
-        ("Citadel", "daniel_word", 1),
-        ("Citadel", "anna_word", 1),  # a German voice
-        ("Citadel", "rishi_ask", 1),  # "Citadel, what is running?"
-        ("Citadel", "samantha_near", 0),  # "Sit it down on the table."
-        ("Citadel", "daniel_near", 0),  # "He sat at Dell all day."
-        ("Citadel", "karen_other", 0),  # "Open the window, Jupiter is up."
-        ("jupiter", "karen_other", 1),  # another wake word, by its spelling
-        ("jupiter", "samantha_word", 0),
+        ("Citadel", "word_heart", 1),  # "Citadel"
+        ("Citadel", "word_michael", 1),
+        ("Citadel", "word_george", 1),  # a British voice
+        ("Citadel", "word_dora", 1),  # a Spanish voice
+        ("Citadel", "ask_alpha", 1),  # "Citadel, what is running?"
+        ("Citadel", "near_table_heart", 0),  # "Sit it down on the table."
+        ("Citadel", "near_dell_george", 0),  # "He sat at Dell all day."
+        ("Citadel", "other_jupiter_emma", 0),  # "Open the window, Jupiter is up."
+        ("jupiter", "other_jupiter_emma", 1),  # another wake word, by its spelling
+        ("jupiter", "word_heart", 0),
     ],
 )
 def test_the_word_wakes_wherever_it_falls(model, said, recording, wakes):
