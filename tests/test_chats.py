@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import stat
 
 import pytest
@@ -144,11 +145,34 @@ def test_list_reads_every_chat_of_every_machine(pfm):
     pfm(ls={"out": json.dumps(LISTING)})
     rows, failures = run(chats.list())
     assert rows == [
-        {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "working", "dir": "~/projects/x", "last_prompt": "p" * 200},
-        {"id": "machine-two:beta", "machine": "machine-two", "name": "beta", "state": "idle", "dir": None, "last_prompt": None},
+        {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "working", "dir": "~/projects/x", "project": "x", "last_prompt": "p" * 200},
+        {"id": "machine-two:beta", "machine": "machine-two", "name": "beta", "state": "idle", "dir": None, "project": None, "last_prompt": None},
     ]
     assert failures == []
     assert pfm.calls() == [["chat", "ls", "--all", "--json"]]
+
+
+@pytest.mark.parametrize(
+    ("folder", "root", "name"),
+    [
+        ("~/projects/acme/acme-hub", "~/projects/acme/acme-hub", "acme-hub"),
+        ("~/projects/x/", "~/projects/x", "x"),
+        ("~/projects/x/.worktrees/feature-a", "~/projects/x", "x"),
+        ("~/projects/x/.worktrees/feature-a/sub", "~/projects/x", "x"),
+        ("~/projects/x/.claude/worktrees/agent-1", "~/projects/x", "x"),
+        ("/srv/repo/.worktrees/a", "/srv/repo", "repo"),
+        ("~", "~", "home"),
+        ("~/", "~", "home"),
+        ("HOME", "HOME", "home"),
+        ("/", "/", "/"),
+        (None, None, None),
+        ("", None, None),
+    ],
+)
+def test_a_folder_belongs_to_the_project_of_its_repository(folder, root, name):
+    home = os.path.expanduser("~")
+    folder = home if folder == "HOME" else folder
+    assert (chats.project_root(folder), chats.project(folder)) == ((home if root == "HOME" else root), name)
 
 
 FAILURES = [
@@ -299,3 +323,40 @@ def test_a_chat_without_an_answer_yet_is_told_from_a_read_that_failed(pfm, said,
     with pytest.raises(chats.ChatError) as failed:
         run(chats.last("machine-two:alpha"))
     assert (type(failed.value), str(failed.value)) == (raised, said)
+
+
+RULE = "─" * 40
+ASKED = [  # (the chat's screen, the question open on it)
+    (f"❯ Ask me\n  Thought for 4s\n{RULE}\n  Ask · Banner color\n\n  Red or blue for the banner?\n  Pick one.\n\n  ❯ 1. Red\n    2. Blue\n  ↑/↓ to navigate · enter to select · esc to cancel\n{RULE}\n", "Red or blue for the banner? Pick one."),
+    (f"{RULE}\n  Proceed?\n  ❯ 1. Yes\n    2. No\n  Esc to cancel\n", "Proceed?"),
+    (f"❯ 1. fix the parser\n  Done.\n{RULE}\n❯\n{RULE}\n  bypass permissions on\n", None),  # his own numbered prompt
+    (f"{RULE}\n❯\n{RULE}\n", None),
+]
+
+
+@pytest.mark.parametrize(("screen", "question"), ASKED)
+def test_an_open_dialog_is_read_from_the_screen(pfm, screen, question):
+    pfm(capture={"out": screen})
+    assert run(chats.dialog("machine-one:alpha")) == question
+
+
+WATCH_LINES = [
+    ("SEEN alpha: a b working", ("SEEN", "alpha: a b", "working", {})),
+    ("SEEN alpha idle idle_seconds=4 error=api_error", ("SEEN", "alpha", "error", {"idle_seconds": "4", "error": "api_error"})),
+    ('IDLE alpha one idle_seconds=2 lost_note="its pane = gone"', ("IDLE", "alpha one", "idle", {"idle_seconds": "2", "lost_note": "its pane = gone"})),
+    ("QUIET alpha quiet_seconds=901", ("QUIET", "alpha", "quiet", {"quiet_seconds": "901"})),
+    ("EXIT alpha", ("EXIT", "alpha", "dead", {})),
+    ("ERROR alpha its pane cannot be read", ("ERROR", "alpha its pane cannot be read", None, {})),
+]
+
+
+@pytest.mark.parametrize(("line", "read"), WATCH_LINES)
+def test_a_watcher_line_is_read_whole(line, read):
+    assert chats.parse_watch(line) == read
+
+
+@pytest.mark.parametrize("line", ["MOVED alpha", "SEEN alpha", "WORKING", ""])
+def test_a_watcher_line_nobody_knows_is_an_error(line):
+    with pytest.raises(chats.ChatError) as unknown:
+        chats.parse_watch(line)
+    assert str(unknown.value) == f"pfm chat watch printed an unknown line: {line!r}"

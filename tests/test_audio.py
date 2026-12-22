@@ -11,10 +11,11 @@ import httpx
 import uvicorn
 import pytest
 from microphone import RATE, Microphone, at_level, hiss, samples_of
-from test_server import TOKEN, FakeFleet, FakeLedger
+from test_server import TOKEN, FakeFleet, FakeLedger, FakeLinks
 
 from citadel import hearing, voice
 from citadel.server import Engine, app_make
+from citadel.told import handed_words
 
 SPEECH = Path(__file__).parent / "fixtures" / "speech.wav"
 
@@ -25,7 +26,7 @@ async def served(state):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    engine = Engine(state, port, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger())
+    engine = Engine(state, port, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger(), links=FakeLinks())
     server = uvicorn.Server(uvicorn.Config(app_make(engine), host="127.0.0.1", port=port, log_config=None, timeout_graceful_shutdown=1))
     running = asyncio.ensure_future(server.serve())
 
@@ -78,13 +79,14 @@ class Word:
 def test_his_speech_is_heard_and_answered_in_every_tab_through_switches_a_reset_mutes_and_restarts_and_never_while_muted(tmp_path, monkeypatch, adapter_fake):
     monkeypatch.setenv("CITADEL_ADAPTER", "fake")
     turn = ("his words", "Heard: his words")
-    told, tell = [], voice.Call.tell
+    told, pass_on = [], voice.Call.pass_on
+    monkeypatch.setattr("fake_adapter.Service.told", staticmethod(lambda text: "It is green."))  # the voice says a chat's message
 
     async def telling(call, text):
         told.append((text, len(heard(call.engine))))  # with how many answers he had heard by then
-        await tell(call, text)
+        await pass_on(call, text)
 
-    monkeypatch.setattr(voice.Call, "tell", telling)
+    monkeypatch.setattr(voice.Call, "pass_on", telling)
 
     quiet = tmp_path / "quiet.wav"  # longer than the ear keeps, so the word's replay holds nothing said before it
     with wave.open(str(quiet), "wb") as file:
@@ -127,7 +129,8 @@ def test_his_speech_is_heard_and_answered_in_every_tab_through_switches_a_reset_
                 before = len(heard(engine))
                 await speak(engine, microphone, word=True)
                 await until(lambda: told, "the news that waited being told", engine)
-                assert told == [("Held for him until now: build says: it is green", before + 1)]
+                assert told == [(handed_words({"t": time.time(), "sender": "build", "text": "it is green"}), before + 1)]
+                await until(lambda: len(heard(engine)) > before + 1 and not engine.call.voice_on, "the message being said", engine)
                 told.clear()
                 await http.post("/api/mute", json={"muted": True})
                 await http.post("/api/focus", json={"lane": "main"})
@@ -141,10 +144,11 @@ def test_his_speech_is_heard_and_answered_in_every_tab_through_switches_a_reset_
             engine.spotter = Word()
             await speak(engine, microphone, word=True)
             await stop()  # with the page's line still open
+            assert not told, f"a message already said was passed on again: {told}"
             return lane, heard(engine), [e["reason"] for e in engine.journal.read() if e["kind"] == "call.end"], [e["text"] for e in engine.journal.read() if e["kind"] == "error"]
 
     lane, turns, ends, errors = asyncio.run(scene())
-    assert turns == [("main", *turn), (lane, *turn), (lane, *turn), (lane, *turn), ("main", *turn), ("main", *turn), ("main", *turn)]
+    assert turns == [("main", *turn), (lane, *turn), (lane, *turn), (lane, *turn), (lane, None, "Heard: It is green."), ("main", *turn), ("main", *turn), ("main", *turn)]
     assert ends == ["switched", "switched", "switched", "reset", "muted", "muted", "muted", "muted", "engine stop"]
     assert errors == []
 
@@ -224,3 +228,53 @@ def test_a_microphone_that_roars_or_dies_is_named_and_a_session_that_does_not_re
     assert turns == [("main", "his words", "Heard: his words")]
     assert judged == [(state, "Desk Microphone") for state in ("roaring", "well", "silent", "well")]
     assert (sessions, view) == (1, ("Desk Microphone", "well", ""))
+
+
+def test_cut_words_and_a_session_that_does_not_react_at_once_end_in_one_fresh_session_that_hears_him(tmp_path, monkeypatch, adapter_fake):
+    monkeypatch.setenv("CITADEL_ADAPTER", "fake")
+    monkeypatch.setattr(hearing, "REACT_SECONDS", 0.5)
+
+    async def scene():
+        async with served(tmp_path) as (engine, http, _), Microphone(http) as microphone:
+            microphone.track.room = hiss(-70)
+            await until(lambda: engine.call and (engine.hearing.level or -120) > -90, "the room being heard", engine)
+            adapter_fake.deaf, before = True, len(adapter_fake.resumes)
+            await microphone.say(SPEECH)
+            await until(lambda: stops(engine) == 1, "the end of his speech", engine)
+            assert heard(engine) == []
+            engine.call._babbled("nobody said this " * 20, 1.0)
+            await until(lambda: heard(engine) and not (engine.call.voice_on or engine.call._tasks), "an answer, and every restart over", engine)
+            return heard(engine), len(adapter_fake.resumes) - before, engine.call._handle() is not None
+
+    assert asyncio.run(scene()) == ([("main", "his words", "Heard: his words")], 1, True)
+
+
+def test_a_mute_before_the_session_reacted_opens_no_session_and_says_nothing_again(tmp_path, monkeypatch, adapter_fake):
+    monkeypatch.setenv("CITADEL_ADAPTER", "fake")
+    monkeypatch.setattr(hearing, "REACT_SECONDS", 1.0)
+
+    listened = []
+
+    class Loudness(Word):
+        def hears(self, pcm):
+            listened.append(hearing.level_of(pcm))
+            return False
+
+    async def scene():
+        async with served(tmp_path) as (engine, http, _), Microphone(http) as microphone:
+            microphone.track.room = hiss(-70)
+            await until(lambda: engine.call and (engine.hearing.level or -120) > -90, "the room being heard", engine)
+            adapter_fake.deaf, before = True, len(adapter_fake.resumes)
+            await microphone.say(SPEECH)
+            await until(lambda: stops(engine) == 1, "the end of his speech", engine)
+            assert engine.call.listener.owed
+            engine.spotter = Loudness()
+            await http.post("/api/mute", json={"muted": True})
+            await microphone.say(hiss(-70, 2))  # past the time the session had to react
+            muted = (engine.call, engine.asleep.llm.resting, len(adapter_fake.resumes) - before, max(listened) < -60)  # the wake word's ear got the room, not his words again
+            await http.post("/api/mute", json={"muted": False})
+            await microphone.say(SPEECH)
+            await until(lambda: heard(engine), "an answer once unmuted", engine)
+            return muted, heard(engine)
+
+    assert asyncio.run(scene()) == ((None, True, 0, True), [("main", "his words", "Heard: his words")])

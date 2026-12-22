@@ -4,19 +4,21 @@
 - app_make: the FastAPI app over an Engine; every /api/* route checks the page token.
 - serve: the engine in the foreground on 127.0.0.1 (`citadel serve`), logging redacted to /tmp/citadel/engine.log.
 - log_line: a log line with the key and the page token hidden.
-- state_dir, engine_file, settings_load: where the state lives and what a running engine wrote.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hmac
 import json
 import logging
 import os
 import re
 import secrets
+import socket
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -32,79 +34,21 @@ from citadel import ear, key, voice, window
 from citadel.app import head as build_commit
 from citadel.hearing import Hearing
 from citadel.journal import Journal
+from citadel.keeper import lock, port
 from citadel.lanes import LaneError, Lanes
 from citadel.memory import SECTIONS
 from citadel.quota import Quota
+from citadel.state import PAGE, carry_on_mark, carry_on_take, engine_file, log_file, settings_load, state_dir, write_private
+from citadel.told import Refused, Teller
 
-PAGE = Path(__file__).parent.parent / "page"
 ASK_SECONDS = 180
 CHAT_CACHE_SECONDS = 5
-CARRY_ON = "carry-on"  # the mark `citadel restart` leaves in the state directory: the stopped engine's page key
 SAMPLE = "Good evening, my friend. I am {voice}, and the citadel is listening."
 NOT_BUILT = """<!doctype html><title>Citadel</title>
 <body style="font-family: sans-serif; padding: 2em">
 <h1>Citadel</h1><p>The view is not built.</p>
 <p>Build it with <code>bun install &amp;&amp; bun run build</code> in <code>page/</code>, or run <code>citadel up</code>.</p>
 </body>"""
-
-
-def state_dir() -> Path:
-    base = os.environ.get("CITADEL_STATE") or Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state") / "citadel"
-    return Path(base).expanduser()
-
-
-def log_file() -> Path:
-    """engine.log lives in /tmp/citadel (CITADEL_LOG_DIR overrides), so it is found at once when a call breaks."""
-    return Path(os.environ.get("CITADEL_LOG_DIR") or "/tmp/citadel") / "engine.log"
-
-
-def engine_file(state: Path) -> Path:
-    return state / "engine.json"
-
-
-def carry_on_mark(state: Path, page_key: str) -> None:
-    _write_private(state / CARRY_ON, page_key)
-
-
-def carry_on_take(state: Path) -> str | None:
-    """The page key of the engine `citadel restart` stopped ("" when none ran), or None without a restart; the mark
-    is used once. With it the first call carries on the last one, and the open page, its key still good, reloads itself."""
-    mark = state / CARRY_ON
-    try:
-        page_key = mark.read_text(encoding="utf-8").strip()
-        mark.unlink()
-        return page_key
-    except FileNotFoundError:
-        return None
-
-
-def settings_load(state: Path) -> dict[str, str]:
-    """settings.json's adapter, model and voice, else CITADEL_ADAPTER, CITADEL_MODEL and CITADEL_VOICE,
-    else the defaults; a model or voice the adapter does not offer gives way to the adapter's default.
-    Raises ValueError for an adapter that is not registered."""
-    try:
-        stored = json.loads((state / "settings.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        stored = {}
-    name = stored.get("adapter") or os.environ.get("CITADEL_ADAPTER") or adapters.DEFAULT
-    found = adapters.load(name)
-    model = stored.get("model") or os.environ.get("CITADEL_MODEL") or found.model
-    voice_name = stored.get("voice") or os.environ.get("CITADEL_VOICE") or found.voice
-    if not found.model_of(model):
-        logger.warning(f"{found.label} offers no model {model!r}; using {found.model}")
-        model = found.model
-    if voice_name not in {v.id for v in found.voices}:
-        logger.warning(f"{found.label} offers no voice {voice_name!r}; using {found.voice}")
-        voice_name = found.voice
-    return {"adapter": name, "model": model, "voice": voice_name}
-
-
-def _write_private(path: Path, text: str) -> None:
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as file:
-        file.write(text)
-    os.replace(tmp, path)
 
 
 def _write_private_bytes(path: Path, data: bytes) -> None:
@@ -116,13 +60,15 @@ def _write_private_bytes(path: Path, data: bytes) -> None:
 
 
 class Engine:
-    def __init__(self, state: Path, port: int, token: str | None = None, chats: Any = None, fleet: Any = None, ledger: Any = None):
-        """`chats`, `fleet` and `ledger` are built from piece B's modules unless a test hands its own."""
+    def __init__(self, state: Path, port: int, token: str | None = None, chats: Any = None, fleet: Any = None, ledger: Any = None, links: Any = None):
+        """`chats`, `fleet`, `ledger` and `links` are built from piece B's modules unless a test hands its own."""
         from citadel import chats as chat_door
         from citadel.fleet import Fleet
         from citadel.ledger import Ledger
+        from citadel.links import Links
         from citadel.memories import Memories
         from citadel.memory import Memory
+        from citadel.news import News
 
         self.state, self.port = state, port
         self.state.mkdir(parents=True, exist_ok=True)
@@ -138,6 +84,9 @@ class Engine:
         self.watchers: dict[str, str] = {}  # chat → the lane that watched it; shortcut: not kept across restarts, a restart sends answers to the focused lane
         self.chats = chats or chat_door
         self.fleet = fleet or Fleet(self.chats, self.journal, self.ledger)
+        self.news = News(self, state / "news.json")
+        self.teller = Teller(self)
+        self.links = links or Links(self.chats, self.fleet, self.journal)
         mark = carry_on_take(state)
         self.token = token or mark or secrets.token_urlsafe(24)
         self.carry_on = mark is not None
@@ -152,6 +101,7 @@ class Engine:
         self._opening = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._fleet_task: asyncio.Task | None = None
+        self._links_task: asyncio.Task | None = None
         self._chat_cache: dict[str, tuple[float, dict]] = {}
         self._samples: dict[tuple[str, str], asyncio.Lock] = {}
 
@@ -160,9 +110,11 @@ class Engine:
         dead = self.ledger.state.get("call")
         if dead:  # the engine before this one died with a call open: it ended then
             self.journal.append("call.end", call=dead, reason="engine died")
-        _write_private(engine_file(self.state), json.dumps({"pid": os.getpid(), "port": self.port, "key": self.token, "commit": build_commit(Path(citadel.__file__).parents[1])}))
+        write_private(engine_file(self.state), json.dumps({"pid": os.getpid(), "port": self.port, "key": self.token, "commit": build_commit(Path(citadel.__file__).parents[1])}))
         self._unsubscribe = self.journal.subscribe(self._on_event)
+        self.teller.start()
         self._fleet_task = asyncio.ensure_future(self.fleet.run())
+        self._links_task = asyncio.ensure_future(self.links.run())
         if self.word:
             self._spawn(self._spotter_load())
 
@@ -170,13 +122,16 @@ class Engine:
         for call in (self.call, self.asleep):
             if call:
                 await call.close("engine stop")
-        if self._fleet_task:
-            self._fleet_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self._fleet_task
+        await self.teller.stop()
+        for task in (self._fleet_task, self._links_task):
+            if task:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
         self._unsubscribe()
         self.quota.close()
         self.journal.append("engine.stop", reason=reason)
+        carry_on_mark(self.state, self.token)  # whatever ended it, the next one goes on from here; `citadel stop` removes it
         with contextlib.suppress(FileNotFoundError):
             engine_file(self.state).unlink()
 
@@ -195,6 +150,7 @@ class Engine:
 
     def _on_event(self, event: dict[str, Any]) -> None:
         kind = event["kind"]
+        self.news.on(event)
         if kind == "point":
             self.pointed = event["chat"]
         elif kind == "chat.renamed":
@@ -205,24 +161,12 @@ class Engine:
                 self.watchers[now] = self.watchers.pop(old)
         elif kind == "watch" and event["on"]:
             self.watchers[event["chat"]] = self.call.lane if self.call else self.lanes.focused
-        elif kind == "chat.answered" and event["watched"]:
-            lane = self.watchers.get(event["chat"], self.lanes.focused)
-            self._news(lane, f"{event['chat'].partition(':')[2]} answered: {event['head']}")
-        elif kind == "chat.told":
-            self._news(self.lanes.focused, f"{event['sender']} says: {event['text']}")
 
     # -- lanes ----------------------------------------------------------------------------------------
 
     def _memory_count(self, lane: str) -> int:
         frontier = self.memory.view(lane)
         return sum(len(frontier[section]) for section in SECTIONS)
-
-    def _news(self, lane: str, text: str) -> None:
-        """News for a lane: told to the open call when it is on that lane and not silenced, else kept in the lane's waiting list."""
-        if self.call and not self.call.closed and self.call.lane == lane and not self.call.quiet:
-            self._spawn(self.call.tell(text))
-        else:
-            self.lanes.wait(lane, text)
 
     async def _focus(self, lane: str) -> None:
         """Under _opening: `lane` focused, the open call taken to it. KeyError: no such lane."""
@@ -350,7 +294,7 @@ class Engine:
         self.settings.update({k: v for k, v in (("model", model), ("voice", voice_name)) if v})
         if self.asleep:  # its line is built for the settings before: the page opens another
             await self.asleep.close("settings")
-        _write_private(self.state / "settings.json", json.dumps(self.settings))
+        write_private(self.state / "settings.json", json.dumps(self.settings))
         # an open call keeps spending its own model's limit until it ends
         self.quota.use(self.adapter, self.call.model if self.call and self.call.adapter is self.adapter else self.settings["model"])
         return later
@@ -525,7 +469,7 @@ def app_make(engine: Engine) -> FastAPI:
             "engine": {"version": citadel.__version__, "pid": os.getpid(), "port": engine.port, "pages": engine.pages},
             "call": engine.call_view(),
             "hearing": engine.hearing.view(),
-            "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures()},
+            "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures(), "links": engine.links.view()},
             "ledger": engine.ledger.state,
             "frontier": engine.memory.all(),
             "memories": memories_view(),
@@ -578,9 +522,25 @@ def app_make(engine: Engine) -> FastAPI:
 
     @app.post("/api/tell", dependencies=api)
     async def tell(request: Request) -> dict[str, Any]:
+        """A chat's message for him: `id` names one already written down, `text` is written down here."""
         found = await body(request)
-        event = engine.journal.append("chat.told", sender=str(found.get("sender") or "shell"), text=text_of(found))
-        return {"seq": event["seq"], "told": engine.call is not None}
+        message = found.get("id")
+        if message is None:
+            try:
+                message = engine.teller.store.keep(text_of(found), str(found.get("sender") or "shell"))
+            except Refused as error:
+                raise HTTPException(400, str(error)) from None
+        return told_view(str(message))
+
+    @app.get("/api/tell/{message}", dependencies=api)
+    async def told(message: str) -> dict[str, Any]:
+        return told_view(message)
+
+    def told_view(message: str) -> dict[str, Any]:
+        found = engine.teller.view(message)
+        if found is None:
+            raise HTTPException(404, f"no message {message!r}")
+        return found
 
     @app.post("/api/point", dependencies=api)
     async def point(request: Request) -> dict[str, Any]:
@@ -741,6 +701,26 @@ def log_setup(path: Path) -> None:
     logging.basicConfig(handlers=[_ToLoguru()], level=logging.INFO, force=True)
 
 
+def port_bind(number: int) -> socket.socket:
+    """The engine's port, taken before anything is written, so an engine that cannot have it leaves no trace."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("127.0.0.1", number))
+    except OSError as error:
+        sock.close()
+        if error.errno != errno.EADDRINUSE:
+            raise
+        try:
+            told = subprocess.run(["lsof", "-nP", f"-iTCP:{number}", "-sTCP:LISTEN", "-Fpc"], capture_output=True, text=True).stdout
+        except FileNotFoundError:
+            told = ""
+        pid, name = re.search(r"^p(\d+)", told, re.M), re.search(r"^c(.+)", told, re.M)
+        who = f"{name[1]} (pid {pid[1]})" if pid and name else "another program"
+        raise RuntimeError(f"port {number} is taken by {who}: quit that program") from None
+    return sock
+
+
 def serve() -> None:
     import uvicorn
 
@@ -748,11 +728,14 @@ def serve() -> None:
     state.mkdir(parents=True, exist_ok=True)
     log_file().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     log_setup(log_file())
-    port = int(os.environ.get("CITADEL_PORT", "4711"))
+    held = lock(state / "engine.lock")
+    if not held:
+        raise RuntimeError(f"another engine already runs on {state}")
     try:
-        engine = Engine(state, port)
-        config = uvicorn.Config(app_make(engine), host="127.0.0.1", port=port, log_config=None, timeout_graceful_shutdown=1)
-        uvicorn.Server(config).run()
+        sock = port_bind(port())
+        engine = Engine(state, port())
+        config = uvicorn.Config(app_make(engine), log_config=None, timeout_graceful_shutdown=1)
+        uvicorn.Server(config).run(sockets=[sock])
     except Exception:
         logger.exception("the engine failed")
         raise

@@ -1,7 +1,12 @@
-"""The fleet watcher: the chat listing, diffed, becomes fleet events; a finished answer becomes chat.answered.
+"""The fleet: pfm's watcher and the chat listing become fleet events, one event a change; a finished answer becomes
+chat.answered, a turn without one chat.halted.
+
+A chat has one source of its state at a time: the watcher once it has seen the chat (named chats of this machine), else the
+listing (other machines, dead chats, every chat while the watcher is down). The listing always gives the rest of the row.
 
 - Fleet.run: forever; one listing, then CITADEL_FLEET_SECONDS of rest (cut short when crosschat's database changes).
 - Fleet.refresh: one listing now. Fleet.rows, Fleet.failures: what is held. Fleet.snapshot: the whole fleet as one event.
+- Fleet.listen, heard, unheard, disputed: the watcher's side (watcher.py).
 - Fleet.settle: waits for the reads a listing started (status of a new chat, the last answer of one that finished).
 """
 
@@ -17,14 +22,20 @@ from pathlib import Path
 from typing import Any
 
 from citadel.chats import ChatError, Unanswered
+from citadel.watcher import Watcher
 
 log = logging.getLogger("citadel.fleet")
 
 SNAPSHOT_EVERY = 600
 HEAD = 600
-READ_AGAIN = 10  # listings a chat that stopped working without an answer is read again at: its transcript may lag
-WATCHED = ("state", "dir", "last_prompt")
+WATCHED = ("state", "dir", "project", "last_prompt")
 DB_POLL = 0.2
+RESTED = ("idle", "waiting")
+AT_WORK = ("working", "blocked", "quiet")
+ENDED = ("dead", "lost")
+SEEN_STATES = ("working", "blocked", "error", *RESTED)  # a listed chat in one of these is one the watcher sees
+ASK_AGAIN = 5  # seconds before a turn whose end is not written yet is read again
+ASKS = 12
 
 
 def crosschat_db() -> Path:
@@ -41,12 +52,25 @@ class Fleet:
         self._faults: dict[str, str] = {}
         self._started = False
         self._prompted: dict[str, float] = {}  # chat -> when a new prompt showed on a chat listed idle
-        self._unread: dict[str, tuple[float, int]] = {}  # chat -> its answer's seconds and the listings left to read it at
         self._last_snapshot = 0.0
         self._listing_error: str | None = None
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._poke = asyncio.Event()
+        self._heard: dict[str, str] = {}  # chat -> its state in its source's word; the row says blocked for an idle chat that asks him
+        self._last: dict[str, str] = {}  # chat -> the end of its transcript as its status last showed it
+        self._sessions: dict[str, str] = {}  # chat -> session id: a renamed chat keeps it
+        self._filling: set[str] = set()
+        self._renamed: set[str] = set()  # old names already journaled as renamed
+        self.machine: str | None = None  # this machine while the watcher is listened to, and after
+        self._listening = False
+        self._watch: dict[str, str] = {}  # chat -> state, of the chats the watcher holds
+        self._said: dict[str, float] = {}  # chat -> when the watcher last spoke of it (monotonic)
+        self._early: dict[str, list[tuple]] = {}  # lines about chats not listed yet
+        self._unseen: set[str] = set()  # chats of the first listing the watcher has not named: standing as they were, no news
+        self._disputes: dict[str, tuple[tuple, float]] = {}  # chat -> ((chat, watcher's state, listing's), since)
+        self._watcher = Watcher(chats, self, journal)
+        journal.subscribe(self._on_event)
         self._reads = asyncio.Semaphore(6)  # slow status and last reads of other machines, a few at a time
 
     def rows(self) -> dict[str, dict[str, Any]]:
@@ -75,6 +99,7 @@ class Fleet:
     async def refresh(self) -> None:
         """Lists now; a listing that fails is journaled once and raised, the rows held stay."""
         async with self._lock:
+            begun = time.monotonic()
             try:
                 listed, failures = await self.chats.list()
             except ChatError as error:
@@ -83,9 +108,9 @@ class Fleet:
                 self._listing_error = str(error)
                 raise
             self._listing_error = None
-            self._diff(listed, failures)
+            self._diff(listed, failures, begun)
 
-    def _diff(self, listed: list[dict[str, Any]], failures: list[dict[str, str]]) -> None:
+    def _diff(self, listed: list[dict[str, Any]], failures: list[dict[str, str]], begun: float) -> None:
         now, first = self._clock(), not self._started
         down = {f["machine"]: f["error"] for f in failures}
         events: list[tuple[str, dict[str, Any]]] = []
@@ -93,41 +118,54 @@ class Fleet:
             events += [("fleet.fault", dict(machine=m, error=e)) for m, e in down.items() if m not in self._faults]
             events += [("fleet.fault", dict(machine=m, error=None)) for m in self._faults if m not in down]
         self._faults = down
-        answered = []
+        answered, moved, added = [], [], []
         seen = set()
         for chat in listed:
             seen.add(chat["id"])
             row = self._rows.get(chat["id"])
             if row is None:
                 row = self._rows[chat["id"]] = {**chat, "engine": None, "model": None, "since": now, "work": None}
+                self._heard[chat["id"]] = chat["state"]
+                self._filling.add(chat["id"])
+                self._renamed.discard(chat["id"])  # the name is taken again
                 self._spawn(self._fill(chat["id"]))
+                added.append(chat["id"])
+                if first:
+                    self._unseen.add(chat["id"])
+                elif chat["state"] == "blocked":
+                    moved.append((chat["id"], None, "blocked", 0.0, None))
                 events.append(("fleet.change", dict(chat=chat["id"], row=dict(row), changed=["new"])))
                 continue
-            changed = [field for field in WATCHED if row[field] != chat[field]]
-            waiting = self._unread.pop(chat["id"], None)  # work it begins now ends in an answer of its own
-            if waiting and not changed:
-                self._spawn(self._answer(chat["id"], *waiting))
+            before = self._heard[chat["id"]]
+            owned = chat["id"] in self._watch or self._said.get(chat["id"], begun) > begun  # a listing begun before the watcher spoke is older
+            state = before if owned or (before, chat["state"]) == ("quiet", "working") else chat["state"]  # only the watcher tells quiet from working
+            now_row = {**chat, "state": state}
+            changed = [field for field in WATCHED if (before if field == "state" else row.get(field)) != now_row.get(field)]
             # An answer quicker than the rest between listings never shows as working: a new prompt on an idle chat
             # that is still idle one listing later has been answered.
             prompted = self._prompted.pop(chat["id"], None)
-            if "state" not in changed and chat["state"] in ("idle", "waiting"):
+            if not owned and "state" not in changed and state in RESTED:
                 if prompted is not None:
                     answered.append((chat["id"], now - prompted))
-                if "last_prompt" in changed:
+                if "last_prompt" in changed and chat["last_prompt"]:
                     self._prompted[chat["id"]] = now
             if not changed:
                 continue
-            before, since = row["state"], row["since"]
-            row.update({field: chat[field] for field in changed})
+            since = row["since"]
+            row.update({field: now_row.get(field) for field in changed})
             if "state" in changed:
+                self._heard[chat["id"]] = state
                 row["since"] = now
-                if before == "working" and chat["state"] in ("idle", "waiting"):
-                    answered.append((chat["id"], now - since))
+                moved.append((chat["id"], before, state, now - since, None))
             events.append(("fleet.change", dict(chat=chat["id"], row=dict(row), changed=changed)))
         for chat, row in list(self._rows.items()):
             if chat not in seen and row["machine"] not in down:  # a machine that could not be listed has not lost its chats
                 del self._rows[chat]
                 self._prompted.pop(chat, None)
+                self._last.pop(chat, None)
+                self._watch.pop(chat, None)
+                self._unseen.discard(chat)
+                moved.append((chat, self._heard.pop(chat), "dead", 0.0, None))
                 events.append(("fleet.change", dict(chat=chat, row=None, changed=[])))
         if first:
             self._started = True
@@ -138,24 +176,132 @@ class Fleet:
             if now - self._last_snapshot >= SNAPSHOT_EVERY:
                 self.snapshot()
         for chat, seconds in answered:
+            self._spawn(self._answer(chat, seconds, guessed=True))
+        for move in moved:
+            self._moved(*move)
+        self._compare(listed)
+        for chat in added:
+            for line in self._early.pop(chat, []):
+                self.heard(*line)
+
+    def _moved(self, chat: str, before: str | None, state: str, seconds: float, why: str | None) -> None:
+        """What a change of state means to him, once its event is journaled."""
+        if state in RESTED and before in AT_WORK:
             self._spawn(self._answer(chat, seconds))
+        elif state == "blocked":
+            self._spawn(self._blocked(chat))
+        elif state in ("quiet", "error"):
+            self._halted(chat, state, why or "")
+        elif state in ENDED and before not in (*ENDED, None):
+            self._spawn(self._ended(chat, before))
+
+    def _halted(self, chat: str, how: str, text: str) -> None:
+        self.journal.append("chat.halted", chat=chat, how=how, text=text[:HEAD])
+
+    # -- the watcher's side ------------------------------------------------------------------------
+
+    def listen(self, machine: str) -> None:
+        self.machine, self._listening = machine, True
+
+    def heard(self, word: str, name: str, state: str | None, fields: dict[str, str]) -> None:
+        """One line of the watcher: its chat is the watcher's from here on."""
+        if word == "ERROR":  # the watcher cannot read this chat: the listing holds it
+            log.warning("pfm's chat watcher: %s", name)
+            chat = max((chat for chat in self._watch if name.startswith(chat.partition(":")[2])), key=len, default=None)
+            self._watch.pop(chat, None)
+            return
+        chat = f"{self.machine}:{name}"
+        row = self._rows.get(chat)
+        if row is None:
+            if state in ENDED:  # the listing told its end first
+                self._early.pop(chat, None)
+            else:
+                self._early.setdefault(chat, []).append((word, name, state, fields))
+                self._poke.set()
+            return
+        self._said[chat] = time.monotonic()
+        if state in ENDED:
+            self._watch.pop(chat, None)
+        else:
+            self._watch[chat] = state
+        standing = chat in self._unseen and state in ("quiet", "error", "blocked")
+        self._unseen.discard(chat)
+        self._prompted.pop(chat, None)
+        before, rested = self._heard[chat], word == "IDLE" and state == "idle"
+        if state == before and not rested:
+            return
+        since = self._clock() - float(fields.get("idle_seconds", 0))
+        seconds = max(0.0, since - row["since"])
+        self._heard[chat] = state
+        self._show(chat, state, since)
+        if rested:  # the watcher says IDLE only of a turn that ended, however short
+            self._spawn(self._answer(chat, seconds))
+        elif not standing:
+            self._moved(chat, before, state, seconds, fields.get("error"))
+
+    def _show(self, chat: str, state: str, since: float) -> None:
+        row = self._rows[chat]
+        row["since"] = since
+        if row["state"] != state:
+            row["state"] = state
+            self.journal.append("fleet.change", chat=chat, row=dict(row), changed=["state"])
+
+    def unheard(self) -> None:
+        """The watcher is gone: the listing holds every chat until it is back."""
+        self._listening = False
+        self._watch.clear()
+        self._early.clear()
+        self._disputes.clear()
+        self._poke.set()
+
+    def _compare(self, listed: list[dict[str, Any]]) -> None:
+        now, found = time.monotonic(), {}
+        for chat in listed if self._listening else ():
+            said, state = self._watch.get(chat["id"]), chat["state"]
+            if chat["machine"] != self.machine or state not in SEEN_STATES or said == state or (said, state) == ("quiet", "working"):
+                continue
+            dispute, since = self._disputes.get(chat["id"], (None, now))
+            found[chat["id"]] = ((chat["id"], said, state), since if dispute == (chat["id"], said, state) else now)
+        self._disputes = found
+
+    def disputed(self, seconds: float, known: set[tuple]) -> tuple | None:
+        """(chat, the watcher's state, the listing's) of a disagreement `seconds` old and not `known`: the watcher hangs."""
+        now = time.monotonic()
+        return next((dispute for dispute, since in self._disputes.values() if now - since >= seconds and dispute not in known), None)
+
+    def _on_event(self, event: dict[str, Any]) -> None:
+        if event["kind"] == "chat.renamed":
+            self._renamed.add(event["chat"])
 
     def _spawn(self, coroutine: Any) -> None:
         task = asyncio.ensure_future(coroutine)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _fill(self, chat: str) -> None:
-        """Reads the chat's status once: engine, model, the size of its transcript, and, for a chat not working,
-        when it last did anything (`idle_seconds`), so `since` is the chat's own last activity, not when the engine first saw it."""
+    async def _status(self, chat: str) -> dict[str, Any]:
+        """{} when it cannot be read.
+        shortcut: such a chat keeps engine and model null; upgrade to an error event if that proves common"""
         async with self._reads:
             try:
-                status = await self.chats.status(chat)
-            except ChatError:
-                return  # shortcut: a chat whose status cannot be read keeps engine and model null; upgrade to an error event if that proves common
+                return await self.chats.status(chat)
+            except ChatError as error:
+                log.warning("the status of %s could not be read: %s", chat, error)
+                return {}
+
+    async def _fill(self, chat: str, status: dict[str, Any] | None = None) -> None:
+        """The chat's status on its row: engine, model, the size of its transcript, and, for a chat not working,
+        when it last did anything (`idle_seconds`), so `since` is the chat's own last activity, not when the engine first saw it."""
+        try:
+            status = await self._status(chat) if status is None else status
+        finally:
+            self._filling.discard(chat)
         row = self._rows.get(chat)
-        if row is None:
+        if row is None or not status:
             return
+        if isinstance(status.get("session_id"), str):
+            self._sessions[chat] = status["session_id"]
+        if isinstance(status.get("last"), str):
+            self._last[chat] = status["last"]
         fields = {"engine": status.get("engine"), "model": status.get("model"), "work": self.chats.work(status)}
         idle = status.get("idle_seconds")
         if isinstance(idle, (int, float)) and row["state"] != "working":
@@ -165,30 +311,90 @@ class Fleet:
             row.update(fields)
             self.journal.append("fleet.change", chat=chat, row=dict(row), changed=changed)
 
-    async def _answer(self, chat: str, seconds: float, again: int = READ_AGAIN) -> None:
-        try:
-            async with self._reads:
-                text = await self.chats.last(chat)
-        except Unanswered:
+    async def _answer(self, chat: str, seconds: float, guessed: bool = False) -> None:
+        """A turn ended: its answer, or the question it left standing; nothing when he stopped it himself, nor when a
+        turn `guessed` from its prompt left the transcript's end as it was."""
+        for again in range(ASKS):
             if again:
-                self._unread[chat] = (seconds, again - 1)
-            return
-        except ChatError as error:
-            self.journal.append("error", where="fleet", text=f"The answer of {chat} could not be read: {error}")
-            return
-        self.journal.append(
-            "chat.answered",
-            chat=chat,
-            head=text[:HEAD],
-            chars=len(text),
-            seconds=round(seconds, 1),
-            watched=self.ledger.watched(chat),
-        )
-        await self._fill(chat)  # its work has grown
+                await asyncio.sleep(ASK_AGAIN)
+                if self._heard.get(chat) not in RESTED:
+                    return  # it went on: the end of that turn is told
+            status = await self._status(chat)
+            how, text = self.chats.asks(status)
+            if guessed and status and status.get("last") == self._last.get(chat):
+                return
+            if how == "finished":
+                try:
+                    async with self._reads:
+                        text = await self.chats.last(chat)
+                except Unanswered:  # nothing failed: its transcript may lag
+                    how = "unread"
+                    continue
+                except ChatError as error:
+                    self.journal.append("error", where="fleet", text=f"The answer of {chat} could not be read: {error}")
+                    self._halted(chat, "unread", "")
+                    return
+            if how not in ("open", "unwritten"):
+                break
+            asked = await self._dialog(chat)
+            if asked is not None:
+                how, text = "waits", asked or text
+                break
+        if how == "unread":
+            self._halted(chat, "unread", "")
+        elif how in ("waits", "open"):
+            if self._heard.get(chat) in RESTED:
+                # shortcut: a dialog he dismisses leaves the row blocked until the chat's next turn; upgrade when pfm reports dialogs
+                self._show(chat, "blocked", self._clock())
+                self._halted(chat, "waits", text)
+        elif how == "finished":
+            self.journal.append(
+                "chat.answered",
+                chat=chat,
+                head=text[:HEAD],
+                chars=len(text),
+                seconds=round(seconds, 1),
+                watched=self.ledger.watched(chat),
+            )
+        await self._fill(chat, status)  # its work has grown
+
+    async def _dialog(self, chat: str) -> str | None:
+        async with self._reads:
+            try:
+                return await self.chats.dialog(chat)
+            except ChatError as error:
+                log.warning("the screen of %s could not be read: %s", chat, error)
+                return None
+
+    async def _blocked(self, chat: str) -> None:
+        how, text = self.chats.asks(await self._status(chat))
+        if how != "waits":
+            text = await self._dialog(chat) or text
+        if self._heard.get(chat) == "blocked":  # else he has let it go on meanwhile
+            self._halted(chat, "waits", text)
+
+    async def _ended(self, chat: str, before: str) -> None:
+        """A chat that is gone was renamed when its session runs on under another name; else, at work, it died."""
+        session = self._sessions.pop(chat, None)
+        if session:
+            try:
+                await self.refresh()  # the new name is listed at once
+            except ChatError:
+                pass  # journaled once by refresh
+            while self._filling:  # each ends with its status read or timed out
+                await asyncio.sleep(0.05)
+            if chat in self._renamed:
+                return
+            now = next((other for other, held in self._sessions.items() if held == session and other in self._rows and self._heard[other] not in ENDED), None)
+            if now:
+                self.journal.append("chat.renamed", chat=chat, now=now)
+                return
+        if before in ("working", "quiet") and chat not in self._renamed:  # one that waited on him was closed under his eyes
+            self._halted(chat, "died", "")
 
     async def run(self) -> None:
         seconds = float(os.environ.get("CITADEL_FLEET_SECONDS", "3"))
-        watcher = asyncio.ensure_future(self._watch_db())
+        beside = [asyncio.ensure_future(self._watch_db()), asyncio.ensure_future(self._watcher.run())]
         try:
             while True:
                 self._poke.clear()
@@ -204,7 +410,9 @@ class Fleet:
                 except asyncio.TimeoutError:
                     pass
         finally:
-            watcher.cancel()
+            for task in beside:
+                task.cancel()
+            await asyncio.gather(*beside, return_exceptions=True)  # pfm's watcher is gone when this returns
 
     async def _watch_db(self) -> None:
         """A change of crosschat's database (its data_version, never a table) means a chat moved: list at once."""

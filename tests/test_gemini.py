@@ -1,6 +1,8 @@
+import asyncio
 import io
 import struct
 import wave
+from types import SimpleNamespace
 
 import pytest
 
@@ -83,8 +85,8 @@ def test_the_vocabulary_biases_the_input_transcription_and_none_leaves_pipecats_
     assert [t.custom_vocabulary for t in seen] == [sent]
 
 
-@pytest.mark.parametrize(("speaking", "sent"), [(False, 2), (True, 0)])  # within his turn his own sound goes
-def test_a_session_nobody_speaks_to_is_given_a_sign_of_life_every_half_minute(monkeypatch, speaking, sent):
+@pytest.mark.parametrize(("speaking", "resting", "sent"), [(False, False, 2), (True, False, 0), (False, True, 0)])  # within his turn his own sound goes; a muted session gets nothing
+def test_a_session_nobody_speaks_to_is_given_a_sign_of_life_every_half_minute_which_reaches_no_one_else(monkeypatch, speaking, resting, sent):
     import asyncio
     from types import SimpleNamespace
 
@@ -93,7 +95,7 @@ def test_a_session_nobody_speaks_to_is_given_a_sign_of_life_every_half_minute(mo
 
     from citadel.adapter import gemini
 
-    slept, signs, real = [], [], asyncio.sleep
+    slept, signs, frames, real = [], [], [], asyncio.sleep
 
     async def sleep(seconds):
         slept.append(seconds)
@@ -102,6 +104,9 @@ def test_a_session_nobody_speaks_to_is_given_a_sign_of_life_every_half_minute(mo
     async def send(audio):
         signs.append((audio.data, audio.mime_type))
 
+    async def push(self, frame, direction=None):
+        frames.append(frame)
+
     async def base(self, config):
         for _ in range(100):
             if len(slept) < 3:
@@ -109,10 +114,12 @@ def test_a_session_nobody_speaks_to_is_given_a_sign_of_life_every_half_minute(mo
 
     monkeypatch.setattr(gemini.asyncio, "sleep", sleep)
     monkeypatch.setattr(GeminiLiveLLMService, "_connection_task_handler", base)
+    monkeypatch.setattr(GeminiLiveLLMService, "push_frame", push)  # the call's events, so his words, the news and the memory, come from frames alone
     service = _settings()
+    service.resting = resting
     service._session, service._ready_for_realtime_input, service._user_is_speaking = SimpleNamespace(send_realtime_input=send), True, speaking
     asyncio.run(service._connection_task_handler(LiveConnectConfig()))
-    assert (slept, signs) == ([30.0] * 3, [(bytes(640), "audio/pcm;rate=16000")] * sent)
+    assert (slept, signs, frames) == ([30.0] * 3, [(bytes(640), "audio/pcm;rate=16000")] * sent, [])
 
 
 @pytest.mark.parametrize(
@@ -228,3 +235,21 @@ def test_another_voice_takes_a_fresh_session_seeded_from_the_context_never_the_r
 
     asyncio.run(Gemini().reconfigure(Live(), None, "Zephyr"))
     assert steps == [("settings", "Zephyr", None), ("settings", None, "be brief"), ("reconnect", None), *calls]
+
+
+
+@pytest.mark.parametrize(("seeded", "broken", "taken"), [(True, False, True), (True, True, False), (False, False, False)])
+def test_context_goes_into_the_open_session_without_asking_for_an_answer(seeded, broken, taken):
+    sent = []
+
+    class Session:
+        async def send_client_content(self, **content):
+            sent.append(content)
+            if broken:
+                raise ConnectionError("the socket closed")
+
+    service = SimpleNamespace(seeded=asyncio.Event(), _session=Session())
+    if seeded:
+        service.seeded.set()
+    assert asyncio.run(Gemini().inform(service, "The fleet changed.")) is taken
+    assert sent == [{"turns": {"role": "user", "parts": [{"text": "The fleet changed."}]}, "turn_complete": False}] * seeded

@@ -4,6 +4,7 @@
 - Journal.subscribe: a callback for every later event, in order.
 - Journal.read: events by seq range.
 - Journal.calls, Journal.call: the calls on record, and one call's events for replay.
+- Journal.deeds: the tools the voice ran, newest first.
 - Journal.search: recall, the events whose words hold the most of a query.
 
 One file per local day, `YYYY-MM-DD.jsonl`; seq rises by one per event across files and restarts.
@@ -143,6 +144,11 @@ class Journal:
                     else:
                         found[call]["turns"] += 1
         return sorted(found.values(), key=lambda call: call["first_seq"], reverse=True)
+
+    def deeds(self) -> Iterator[Event]:
+        """Every deed.start on record, newest first."""
+        for path in reversed(self._files()):
+            yield from (event for event in reversed(self._scan(path)) if event["kind"] == "deed.start")
 
     def call(self, call_id: str) -> Iterator[Event]:
         """One call's events, with the events of no call (fleet, memory) that fell inside it."""

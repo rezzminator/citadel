@@ -1,7 +1,7 @@
 // The towers' hit test: what hover and click find.
 import { expect, test } from 'bun:test';
 import * as THREE from 'three';
-import { Towers } from './towers.js';
+import { kindOf, Towers } from './towers.js';
 
 // An element that takes whatever the towers write on their tags.
 const el = () => ({ style: { setProperty() {} }, classList: { toggle() {}, add() {}, remove() {} }, children: [{}, {}, {}, {}], append() {}, remove() {}, setAttribute() {}, querySelector: () => el(), offsetWidth: 10, offsetHeight: 10 });
@@ -20,4 +20,8 @@ test('a ray hits a tower that appeared after a frame with none', () => {
   towers.update(1, 1, 1, view, 100, null);
   expect(hit()).toBe('here:alpha');
   delete globalThis.document;
+});
+
+test('a quiet chat is drawn as a kind of its own', () => {
+  expect(['idle', 'working', 'blocked', 'dead', 'quiet'].map(kindOf)).toEqual([0, 1, 2, 3, 4]);
 });

@@ -46,6 +46,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .tag.k2 b { color: #ffd9a0; }
 .tag.k3 { color: var(--faint); }
 .tag.k3 i { background: var(--faint); }
+.tag.k4 i { background: #5c9ea8; }
+.tag.k4 b { color: #b4d2d7; }
 .tag.pointed b { color: #fff; text-decoration: underline; text-underline-offset: 0.3em; }
 @keyframes beat { 50% { opacity: 0.35; } }
 
@@ -283,6 +285,7 @@ pre { margin: 0; font: 400 max(12px, 0.9em)/1.5 var(--mono); white-space: pre-wr
 .k1 .dot, .dot.k1 { background: var(--teal); box-shadow: 0 0 8px var(--teal); }
 .k2 .dot, .dot.k2 { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
 .k3 .dot, .dot.k3 { background: var(--faint); }
+.k4 .dot, .dot.k4 { background: #5c9ea8; }
 .words { font: 400 1.05em/1.4 var(--words); margin: 0; color: #eef6fa; }
 #readout ul, #pop ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 0.4em; }
 #readout li i, #pop li > i { font-style: normal; color: var(--dim); margin-right: 0.6em; }

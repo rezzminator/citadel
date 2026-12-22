@@ -6,7 +6,7 @@
 
 import './style.css';
 import { Store, seed } from './store.js';
-import { Api, live, Player, lines } from './feed.js';
+import { Api, live, lineHeard, Outage, Player, lines } from './feed.js';
 import { Scene } from './scene.js';
 import { Chronicle } from './chronicle.js';
 import { Deck } from './deck.js';
@@ -21,7 +21,6 @@ const query = new URLSearchParams(location.search);
 const key = new URLSearchParams(location.hash.slice(1)).get('k') ?? localStorage.getItem('citadel.key');
 if (key) localStorage.setItem('citadel.key', key);
 const mode = query.has('fixture') ? 'fixture' : query.has('replay') ? 'replay' : 'live';
-const RELOAD_MS = 20000; // an engine gone for less is a restart, not a fault
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 document.body.classList.toggle('calm', calm);
 
@@ -35,7 +34,7 @@ let line = null;
 let scene = null;
 let held = null; // the chat whose readout is open
 let called = false; // the page has looked once whether it is the one to open a line
-let down = null; // when the engine stopped answering
+const outage = new Outage(); // the engine gone, and what the banner says of it
 let feed = null; // the live feed: { stop, reload }
 let shown = null; // the lane whose conversation the view shows
 let hearing = null; // what the engine hears of his microphone; its level is null while no page's line reaches it
@@ -63,14 +62,14 @@ const act = {
     if (line?.open) return;
     line ??= new Line(api, signal, ctx, (word, detail) => {
       hud.line = word;
-      if (word === 'failed') hud.banner(detail);
-      else if (word === 'open') hud.banner(null); // a line that closes is opened again by keepLine
+      const banner = lineHeard(word, !!outage.since);
+      if (banner !== undefined) hud.banner(banner === null ? null : detail);
     });
     await line.start();
     // A call the page opened by itself may have no click behind it yet: the browser holds
     // its sound until the first one, so the first click or key anywhere lets it out.
     if (ctx.state === 'suspended') {
-      hud.banner('Click anywhere to hear Citadel.');
+      hud.banner('Click anywhere to hear Citadel.', false); // calm: nothing is broken
       const free = () => {
         ctx.resume();
         line.speaker.play().catch(() => {});
@@ -137,8 +136,9 @@ async function send(path, body, method = 'POST') {
     await api.request(method, path, body ?? (method === 'POST' ? {} : undefined));
     return true;
   } catch (err) {
+    if (outage.since) return false; // the outage's own banner stands
     hud.banner(err.message);
-    setTimeout(() => hud.banner(null), 9000);
+    setTimeout(() => outage.since || hud.banner(null), 9000);
     return false;
   }
 }
@@ -297,11 +297,9 @@ async function start() {
         hud.banner('This tab has no current key: open Citadel from Spotlight, or run `uv run citadel up`.');
       }
       else if (word === 'down') {
-        down ??= Date.now();
-        if (Date.now() - down < RELOAD_MS) hud.banner('Loading a new build… the call carries on by itself.', false);
-        else hud.banner('The engine is not answering. Start it with `citadel`; this page reconnects by itself.');
+        hud.banner(...outage.down(Date.now(), detail));
       } else if (word === 'live') {
-        down = null;
+        outage.back();
         hud.banner(null);
         api.get('/api/state').then((s) => (hud.settings = s.settings), () => {});
       }

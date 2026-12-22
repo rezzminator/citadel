@@ -1,8 +1,10 @@
 import asyncio
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
+from citadel import chats as chat_door
 from citadel import fleet as fleet_module
 from citadel.chats import ChatError, Unanswered
 from citadel.fleet import Fleet
@@ -27,6 +29,8 @@ class FakeChats:
         self.listings = []  # each: (rows, failures) or a ChatError
         self.statuses = {}  # id -> status object or ChatError
         self.answers = {}  # id -> text or ChatError
+        self.dialogs = {}  # id -> the question on its screen or ChatError
+        self.lines = []  # what pfm's watcher prints
         self.read = []  # ("status"|"last", id), in order
 
     async def list(self):
@@ -49,17 +53,34 @@ class FakeChats:
             raise found
         return found
 
+    async def here(self):
+        return "machine-one"
+
+    async def watching(self, quiet_seconds):
+        for line in self.lines:
+            yield line
+        await asyncio.Event().wait()
+        yield ""
+
+    asks = staticmethod(chat_door.asks)
+
+    async def dialog(self, chat):
+        found = self.dialogs.get(chat)
+        if isinstance(found, ChatError):
+            raise found
+        return found
+
     @staticmethod
     def work(status):
         return status.get("bytes")
 
 
-def chat(machine, name, state="idle", prompt="p", dir="~/projects/x"):
-    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": dir, "last_prompt": prompt}
+def chat(machine, name, state="idle", prompt="p", dir="~/projects/x", project="x"):
+    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": dir, "project": project, "last_prompt": prompt}
 
 
-def status(engine="cc", model="m1", size=100, idle=None):
-    return {"engine": engine, "model": model, "bytes": size} | ({"idle_seconds": idle} if idle is not None else {})
+def status(engine="cc", model="m1", size=100, idle=None, last="A done", **more):
+    return {"engine": engine, "model": model, "bytes": size, "last": last, **more} | ({"idle_seconds": idle} if idle is not None else {})
 
 
 @pytest.fixture
@@ -117,18 +138,21 @@ def test_a_chat_that_appears_changes_or_leaves_is_one_change_event(watcher, chat
     asyncio.run(step(watcher, ([alpha], [])))
     seen = journal.last_seq
     clock.t += 30
-    beta = chat("machine-one", "beta", "working", dir="~/projects/y")
-    asyncio.run(step(watcher, ([chat("machine-one", "alpha", "blocked", "new prompt", "~/projects/z"), beta], [])))
-    row = {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "blocked", "dir": "~/projects/z", "last_prompt": "new prompt",
+    beta = chat("machine-one", "beta", "working", dir="~/projects/y", project="y")
+    asyncio.run(step(watcher, ([chat("machine-one", "alpha", "blocked", "new prompt", "~/projects/z", "z"), beta], [])))
+    row = {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "blocked", "dir": "~/projects/z", "project": "z", "last_prompt": "new prompt",
            "engine": None, "model": None, "since": T0 + 30, "work": None}  # fmt: skip
     new = {**beta, "engine": None, "model": None, "since": T0 + 30, "work": None}
     assert events(journal, seen) == [
-        {"kind": "fleet.change", "chat": "machine-one:alpha", "row": row, "changed": ["state", "dir", "last_prompt"]},
+        {"kind": "fleet.change", "chat": "machine-one:alpha", "row": row, "changed": ["state", "dir", "project", "last_prompt"]},
         {"kind": "fleet.change", "chat": "machine-one:beta", "row": new, "changed": ["new"]},
+        {"kind": "chat.halted", "chat": "machine-one:alpha", "how": "waits", "text": ""},
     ]
     seen = journal.last_seq
     asyncio.run(step(watcher, ([beta], [])))
-    assert events(journal, seen) == [{"kind": "fleet.change", "chat": "machine-one:alpha", "row": None, "changed": []}]
+    assert events(journal, seen) == [
+        {"kind": "fleet.change", "chat": "machine-one:alpha", "row": None, "changed": []},
+    ]
     assert list(watcher.rows()) == ["machine-one:beta"]
 
 
@@ -184,6 +208,18 @@ def test_a_new_prompt_on_a_chat_that_stays_idle_has_been_answered(watcher, chats
     assert found == [{"chat": "machine-one:alpha", "seconds": seconds} for seconds in answers]
 
 
+@pytest.mark.parametrize(("last", "prompt", "answers"), [("A newer", "new", 1), ("A old", "new", 0), ("A newer", None, 0)])
+def test_a_new_prompt_alone_is_an_answer_only_when_the_transcript_grew(watcher, chats, journal, last, prompt, answers):
+    chats.answers = {"machine-one:alpha": "mango"}
+    chats.statuses = {"machine-one:alpha": status(last="A old")}
+    asyncio.run(step(watcher, ([chat("machine-one", "alpha", "idle", prompt="old")], [])))
+    chats.statuses = {"machine-one:alpha": status(last=last)}
+    for _ in range(2):
+        asyncio.run(step(watcher, ([chat("machine-one", "alpha", "idle", prompt=prompt)], [])))
+    assert [e["kind"] for e in events(journal)].count("chat.answered") == answers
+    assert watcher.rows()["machine-one:alpha"]["last_prompt"] == prompt
+
+
 def test_a_prompt_seen_before_a_chat_left_is_not_answered_when_it_returns(watcher, chats, journal, clock):
     chats.answers = {"machine-one:alpha": "mango"}
     alpha, other = chat("machine-one", "alpha", "idle", prompt="old"), chat("machine-one", "beta")
@@ -228,20 +264,218 @@ def test_an_answer_that_cannot_be_read_is_an_error_and_not_an_answer(watcher, ch
     asyncio.run(step(watcher, ([chat("machine-one", "alpha", "working")], [])))
     seen = journal.last_seq
     asyncio.run(step(watcher, ([chat("machine-one", "alpha", "idle")], [])))
-    assert [e["kind"] for e in events(journal, seen)] == ["fleet.change", "error"]
+    assert [e["kind"] for e in events(journal, seen)] == ["fleet.change", "error", "chat.halted"]
     assert events(journal, seen)[1] == {"kind": "error", "where": "fleet", "text": "The answer of machine-one:alpha could not be read: timed out"}
+    assert events(journal, seen)[2] == {"kind": "chat.halted", "chat": "machine-one:alpha", "how": "unread", "text": ""}
 
 
-def test_a_chat_that_has_not_answered_yet_is_no_error_and_is_read_again_when_it_has(watcher, chats, journal):
-    chats.answers = {"machine-one:alpha": Unanswered("alpha has not answered yet")}
+def told(journal, since=0):
+    """What the journal says happened, each event as one short tuple."""
+    short = []
+    for e in events(journal, since):
+        if e["kind"] == "fleet.change":
+            short.append((e["chat"].partition(":")[2], e["changed"], e["row"] and e["row"]["state"]))
+        elif e["kind"] == "chat.answered":
+            short.append(("answered", e["chat"].partition(":")[2], e["seconds"]))
+        elif e["kind"] == "chat.halted":
+            short.append((e["how"], e["chat"].partition(":")[2], e["text"]))
+        elif e["kind"] == "chat.renamed":
+            short.append(("renamed", e["chat"], e["now"]))
+    return short
+
+
+ASKING = 'T AskUserQuestion|{"questions":[{"question":"By \\"month\\" or by week?","header":"x"},{"question":"And the ti'
+CHANGED = ["state"]
+HEARD = [  # (state in the first listing, status.last, watcher lines, what the journal tells)
+    ("idle", "A done", ["WORKING"], [("alpha", CHANGED, "working")]),
+    ("working", "A done", ["IDLE"], [("alpha", CHANGED, "idle"), ("answered", "alpha", 30.0)]),
+    ("idle", "A done", ["WORKING", "IDLE"], [("alpha", CHANGED, "working"), ("alpha", CHANGED, "idle"), ("answered", "alpha", 0.0)]),  # a turn shorter than a sample
+    ("working", ASKING, ["IDLE"], [("alpha", CHANGED, "idle"), ("alpha", CHANGED, "blocked"), ("waits", "alpha", 'By "month" or by week? And the ti')]),
+    ("working", "U and now?", ["IDLE"], [("alpha", CHANGED, "idle"), ("alpha", CHANGED, "blocked"), ("waits", "alpha", "")]),  # no answer ever written
+    ("working", "A [turn aborted: interrupted]", ["IDLE"], [("alpha", CHANGED, "idle")]),
+    ("working", 'T Bash|{"command":"make"}', ["BLOCKED"], [("alpha", CHANGED, "blocked"), ("waits", "alpha", "a go for its Bash call")]),
+    ("working", "A done", ["QUIET"], [("alpha", CHANGED, "quiet"), ("quiet", "alpha", "")]),
+    ("working", "A done", ["IDLE error=api_error"], [("alpha", CHANGED, "error"), ("error", "alpha", "api_error")]),
+    ("working", None, ["IDLE"], [("alpha", CHANGED, "idle")]),  # it stands before its first turn
+    ("blocked", "A done", ["EXIT"], [("alpha", CHANGED, "dead")]),  # closed under his eyes
+    ("working", "A done", ["EXIT"], [("alpha", CHANGED, "dead"), ("died", "alpha", "")]),
+    ("idle", "A done", ["DEAD"], [("alpha", CHANGED, "dead")]),  # it was at rest: closed, not died
+]
+
+
+def say(watcher, *lines):
+    for text in lines:
+        watcher.heard(*chat_door.parse_watch(text))
+
+
+SCREENS = [  # what the screen shows of a turn whose end the transcript does not hold, what he is told it waits for
+    ("Red or blue?", "Red or blue?"),
+    (ChatError("no pane"), ""),
+]
+
+
+@pytest.mark.parametrize(("line", "screen", "text"), [(line, *row) for line in ("IDLE", "BLOCKED") for row in SCREENS])
+def test_a_question_the_transcript_does_not_hold_is_read_from_the_screen(watcher, chats, journal, quick, line, screen, text):
+    chats.statuses, chats.dialogs = {"machine-one:alpha": status(last="U and now?")}, {"machine-one:alpha": screen}
+
+    async def scene():
+        await step(watcher, ([chat("machine-one", "alpha", "working")], []))
+        watcher.listen("machine-one")
+        say(watcher, "SEEN alpha working", f"{line} alpha")
+        await watcher.settle()
+
+    asyncio.run(scene())
+    assert told(journal)[-1] == ("waits", "alpha", text)
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(fleet_module, "ASK_AGAIN", 0)
+
+
+@pytest.mark.parametrize(("before", "last", "lines", "tells"), HEARD)
+def test_a_watcher_line_is_one_event_and_the_listing_adds_none(watcher, chats, journal, clock, quick, before, last, lines, tells):
+    chats.statuses, chats.answers = {"machine-one:alpha": status(last=last)}, {"machine-one:alpha": "done"}
+
+    async def scene():
+        await step(watcher, ([chat("machine-one", "alpha", before), chat("machine-two", "alpha")], []))
+        watcher.listen("machine-one")
+        say(watcher, f"SEEN alpha {before}")
+        clock.t += 30
+        seen = journal.last_seq
+        say(watcher, *(word.replace(" ", " alpha ", 1) if " " in word else f"{word} alpha" for word in lines))
+        await watcher.settle()
+        state = watcher.rows()["machine-one:alpha"]["state"]
+        for listed in ("idle", "working", state):  # whatever the listing says now, the watcher holds this chat
+            if state not in ("dead", "blocked"):
+                await step(watcher, ([chat("machine-one", "alpha", listed), chat("machine-two", "alpha")], []))
+        return told(journal, seen)
+
+    assert asyncio.run(scene()) == tells
+
+
+def test_the_watcher_gone_and_back_tells_nothing_twice_and_what_changed_meanwhile_once(watcher, chats, journal, clock):
+    chats.answers = {"machine-one:alpha": "done", "machine-one:beta": "done"}
+    names = ("alpha", "beta", "gamma")
+    listing = lambda *states: ([chat("machine-one", n, s) for n, s in zip(names, states)], [])  # noqa: E731
+
+    async def scene():
+        await step(watcher, listing("working", "working", "working"))
+        watcher.listen("machine-one")
+        say(watcher, "SEEN alpha working", "SEEN beta working", "SEEN gamma quiet")  # gamma was quiet before the engine: no news
+        say(watcher, "IDLE alpha", "WORKING gamma", "QUIET gamma quiet_seconds=900")
+        await watcher.settle()
+        watcher.unheard()
+        await step(watcher, listing("idle", "idle", "working"))  # beta finished while no watcher ran
+        watcher.listen("machine-one")
+        say(watcher, "SEEN alpha idle", "SEEN beta idle", "SEEN gamma quiet")
+        await watcher.settle()
+
+    asyncio.run(scene())
+    assert [t for t in told(journal) if t[0] in ("answered", "quiet")] == [("quiet", "gamma", ""), ("answered", "alpha", 0.0), ("answered", "beta", 0.0)]
+
+
+def test_a_chat_the_watcher_names_before_the_listing_does_keeps_its_lines(watcher, chats, journal):
+    chats.answers = {"machine-one:beta": "done"}
+
+    async def scene():
+        await step(watcher, ([chat("machine-one", "alpha")], []))
+        watcher.listen("machine-one")
+        seen = journal.last_seq
+        say(watcher, "SEEN beta working", "IDLE beta")
+        await step(watcher, ([chat("machine-one", "alpha"), chat("machine-one", "beta", "working")], []))
+        return told(journal, seen)
+
+    assert asyncio.run(scene()) == [("beta", ["new"], "working"), ("beta", CHANGED, "idle"), ("answered", "beta", 0.0)]
+
+
+def test_the_running_fleet_hears_its_watcher(watcher, chats, journal):
+    chats.answers, chats.listings = {"machine-one:alpha": "done"}, [([chat("machine-one", "alpha", "working")], [])]
+    chats.lines = ["SEEN alpha working", "IDLE alpha"]
+
+    async def scene():
+        run = asyncio.ensure_future(watcher.run())
+        try:
+            for _ in range(500):
+                if any(t[0] == "answered" for t in told(journal)):
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            run.cancel()
+
+    asyncio.run(scene())
+    assert told(journal)[-1] == ("answered", "alpha", 0.0)
+
+
+DISPUTES = [  # (the watcher's line, the listing's state, the disagreement a hang shows by)
+    ("SEEN alpha idle", "working", ("machine-one:alpha", "idle", "working")),
+    (None, "idle", ("machine-one:alpha", None, "idle")),  # it never named a chat it should see
+    ("SEEN alpha working", "working", None),
+    ("SEEN alpha quiet", "working", None),
+    ("SEEN alpha idle", "unknown", None),
+    (None, "dead", None),
+]
+
+
+@pytest.mark.parametrize(("line", "listed", "dispute"), DISPUTES)
+def test_a_listing_that_contradicts_the_watcher_long_enough_is_a_hang(watcher, monkeypatch, line, listed, dispute):
+    now = SimpleNamespace(monotonic=lambda: now.at, at=1000.0)
+    watcher.chats.answers = {"machine-one:alpha": "done"}
+    monkeypatch.setattr(fleet_module, "time", now)
+
+    async def scene():
+        listing = ([chat("machine-one", "alpha", listed), chat("machine-two", "alpha", "working")], [])
+        await step(watcher, listing)
+        watcher.listen("machine-one")
+        if line:
+            say(watcher, line)
+        found = []
+        for now.at in (1100.0, 1159.9, 1160.0):
+            await step(watcher, listing)
+            found.append(watcher.disputed(60, set()))
+        return [*found, watcher.disputed(60, {dispute})]
+
+    assert asyncio.run(scene()) == [None, None, dispute, None]
+
+
+@pytest.mark.parametrize("by_tool", [False, True])
+def test_a_renamed_chat_is_renamed_once_and_did_not_die(watcher, chats, journal, by_tool):
+    chats.statuses = {f"machine-one:{name}": status(session_id="s-1") for name in ("alpha", "beta")}
+
+    async def scene():
+        await step(watcher, ([chat("machine-one", "alpha", "working")], []))
+        watcher.listen("machine-one")
+        say(watcher, "SEEN alpha working")
+        seen = journal.last_seq
+        if by_tool:
+            journal.append("chat.renamed", chat="machine-one:alpha", now="machine-one:beta")
+        chats.listings = [([chat("machine-one", "beta", "working")], [])]
+        say(watcher, "DEAD alpha", "SEEN beta working")
+        await watcher.settle()
+        return [t for t in told(journal, seen) if t[0] in ("renamed", "died")]
+
+    assert asyncio.run(scene()) == [("renamed", "machine-one:alpha", "machine-one:beta")]
+
+
+@pytest.mark.parametrize(
+    ("late", "told", "reads"),
+    [(2, ("chat.answered", "done"), 3), (fleet_module.ASKS - 1, ("chat.answered", "done"), fleet_module.ASKS), (fleet_module.ASKS, ("chat.halted", "unread"), fleet_module.ASKS)],
+)
+def test_an_answer_not_written_yet_is_no_error_and_is_read_again_until_it_is_or_he_is_told(watcher, chats, journal, quick, monkeypatch, late, told, reads):
+    chats.statuses = {"machine-one:alpha": status()}
+
+    async def last(chat):
+        chats.read.append(("last", chat))
+        if chats.read.count(("last", chat)) <= late:
+            raise Unanswered("alpha has not answered yet")
+        return "done"
+
+    monkeypatch.setattr(chats, "last", last)
     asyncio.run(step(watcher, ([chat("machine-one", "alpha", "working")], [])))
     seen = journal.last_seq
-    for answer in (None, None, "done", None):
-        if answer:
-            chats.answers = {"machine-one:alpha": answer}
-        asyncio.run(step(watcher, ([chat("machine-one", "alpha", "idle")], [])))
-    assert [(e["kind"], e.get("head")) for e in events(journal, seen)] == [("fleet.change", None), ("chat.answered", "done")]
-    assert chats.read.count(("last", "machine-one:alpha")) == 3
+    asyncio.run(step(watcher, ([chat("machine-one", "alpha", "idle")], [])))
+    assert [(e["kind"], e.get("head", e.get("how"))) for e in events(journal, seen)] == [("fleet.change", None), told]
+    assert chats.read.count(("last", "machine-one:alpha")) == reads
 
 
 def test_a_machine_that_cannot_be_listed_is_a_fault_that_keeps_its_chats_until_it_recovers(watcher, journal):

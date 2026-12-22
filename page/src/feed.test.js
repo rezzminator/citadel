@@ -1,0 +1,20 @@
+import { expect, test } from 'bun:test';
+import { lineHeard, Outage } from './feed.js';
+
+test('an engine that comes back alone is a calm banner, one that needs him is red with the reason', () => {
+  const calm = ['Citadel is coming back… the call carries on by itself.', false];
+  const gone = ['Citadel has not come back for a minute. Open Citadel from Spotlight; `uv run citadel status` says why.', true];
+  const outage = new Outage();
+  expect([0, 20000, 59999, 60000].map((at) => outage.down(1000 + at))).toEqual([calm, calm, calm, gone]);
+  outage.back();
+  expect(outage.down(90000)).toEqual(calm);
+  expect(outage.down(91000, 'no API key')).toEqual(['no API key', true]);
+  expect(outage.down(92000)).toEqual(['no API key', true]); // the keeper steps aside while it tries again
+  outage.back();
+  expect(outage.down(93000)).toEqual(calm);
+});
+
+test('a line that opens clears the banner, one that fails says why unless the engine is gone, one that closes leaves the reopening to the page the engine hears', () => {
+  expect(['open', 'failed', 'closed', 'opening'].map((word) => lineHeard(word, false))).toEqual([null, 'detail', undefined, undefined]);
+  expect(['open', 'failed', 'closed', 'opening'].map((word) => lineHeard(word, true))).toEqual([null, undefined, undefined, undefined]);
+});

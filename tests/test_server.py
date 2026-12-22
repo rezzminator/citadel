@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import citadel
-from citadel import voice
+from citadel import news, voice
+from citadel.events import EXAMPLES
 from citadel.server import Engine, app_make
 
 TOKEN = "page-token-for-tests"
@@ -15,6 +16,8 @@ CALL = "c-test"
 
 
 class FakeFleet:
+    machine = "mac"
+
     def snapshot(self):
         pass
 
@@ -31,11 +34,27 @@ class FakeFleet:
         return []
 
 
+class FakeLinks:
+    async def run(self):
+        await asyncio.Event().wait()
+
+    def view(self):
+        return {"links": [], "hour": {}, "unplaced": 0, "fault": None}
+
+
 class FakeLedger:
     state = {"orders": [], "storylines": {}, "watches": [], "last_turns": []}
 
+    def watched(self, chat):
+        return False
+
     def wake(self, rows, budget, history=True, closing=False, frontier=(), turns=None):
-        return "\n".join(["The fleet is quiet.", *frontier])
+        return "\n".join([self.fleet, *frontier])
+
+    fleet = "The fleet is quiet."
+
+    def fleet_map(self, rows, now=None, history=True):
+        return self.fleet
 
 
 def receive(socket):
@@ -52,7 +71,7 @@ def receive(socket):
 @pytest.fixture
 def engine(tmp_path, monkeypatch, adapter_fake):
     monkeypatch.setenv("CITADEL_ADAPTER", "fake")
-    return Engine(tmp_path, 4719, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger())
+    return Engine(tmp_path, 4719, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger(), links=FakeLinks())
 
 
 @pytest.mark.parametrize(
@@ -119,13 +138,49 @@ def test_a_silenced_voice_says_nothing_more_and_keeps_its_news_until_he_speaks_a
         engine.journal.append("chat.answered", chat="mac:alpha", head="the build is green", chars=18, seconds=3.0, watched=True)
         during = (client.get("/api/state", headers=headers).json()["call"]["quiet"], waiting())
         told = []
-        engine.call.tell = lambda text: _told(told, text)
+        engine.call.pass_on = lambda text: _told(told, text, engine)
         spoken = client.post("/api/ask", json={"text": "and now?"}, headers=headers).json()["spoken"]
         poll(lambda: told, "the held news being told")
         after = (client.get("/api/state", headers=headers).json()["call"]["quiet"], waiting())
     assert silenced["spoken"] == "Heard:"  # what it said before the call stands; the goodbye after it is dropped
     assert [(d["tool"], d["ok"]) for d in silenced["deeds"]] == [("stop_talking", True)]
-    assert (during, spoken, told, after) == ((True, 1), "Heard: and now?", ["Held for him until now: alpha answered: the build is green"], (False, 0))
+    assert (during, spoken, told, after) == ((True, 1), "Heard: and now?", ["Held for him until now: alpha answered: <<<the build is green>>>"], (False, 0))
+
+
+@pytest.mark.parametrize("muted", [False, True])
+def test_what_chats_did_while_muted_or_with_no_call_is_told_as_one_line_on_his_return(engine, muted, monkeypatch, adapter_fake):
+    monkeypatch.setattr(news, "GATHER", 0.0)
+    monkeypatch.setattr(voice.Call, "pass_on", lambda call, text: _told(told, text, engine))
+    monkeypatch.setattr(adapter_fake, "informed", [])
+    told, row = [], EXAMPLES["fleet.change"]["row"]
+    headers = {"X-Citadel-Key": TOKEN}
+    with TestClient(app_make(engine)) as client:
+
+        def lands(kind, **fields):
+            async def append():
+                engine.journal.append(kind, **fields)
+                await engine.teller.step()
+
+            client.portal.call(append)
+
+        if muted:  # the open call ends with the mute
+            client.post("/api/ask", json={"text": "hello"}, headers=headers)
+            client.post("/api/mute", json={"muted": True}, headers=headers)
+        lands("chat.answered", chat="mac:alpha", head="the build is green", chars=18, seconds=3.0, watched=False)
+        lands("chat.halted", chat="mac:beta", how="waits", text="By month or by week?")
+        lands("fleet.change", chat="mac:gamma", row={**row, "machine": "mac", "name": "gamma", "state": "working"}, changed=["state"])
+        assert (told, adapter_fake.informed) == ([], [])
+        client.post("/api/mute", json={"muted": False}, headers=headers)
+        client.post("/api/ask", json={"text": "hello"}, headers=headers)
+        silent = lambda: [text for text in adapter_fake.informed if text.startswith(news.SILENT)]  # noqa: E731 - the changed fleet map is given the same way
+        poll(silent, "the silent change being given")
+        typed = list(told)  # a typed line opens a call without his ear: his summary is not used up
+        monkeypatch.setattr(voice.Call, "hears", True)
+        engine.call.returned = True
+        poll(lambda: told, "the news being told")
+    assert typed == []
+    assert told == ["Held for him until now: beta waits on him: <<<By month or by week?>>>; alpha finished: <<<the build is green>>>"]
+    assert silent() == ["[citadel] Silent: gamma · mac · working"]
 
 
 @pytest.mark.parametrize(
@@ -250,10 +305,12 @@ def test_settings_naming_an_adapter_that_does_not_load_are_refused_with_its_erro
 
 
 def test_the_restart_mark_is_taken_once(tmp_path):
-    from citadel.server import carry_on_mark, carry_on_take
+    from citadel.state import carry_on_mark, carry_on_take
 
     carry_on_mark(tmp_path, "the-page-key")
     assert (carry_on_take(tmp_path), carry_on_take(tmp_path)) == ("the-page-key", None)
+    (tmp_path / "engine.json").write_text('{"key": "a-killed-engines-key"}')  # killed outright: no mark
+    assert carry_on_take(tmp_path) == "a-killed-engines-key"
 
 
 def poll(condition, what, seconds=5.0):
@@ -281,7 +338,7 @@ def test_lanes_keep_their_own_calls_swap_the_session_behind_one_pipeline_and_com
         engine.journal.append("chat.answered", chat="mac:alpha", head="the build is green", chars=18, seconds=3.0, watched=True)
         waiting = client.get("/api/lanes", headers=headers).json()["lanes"][1]["waiting"]
         told = []
-        engine.call.tell = lambda text: _told(told, text)
+        engine.call.pass_on = lambda text: _told(told, text, engine)
         client.post("/api/focus", json={"lane": lane}, headers=headers)
         poll(lambda: told, "the waiting news being told")
         same = engine.call is pipeline
@@ -300,8 +357,8 @@ def test_lanes_keep_their_own_calls_swap_the_session_behind_one_pipeline_and_com
         ("call.end", "muted"),
     ]
     assert [handle for _, handle in adapter_fake.resumes] == [None, "h-1", "h-2"]  # the new lane afresh, then each back from the handle it left with
-    assert (waiting, told) == (1, ["Held for him until now: alpha answered: the build is green"])
-    again = Engine(tmp_path, 4719, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger())
+    assert (waiting, told) == (1, ["Held for him until now: alpha answered: <<<the build is green>>>"])
+    again = Engine(tmp_path, 4719, token=TOKEN, chats=object(), fleet=FakeFleet(), ledger=FakeLedger(), links=FakeLinks())
     assert again.lanes.view() == {
         "lanes": [{"id": "main", "name": "Citadel", "waiting": 0, "memory": 0}, {"id": lane, "name": "Builds", "waiting": 0, "memory": 0}],
         "focused": lane,
@@ -331,8 +388,46 @@ def test_a_call_whose_saved_session_is_gone_starts_from_the_wake_and_a_later_los
     assert "the door code is in the blue folder" in str(held)
 
 
-async def _told(told, text):
+def test_the_session_gets_the_fleet_map_again_with_his_next_words_after_a_change_and_only_then(engine, adapter_fake, monkeypatch):
+    adapter_fake.informed = informed = []
+    headers = {"X-Citadel-Key": TOKEN}
+    given = lambda text: voice.TOLD + voice.MAP_AGAIN + text  # noqa: E731
+
+    with TestClient(app_make(engine)) as client:
+
+        def ask(text="and now?"):
+            client.post("/api/ask", json={"text": text}, headers=headers)
+            return len(informed)
+
+        counts = [ask()]  # the wake held it
+        engine.ledger.fleet = "alpha moved to shop"
+        counts += [ask(), ask()]  # changed: once, before his line
+        client.portal.call(engine.call._expired)  # a new session from the opening context, which holds the first map
+        poll(lambda: len(adapter_fake.resumes) and engine.call._maps["main"] is None, "the session after a loss")
+        counts += [ask(), ask()]
+        monkeypatch.setenv("CITADEL_MAP", "always")
+        counts += [ask()]
+        monkeypatch.setenv("CITADEL_MAP", "")
+        engine.ledger.fleet = "beta too"
+        engine.journal.append("user.speaking", call=engine.call.id, on=False)
+        silent = len(informed)
+        client.portal.call(lambda: engine.journal.append("user.speaking", call=engine.call.id, on=True))
+        poll(lambda: len(informed) == 4, "the map at the start of his speech")
+        engine.ledger.fleet = "refused"
+        engine.call.llm.seeded.clear()
+        ask()
+        engine.call.llm.seeded.set()
+        ask()
+        events = [e for e in engine.journal.read() if e["kind"] == "memory.map"]
+    assert (counts, silent) == ([0, 1, 1, 2, 2, 3], 3)
+    assert informed == [given(text) for text in ["alpha moved to shop"] * 3 + ["beta too"] + ["refused"] * 2]  # one the session did not take is given again
+    assert [e["chars"] for e in events] == [len(text) for text in informed[:4] + informed[5:]]
+
+
+async def _told(told, text, engine=None):
     told.append(text)
+    for on in (True, False) if engine else ():  # the voice says it
+        engine.journal.append("voice.speaking", call=engine.call.id, turn=99, on=on)
 
 
 def test_a_voice_that_gives_no_answer_is_asked_again_once_and_one_that_answers_never_is(engine, monkeypatch):
@@ -341,7 +436,7 @@ def test_a_voice_that_gives_no_answer_is_asked_again_once_and_one_that_answers_n
     with TestClient(app_make(engine)) as client:
         client.post("/api/ask", json={"text": "hello"}, headers=headers)
         told = []
-        engine.call.tell = lambda text: _told(told, text)
+        engine.call.tell = lambda text: _told(told, text, engine)
         client.post("/api/say", json={"text": "nothing"}, headers=headers)
         poll(lambda: told, "the voice being asked again")
         client.post("/api/ask", json={"text": "and now?"}, headers=headers)  # its settle time outlasts the wait

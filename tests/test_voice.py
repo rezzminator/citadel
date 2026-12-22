@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 import pytest
 from pipecat.frames.frames import (
@@ -17,6 +18,7 @@ from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
 
 from citadel import voice
 from citadel.journal import Journal
+from citadel.signature import HERE
 from citadel.tools import Result
 from citadel.voice import DOWN, UP, Reply, Tap, deed, finish, window_slid
 
@@ -238,22 +240,21 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
             self.held = {born["id"]: born}
 
     async def scene():
-        gate, told = asyncio.Event(), []
+        gate, held = asyncio.Event(), []
 
         class Chats:
-            async def send(self, chat, text):
+            async def way_back(self, machine):
+                return HERE
+
+            async def send(self, chat, text, way):
                 await gate.wait()
 
         journal = Journal(tmp_path)
         engine = SimpleNamespace(
-            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None, quota=None, memory=None, memories=None
+            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None, quota=None, memory=None, memories=None,
+            lanes=SimpleNamespace(wait=lambda lane, text: held.append((lane, text))),
         )
         call = Call(engine, "audio")
-
-        async def tell(text):
-            told.append(text)
-
-        call.tell = tell
         answered = []
 
         async def result_callback(text):
@@ -269,10 +270,10 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
         gate.set()
         for _ in range(5):
             await asyncio.sleep(0)
-        return told, answered, [e["chat"] for e in journal.read() if e["kind"] == "deed.start"]
+        return held, answered, [e["chat"] for e in journal.read() if e["kind"] == "deed.start"]
 
     assert asyncio.run(scene()) == (
-        ["The chat_send call his interruption cut off ran to its end: Sent to newborn."],
+        [("main", "The chat_send call his interruption cut off ran to its end: Sent to newborn.")],
         [],
         ["machine-one:newborn"],
     )
@@ -360,7 +361,7 @@ def test_the_vocabulary_is_cut_at_a_hundred_terms_and_off_when_the_env_says_zero
     assert _call(adapter_fake, many, Journal(tmp_path))._vocabulary() == []
 
 
-ALL = {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "memory_write", "memory_open", "memory_forget", "order", "frontier", "watch", "recall", "limit"}
+ALL = {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "memory_write", "memory_open", "memory_forget", "order", "frontier", "news", "watch", "recall", "limit"}
 
 
 @pytest.mark.parametrize(
@@ -393,7 +394,10 @@ def test_a_deed_that_ends_after_he_left_its_lane_waits_in_that_lane(tmp_path, ad
         gate = asyncio.Event()
 
         class Chats:
-            async def send(self, chat, text):
+            async def way_back(self, machine):
+                return HERE
+
+            async def send(self, chat, text, way):
                 await gate.wait()
 
         held = []
@@ -456,3 +460,40 @@ def test_the_compaction_line_defaults_to_seventy_percent_of_the_context(adapter_
     below = call._compact_due()
     call.windows.append(2800)
     assert (below, call._compact_due()) == (False, True)
+
+
+@pytest.mark.parametrize(("since_last", "waits"), [pytest.param(3600.0, False, id="at once"), pytest.param(10.0, True, id="one a minute")])
+def test_a_cut_is_journaled_and_the_session_starts_afresh_without_it(tmp_path, adapter_fake, monkeypatch, since_last, waits):
+    from types import SimpleNamespace
+
+    from citadel import compaction
+    from citadel.voice import Call
+
+    journal = Journal(tmp_path)
+    seeded = []
+    memory = SimpleNamespace(view=lambda lane: {"reset_seq": 0})
+    ledger = SimpleNamespace(state={"orders": []})
+    engine = SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, memory=memory, ledger=ledger, call=None)
+    monkeypatch.setattr(compaction, "wake", lambda engine, lane, closing, turns: "\n".join(turns))
+    adapter_fake.resumes.clear()
+
+    async def scene():
+        call = Call(engine, "audio")
+        call.llm = adapter_fake.service(key="k", model="fake-1", voice="Alto", instruction="", tools=None, trigger=None, vocabulary=[], on_state=None, on_expired=None)
+        call.messages = SimpleNamespace(set_messages=seeded.append)
+        call._map_held = lambda wake: None
+        call._reseeded = time.monotonic() - since_last
+        journal.append("call.start", call=call.id, mode="audio", adapter="fake", model="fake-1", voice="Alto", context=1, trigger=1, lane="main")
+        journal.append("user.words", call=call.id, turn=1, text="Tell me more.", add="", final=True)
+        journal.append("voice.words", call=call.id, turn=2, text="I will. update.", add=" update.")
+        call._babbled("নদী " * 100, 4.1)
+        await asyncio.sleep(0.05)
+        for task in list(call._tasks):
+            task.cancel()
+
+    asyncio.run(scene())
+    assert [(e["where"], e["text"]) for e in journal.read(since=0) if e["kind"] == "error"] == [
+        ("words", "cut 400 characters the audio could not have said (4.1 s of it), beginning: " + ("নদী " * 100)[:40])
+    ]
+    assert seeded == ([] if waits else [[{"role": "user", "content": "He: Tell me more.\nYou: I will. update."}]])
+    assert len(adapter_fake.resumes) == (0 if waits else 1)

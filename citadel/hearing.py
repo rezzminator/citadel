@@ -249,6 +249,18 @@ class Listener(FrameProcessor):
         self._again = False
         self._hearing.answered()
 
+    @property
+    def owed(self) -> bool:
+        """Whether he speaks, or the session has yet to react to what he said."""
+        return self._speaking or self._owed is not None
+
+    def rest(self) -> None:
+        """The call is muted: no answer is owed any more, and what he said before is not said again."""
+        self._forgive()
+        self._speaking = self._again = False
+        self._held.clear()
+        self._kept = deque()  # another one: a reopening under way sees that its words are given up
+
     def _forgive(self) -> None:
         if self._owed:
             self._owed.cancel()
@@ -306,14 +318,15 @@ class Listener(FrameProcessor):
             return
         self._again = True
         logger.warning(f"the session did not react to his words within {REACT_SECONDS:g} s: a new one hears them again")
-        said = list(self._kept)
+        kept, said = self._kept, list(self._kept)
         try:
             await self._reopen()
         except Exception:
             logger.exception("the session that did not react could not be replaced")
             self._hearing.deaf()
             return
-        self._held.extendleft(reversed(said))  # the next audio takes them along once the session is ready
+        if self._kept is kept:  # not muted meanwhile
+            self._held.extendleft(reversed(said))  # the next audio takes them along once the session is ready
 
 
 class Louder(FrameProcessor):

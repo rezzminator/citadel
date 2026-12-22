@@ -18,10 +18,12 @@ from typing import Any
 
 from google.genai.types import AudioTranscriptionConfig, Blob
 from loguru import logger
+from pipecat.frames.frames import TTSAudioRawFrame, TTSStartedFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.async_tool_llm_extension import AsyncToolLLMExtension
 from pipecat.services.google.gemini_live.llm import ContextWindowCompressionParams, GeminiLiveLLMService, GeminiVADParams
 
-from citadel import key
+from citadel import babble, key
 from citadel.adapter import Adapter, Limit, Model, Refusal, Voice
 
 SOURCE = "Google's rate-limit page, read 2026-12-21"
@@ -127,6 +129,23 @@ class Live(GeminiLiveLLMService):
         self._on_state, self._on_expired, self._refusal = on_state, on_expired, refusal
         self.resting = False  # no session is wanted: nothing connects until Gemini.resume
         self.seeded = asyncio.Event()
+        self.on_babble: Callable[[str, float], None] = lambda cut, seconds: None
+        self._scripts: set[str] = set()
+        self._spoken = babble.Turn(self._scripts)
+
+    async def push_frame(self, frame: Any, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
+        if isinstance(frame, TTSStartedFrame):
+            self._spoken = babble.Turn(self._scripts)
+        elif isinstance(frame, TTSAudioRawFrame):
+            self._spoken.seconds += len(frame.audio) / 2 / frame.sample_rate
+        await super().push_frame(frame, direction)
+
+    async def _push_output_transcription_text_frames(self, text: str):  # pipecat private: the one way the voice's words leave the service
+        kept, cut = self._spoken.words(text)
+        if cut:
+            self.on_babble(cut, self._spoken.seconds)
+        if kept:
+            await super()._push_output_transcription_text_frames(kept)
 
     async def _connect(self, session_resumption_handle: str | None = None):  # pipecat private
         if self.resting:
@@ -149,7 +168,7 @@ class Live(GeminiLiveLLMService):
         third closing in a row, after some six minutes of silence. Google drops what comes between turns unheard."""
         while True:
             await asyncio.sleep(STILL_HERE)
-            if self._session and self._ready_for_realtime_input and not self._user_is_speaking:
+            if self._session and self._ready_for_realtime_input and not (self._user_is_speaking or self.resting):
                 try:
                     await self._session.send_realtime_input(audio=Blob(data=bytes(640), mime_type="audio/pcm;rate=16000"))
                 except Exception as error:  # the connection's own loop sees the same closing and reconnects
@@ -246,6 +265,16 @@ class Gemini(Adapter):
         await service._reconnect()  # pipecat private
         if service._context:  # pipecat private: none has reached a session switched right after it opened, which has no tool call to forget
             await service._process_completed_function_calls(send_new_results=False)  # pipecat private: the disconnect forgot which tool calls were answered
+
+    async def inform(self, service: Any, text: str) -> bool:
+        if not service.seeded.is_set() or not service._session:  # pipecat private
+            return False
+        try:
+            await service._session.send_client_content(turns={"role": "user", "parts": [{"text": text}]}, turn_complete=False)
+        except Exception as error:  # the socket is going: its own loss is reported by the session, and the caller gives the text again
+            logger.warning(f"the session did not take the context: {key.redact(str(error))}")
+            return False
+        return True
 
     async def reconfigure(self, service: Any, model: str | None, voice: str | None) -> None:
         """A new model or voice takes a new session, seeded from the pipeline's context: Google's session pages

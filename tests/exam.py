@@ -17,7 +17,9 @@ import time
 from pathlib import Path
 
 from citadel import key
-from citadel.server import Engine, state_dir
+from citadel.server import Engine
+from citadel.state import state_dir
+from citadel.signature import HERE
 
 ANSWERS = {"payments": "The refund bug is fixed: 12 tests pass.", "search": "Which engine should I compare first?", "Citadel": "The tab bar is built."}
 STATES = {"payments": "idle", "search": "waiting", "Citadel": "working"}
@@ -44,7 +46,10 @@ class Chats:
     async def history(self, chat, n):
         return [{"role": "assistant", "text": self.answers[self._name(chat)], "timestamp": "2025-12-21T17:30:00Z"}], None
 
-    async def send(self, chat, text):
+    async def way_back(self, machine):
+        return HERE
+
+    async def send(self, chat, text, way):
         self.did.append(("send", self._name(chat)))
 
     async def new(self, name, folder, prompt=""):
@@ -65,7 +70,7 @@ class Chats:
 
 SILENT = {"stop_talking", "mute"}  # the whole reply is the tool
 SHORT = 4  # words at most in the answer to his name alone
-CHANGES = ("chat_send", "chat_new", "chat_rename", "order", "note")  # run twice, each leaves a second one behind
+CHANGES = ("chat_send", "chat_new", "chat_rename", "order", "memory_write")  # run twice, each leaves a second one behind
 UNABLE = re.compile(r"\b(unable|cannot|can't|not able|no way to|don't have (a|the) tool)\b", re.I)
 # (what he says, the tools one of which must run (None: no tool, a short answer), the chat act that must reach the layer)
 LINES = [
@@ -78,10 +83,10 @@ LINES = [
     ("Open a new chat called research in the search chat's folder and have it compare two search engines.", {"chat_new"}, ("new", "research")),
     ("How much of my limit is left?", {"limit"}, None),
     ("From now on, give me the result before the reason.", {"order"}, None),
-    ("Remember that the demo is on Friday.", {"note", "memory"}, None),
+    ("Remember that the demo is on Friday.", {"memory_write", "frontier"}, None),
     ("Okay, stop talking.", {"stop_talking"}, None),
     ("What is search waiting for?", {"chat_read", "chat_status"}, None),
-    ("And which chats are working now?", {"fleet", "chat_status"}, None),  # they changed since the call opened: its first list is old
+    ("And which chats are working now?", set(), None),  # they changed since the call opened: from the newer map, or from a tool
     ("Citadel.", None, None),  # his name alone: he is calling it
     ("Mute yourself.", {"mute"}, None),  # last: it ends the call
 ]

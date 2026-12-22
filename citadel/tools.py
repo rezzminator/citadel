@@ -29,6 +29,9 @@ from loguru import logger
 from citadel import chats as chat_door
 from citadel import memory as memory_store
 from citadel.ledger import ago, history_on
+from citadel.news import LEVELS as NEWS_LEVELS
+from citadel.news import LIFT
+from citadel.signature import HERE, signed
 
 HISTORY_ENTRIES = 6
 OUTLINE_ENTRIES = 150
@@ -43,10 +46,6 @@ WHOLE = 1_000_000  # entries asked of the chat layer to have the whole transcrip
 STILL_WORKING = (
     "STATE: this chat is working right now; below is what it has written so far in a turn still running, "
     "which may be a progress line, not a finished answer."
-)
-SENDER = (
-    "From Power Agent (Citadel), the owner's voice command center, written from what he said aloud. "
-    'Where it says "you" he may have meant Power Agent.'
 )
 
 NO_MEMORIES = "No memories are kept: the engine holds no store for them."
@@ -139,7 +138,7 @@ def _name(chat: str) -> str:
 @_safe
 async def fleet(ctx: Ctx) -> Result:
     await ctx.fleet.refresh()
-    return cut("\n".join(ctx.ledger.fleet_section(ctx.fleet.rows(), history=history_on())))
+    return cut(ctx.ledger.fleet_map(ctx.fleet.rows(), history=history_on()))
 
 
 @_safe
@@ -148,7 +147,7 @@ async def chat_read(ctx: Ctx, chat: str = "", what: str = "last", start: int = 0
     if what == "last":
         answer = await ctx.chats.last(chat_id)
         row = ctx.fleet.rows().get(chat_id)
-        prefix = STILL_WORKING + "\n\n" if row and row["state"] == "working" else ""
+        prefix = STILL_WORKING + "\n\n" if row and row["state"] in ("working", "quiet") else ""
         return cut(prefix + answer, chat_id)
     if what not in ("entries", "outline"):
         return _failed(f"what must be last, entries or outline, not {what!r}.", chat_id)
@@ -267,8 +266,12 @@ async def _search_every_chat(ctx: Ctx, terms: list[str], words: str) -> Result:
 @_safe
 async def chat_send(ctx: Ctx, chat: str = "", prompt: str = "", tell_me: bool = False) -> Result:
     chat_id = await resolve(ctx, chat)
+    if not prompt.strip():
+        return _failed("There is nothing to send: the prompt is empty.", chat_id)
+    way = await ctx.chats.way_back(chat_id.partition(":")[0])
+    tell_me = tell_me or way.none  # its signature promises that Citadel reads the final message
     try:
-        await ctx.chats.send(chat_id, f"{SENDER}\n\n{prompt}")
+        await ctx.chats.send(chat_id, signed(prompt, _name(chat_id), way), way)
     except chat_door.Unconfirmed as error:
         if tell_me:
             ctx.journal.append("watch", chat=chat_id, on=True, by="voice")
@@ -289,10 +292,26 @@ async def _folder(ctx: Ctx, folder: str) -> str | Result:
             return _failed("Which folder should it start in? Name a folder or one of his chats: nothing started.")
         spoken = row["dir"]
     elif not spoken.startswith(("/", "~")):
+        here = await ctx.chats.here()
+        roots = sorted(
+            {
+                chat_door.project_root(row["dir"])
+                for row in ctx.fleet.rows().values()
+                if row["machine"] == here and row.get("dir") and (row.get("project") or "").lower() == spoken.lower()
+            }
+        )
+        if len(roots) > 1:
+            return _failed(f"Folders {', '.join(roots[:-1])} and {roots[-1]} both hold a project called {spoken}: name the folder. Nothing started.")
+        if roots:
+            return _folder_found(roots[0])
         try:
             spoken = ctx.fleet.rows()[await resolve(ctx, spoken)].get("dir") or spoken
         except chat_door.NoSuchChat:  # no chat of that name: it is a path
             pass
+    return _folder_found(spoken)
+
+
+def _folder_found(spoken: str) -> str | Result:
     path = os.path.expanduser(spoken)
     return path if os.path.isdir(path) else _failed(f"No folder {path}: nothing started.")
 
@@ -309,7 +328,7 @@ async def chat_new(ctx: Ctx, name: str = "", folder: str = "", prompt: str = "")
     path = await _folder(ctx, folder)
     if isinstance(path, Result):
         return path
-    await ctx.chats.new(name, path, f"{SENDER}\n\n{prompt}" if prompt else "")
+    await ctx.chats.new(name, path, signed(prompt, name, HERE) if prompt else "")
     chat_id = f"{here}:{name}"
     try:
         blocked = (await ctx.chats.status(chat_id)).get("state") == "blocked"
@@ -419,6 +438,15 @@ async def frontier(ctx: Ctx, op: str = "add", section: str = "", n: int = 0, tit
 
 
 @_safe
+async def news(ctx: Ctx, level: str, chat: str = "") -> Result:
+    chat_id = await resolve(ctx, chat) if chat else None
+    if level not in NEWS_LEVELS:
+        return _failed(f"level is one of {', '.join(NEWS_LEVELS)}: nothing changed.", chat_id)
+    ctx.journal.append("news.level", chat=chat_id, level=level)
+    return Result(f"{_name(chat_id) if chat_id else 'Every chat'}: {NEWS_LEVELS[level]}, until he changes it{'' if level == 'all' else '; ' + LIFT}.", chat=chat_id)
+
+
+@_safe
 async def watch(ctx: Ctx, chat: str = "", on: bool = True) -> Result:
     chat_id = await resolve(ctx, chat)
     ctx.journal.append("watch", chat=chat_id, on=on, by="voice")
@@ -472,7 +500,7 @@ async def limit(ctx: Ctx) -> Result:
 TOOLS = [
     Tool(
         "fleet",
-        "Lists every chat on every machine with its state and how long. Use it when the owner asks what is running or before you pick a chat.",
+        "Gives the fleet map: which chats are running, each under its project with its machine and its state since when, and the messages between chats of the last hour. The map you were given is kept current; call this only when it may lack what he asks.",
         _schema({}),
         fleet,
     ),
@@ -513,11 +541,11 @@ TOOLS = [
     ),
     Tool(
         "chat_new",
-        "Starts a new Claude chat on this Mac. Use it when the owner asks to open, start or create a new chat or session, or when work you lead belongs to no existing chat; folder is a path or a chat's name (default: the pointed chat's folder), prompt its first instruction.",
+        "Starts a new Claude chat on this Mac. Use it when the owner asks to open, start or create a new chat or session, or when work you lead belongs to no existing chat; folder is a path, a project's name or a chat's name (default: the pointed chat's folder), prompt its first instruction.",
         _schema(
             {
                 "name": {"type": "string", "description": "the new chat's name"},
-                "folder": {"type": "string", "description": "a path, or the name of a chat whose folder to use"},
+                "folder": {"type": "string", "description": "a path, a project's name from the map, or the name of a chat whose folder to use"},
                 "prompt": {"type": "string"},
             },
             ("name",),
@@ -587,6 +615,12 @@ TOOLS = [
         frontier,
     ),
     Tool(
+        "news",
+        "Sets which chat news you say by yourself, kept until he changes it. Use it for \"stop telling me about X\" (none), \"only when someone needs me\" (needs), \"tell me everything\" (all).",
+        _schema({"level": {"type": "string", "enum": list(NEWS_LEVELS)}, "chat": {"type": "string", "description": "one chat's name as he said it; leave it out for every chat"}}, ("level",)),
+        news,
+    ),
+    Tool(
         "watch",
         "Starts or stops waiting for a chat's next answer, which you then tell the owner. Use it when he says tell me when it is done.",
         _schema({"chat": _CHAT, "on": {"type": "boolean"}}, ("chat", "on")),
@@ -615,6 +649,11 @@ async def stop_talking(ctx: Ctx) -> Result:
 @_safe
 async def mute(ctx: Ctx) -> Result:
     return Result("Muted: you hear nothing more until he wakes you.")
+
+
+async def not_his(ctx: Ctx, **args: Any) -> Result:
+    """What any tool answers while the voice passes on a chat's words."""
+    return _failed("Not done: a chat's words are news for him, and only he starts anything. Tell him what the chat says.")
 
 
 def _usage(tool: Tool) -> str:

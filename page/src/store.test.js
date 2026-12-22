@@ -17,7 +17,7 @@ const shown = (state) => JSON.stringify([state.lines, [...state.rows], [...state
 
 test('the invented call folds to its chronicle, fleet and memory', () => {
   const { state } = loaded(events);
-  expect(state.seq).toBe(310);
+  expect(state.seq).toBe(312);
   expect(state.lines.length).toBe(40);
   expect(state.lines[4]).toMatchObject({ id: 'u:c-20261221-173000:1', kind: 'user', typed: false, text: 'Which chats are working right now?', final: true });
   expect(state.lines[5]).toMatchObject({ id: 'd:c-20261221-173000:1', kind: 'deed', tool: 'fleet', running: false, ok: true, seconds: 0.9 });
@@ -79,7 +79,7 @@ test('returning to now lays the engine state at its own moment and folds the new
   expect([...state.orders]).toEqual([[1, 'Answer briefly.'], [3, 'Tell him when a chat has waited on him for more than five minutes.']]);
   expect([...state.watches]).toEqual([]);
   expect([...state.unheard]).toEqual([['here:beta', 2]]);
-  expect(state.seq).toBe(310);
+  expect(state.seq).toBe(312);
 });
 
 test('every chat gets a place inside its own machine’s stretch of the wall', () => {
@@ -315,4 +315,22 @@ test('memories are folded by name, seeded from the engine, follow a renamed chat
     ['remembered', 'remembered: He drinks it black.'],
     ['remembered', 'forgot: Demo day'],
   ]);
+});
+
+test('the lag after him runs from when he stopped, and speech nobody asked for shows none', () => {
+  const state = blank();
+  let seq = 0;
+  const say = (kind, t, more = {}) => fold(state, { kind, seq: ++seq, t, call: 'c', ...more });
+  const lags = () => state.lines.filter((l) => l.kind === 'voice').map((l) => l.lag);
+  say('user.speaking', 100, { on: false });
+  // Google sends his words together with the answer
+  say('user.words', 100.4, { turn: 1, text: 'Tell me more.', add: '', final: true });
+  say('voice.words', 100.5, { turn: 2, text: 'Gladly.' });
+  say('voice.words', 120, { turn: 3, text: 'A chat finished.' });
+  say('user.speaking', 130, { on: false });
+  say('news', 131, { text: 'n', aloud: true });
+  say('voice.words', 132, { turn: 4, text: 'News.' });
+  say('user.typed', 140, { turn: 5, text: 'and?' });
+  say('voice.words', 141, { turn: 6, text: 'Yes.' });
+  expect(lags()).toEqual([0.5, null, null, 1]);
 });

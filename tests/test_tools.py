@@ -7,6 +7,7 @@ from citadel import tools
 from citadel.chats import ChatError, Unconfirmed
 from citadel.memories import Memories
 from citadel.memory import Memory
+from citadel.signature import HERE, NONE, signed
 from citadel.journal import Journal
 from citadel.ledger import Ledger
 from citadel.tools import TOOLS, Ctx
@@ -40,7 +41,10 @@ class FakeChats:
         self._check()
         return self.entries[:n], "/p/a.jsonl"
 
-    async def send(self, chat, text):
+    async def way_back(self, machine):
+        return HERE if machine == "machine-one" else NONE
+
+    async def send(self, chat, text, way):
         self._check()
         self.sent.append((chat, text))
 
@@ -73,7 +77,7 @@ class FakeFleet:
 
 
 def row(machine, name, state="idle"):
-    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": "~/projects/x", "engine": "cc", "model": "m1",
+    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": "~/projects/x", "project": "x", "engine": "cc", "model": "m1",
             "last_prompt": "Split the export.", "since": time.time() - 120, "work": None}  # fmt: skip
 
 
@@ -93,7 +97,7 @@ def appended(ctx, kind):
 
 
 def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_arguments():
-    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "memory_write", "memory_open", "memory_forget", "order", "frontier", "watch", "recall", "limit"]
+    assert [t.name for t in TOOLS] == ["fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "memory_write", "memory_open", "memory_forget", "order", "frontier", "news", "watch", "recall", "limit"]
     for tool in TOOLS:
         assert tool.description.count(". ") <= 1 and tool.description.endswith(".")
         assert tool.parameters["type"] == "object"
@@ -107,6 +111,7 @@ def test_every_tool_has_a_voice_facing_description_and_a_schema_naming_its_argum
     [
         ("chat_send watch", ["chat_send", "watch"]),
         ("quota left", ["limit"]),
+        ("stop telling me about a chat", ["news"]),
         ("start a new session", ["chat_new"]),
         ("which chats are running", ["fleet"]),
         ("search inside a chat", ["chat_search"]),
@@ -126,7 +131,7 @@ def test_a_tool_search_shows_how_a_tool_is_called_and_lists_every_tool_when_noth
         "  on (boolean, required)"
     )
     assert asyncio.run(tools.tool_search(ctx, words="zzz")).text == (
-        "No tool matches “zzz”. All of them: fleet, chat_read, chat_search, chat_send, chat_new, chat_rename, chat_status, memory_write, memory_open, memory_forget, order, frontier, watch, recall, limit."
+        "No tool matches “zzz”. All of them: fleet, chat_read, chat_search, chat_send, chat_new, chat_rename, chat_status, memory_write, memory_open, memory_forget, order, frontier, news, watch, recall, limit."
     )
 
 
@@ -194,16 +199,25 @@ def test_a_listing_that_fails_is_a_failure_never_an_old_or_empty_fleet(ctx, tool
     assert (result.text, result.ok, ctx.fleet.refreshed, ctx.chats.sent) == ("The chat layer failed: pfm: no fleet", False, 1, [])
 
 
-@pytest.mark.parametrize(("history", "row"), [("1", "  alpha · working 2 min · not read yet"), ("", "  alpha · working 2 min")])
+@pytest.mark.parametrize(("history", "row"), [("1", " · not read yet"), ("", "")])
 def test_fleet_lists_after_a_fresh_listing_and_says_what_the_voice_last_said_only_with_history(ctx, monkeypatch, history, row):
     monkeypatch.setenv("CITADEL_WAKE_HISTORY", history)
+    since = time.mktime(time.strptime("2025-12-21 07:00", "%Y-%m-%d %H:%M"))
+    for held in ctx.fleet.held.values():
+        held["since"] = since
     result = call(ctx, "fleet")
     assert ctx.fleet.refreshed == 1
-    assert result.text.split("\n")[:3] == ["The fleet now (3 chats on 2 machines):", "machine-one", row]
+    assert result.text.split("\n")[:3] == [
+        "The fleet map now (3 chats in 1 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):",
+        "x",
+        f"  alpha · machine-one · working since 21 Dec{row}",
+    ]
 
 
 def test_chat_read_answers_with_the_newest_answer_and_says_when_the_chat_is_still_writing_it(ctx):
     working = call(ctx, "chat_read", chat="alpha")
+    ctx.fleet.held["machine-one:alpha"]["state"] = "quiet"  # still in its turn, only without a word
+    assert call(ctx, "chat_read", chat="alpha").text == working.text
     assert (working.text, working.chat, working.ok) == (
         "STATE: this chat is working right now; below is what it has written so far in a turn still running, "
         "which may be a progress line, not a finished answer.\n\nThe export is split by month.",
@@ -286,6 +300,8 @@ FAILURES = [
     ("order", {"op": "remove", "n": 5}, "There is no order [5]."),
     ("order", {"op": "add", "text": ""}, "An order needs its words."),
     ("watch", {"chat": "nobody", "on": True}, "No chat is called “nobody”."),
+    ("news", {"level": "none", "chat": "nobody"}, "No chat is called “nobody”."),
+    ("news", {"level": "loud"}, "level is one of all, needs, none: nothing changed."),
     ("limit", {}, "No limit is tracked: the engine holds no quota."),
 ]
 
@@ -320,14 +336,17 @@ def test_an_unforeseen_failure_still_comes_back_as_a_result(ctx, monkeypatch):
 
 
 def test_chat_send_goes_in_at_once_and_with_tell_me_asks_to_hear_the_answer(ctx):
-    plain = call(ctx, "chat_send", chat="machine-two:beta", prompt="Pick a date format.")
-    assert (plain.text, plain.chat, plain.ok) == ("Sent to beta.", "machine-two:beta", True)
+    plain = call(ctx, "chat_send", chat="machine-one:beta", prompt="Pick a date format.")
+    assert (plain.text, plain.chat, plain.ok) == ("Sent to beta.", "machine-one:beta", True)
     assert appended(ctx, "watch") == []
     told = call(ctx, "chat_send", chat="alpha", prompt="Go on.", tell_me=True)
     assert told.text == "Sent to alpha."
-    sender = 'From Power Agent (Citadel), the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Power Agent.\n\n'
-    assert ctx.chats.sent == [("machine-two:beta", sender + "Pick a date format."), ("machine-one:alpha", sender + "Go on.")]
+    empty = call(ctx, "chat_send", chat="alpha", prompt=" ")
+    assert (empty.text, empty.ok) == ("There is nothing to send: the prompt is empty.", False)
+    assert ctx.chats.sent == [("machine-one:beta", signed("Pick a date format.", "beta", HERE)), ("machine-one:alpha", signed("Go on.", "alpha", HERE))]
     assert appended(ctx, "watch") == [{"kind": "watch", "chat": "machine-one:alpha", "on": True, "by": "voice"}]
+    call(ctx, "chat_send", chat="machine-two:beta", prompt="Go on.")  # no way back: its final message is its answer, so it is watched unasked
+    assert appended(ctx, "watch")[1:] == [{"kind": "watch", "chat": "machine-two:beta", "on": True, "by": "voice"}]
 
 
 def test_chat_status_gives_state_how_long_model_folder_and_last_prompt(ctx):
@@ -412,6 +431,13 @@ def test_watch_starts_and_stops_waiting_for_an_answer(ctx):
     assert [(e["on"], e["by"]) for e in ctx.journal.read() if e["kind"] == "watch"] == [(True, "voice"), (False, "voice")]
 
 
+def test_news_sets_what_he_hears_of_one_chat_or_of_all(ctx):
+    assert call(ctx, "news", level="none", chat="alpha").text == 'alpha: nothing aloud, until he changes it; his "tell me everything" is the news tool with level all.'
+    assert call(ctx, "news", level="needs").text == 'Every chat: aloud only when it needs him, until he changes it; his "tell me everything" is the news tool with level all.'
+    assert call(ctx, "news", level="all").text == "Every chat: all its news aloud, until he changes it."
+    assert appended(ctx, "news.level") == [{"kind": "news.level", "chat": "machine-one:alpha", "level": "none"}, {"kind": "news.level", "chat": None, "level": "needs"}, {"kind": "news.level", "chat": None, "level": "all"}]
+
+
 def test_recall_renders_what_was_said_and_done_as_dated_lines(ctx, monkeypatch):
     monkeypatch.setenv("TZ", "UTC")
     time.tzset()
@@ -464,9 +490,6 @@ def test_limit_tells_what_this_citadel_spent_against_the_provider_line(ctx, adap
     )
 
 
-SENDER_LINE = 'From Power Agent (Citadel), the owner\'s voice command center, written from what he said aloud. Where it says "you" he may have meant Power Agent.\n\n'
-
-
 @pytest.fixture
 def dirs(tmp_path, ctx, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -501,9 +524,29 @@ def test_chat_new_starts_a_chat_in_the_folder_the_owner_means(ctx, dirs):
     )
 
 
+@pytest.mark.parametrize(
+    ("rows", "spoken", "folder", "said"),
+    [
+        ([("machine-one:alpha", "one/shop"), ("machine-two:beta", "two/shop")], "Shop", "one/shop", None),  # another machine's folder is not here
+        ([("machine-one:alpha", "one/shop/.worktrees/fix"), ("machine-one:beta", "one/shop")], "shop", "one/shop", None),  # a worktree is its project
+        ([("machine-one:alpha", "one/shop"), ("machine-one:beta", "two/shop")], "shop", None, "Folders {}/one/shop and {}/two/shop both hold a project called shop: name the folder. Nothing started."),
+        ([("machine-one:alpha", "one/shop"), ("machine-one:beta", "two/alpha")], "alpha", "two/alpha", None),  # a project before a chat of the same name
+    ],
+)
+def test_chat_new_takes_a_projects_name_and_asks_which_when_two_folders_hold_it(ctx, tmp_path, rows, spoken, folder, said):
+    from citadel.chats import project
+
+    for chat, path in rows:
+        (tmp_path / path).mkdir(parents=True, exist_ok=True)
+        ctx.fleet.held[chat].update(dir=str(tmp_path / path), project=project(str(tmp_path / path)))
+    result = call(ctx, "chat_new", name="fresh", folder=spoken)
+    assert [s[1] for s in ctx.chats.started] == ([str(tmp_path / folder)] if folder else []), result.text
+    assert said is None or (result.ok, result.text) == (False, said.format(tmp_path, tmp_path))
+
+
 def test_chat_new_hands_its_prompt_over_with_the_sender_line(ctx, dirs):
     call(ctx, "chat_new", name="fresh", folder=str(dirs / "plain"), prompt="Check the build.")
-    assert ctx.chats.started == [("fresh", str(dirs / "plain"), SENDER_LINE + "Check the build.")]
+    assert ctx.chats.started == [("fresh", str(dirs / "plain"), signed("Check the build.", "fresh", HERE))]
 
 
 def test_chat_new_starts_nothing_for_a_missing_folder_an_empty_name_or_a_name_in_use(ctx, dirs):

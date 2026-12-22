@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from loguru import logger
+
+from citadel import keeper
 
 REPO = Path(__file__).parents[1]
 WATCHED = ("citadel/**/*.py", "citadel/**/*.md", "page/src/**/*", "page/index.html")
@@ -44,8 +47,9 @@ def checks(repo: Path, changed: set[str]) -> list[tuple[list[str], Path]]:
 
 
 def passes(repo: Path, changed: set[str]) -> bool:
+    env = {name: value for name, value in os.environ.items() if not name.startswith("CITADEL_")}  # the running engine's key and state are not the tests'
     for step, where in checks(repo, changed):
-        done = subprocess.run(step, cwd=where, capture_output=True, text=True)
+        done = subprocess.run(step, cwd=where, env=env, capture_output=True, text=True)
         if done.returncode != 0:
             say(f"not live: `{' '.join(step[-3:])}` failed\n" + "\n".join((done.stdout + done.stderr).strip().splitlines()[-15:]))
             return False
@@ -56,13 +60,25 @@ def say(text: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {text}", flush=True)
 
 
-def watch(state: Path, restart: Callable[[Path], None], repo: Path = REPO) -> None:
-    from citadel.cli import Failed, request
+def engine_since(state: Path) -> float:
+    """When the running engine started; without one, any moment is later."""
+    return keeper.engine_file(state).stat().st_mtime if keeper.engine_found(state) else float("inf")
 
-    live = stamps(repo)  # what the running engine is taken to run
+
+def watch(state: Path, restart: Callable[[Path], None], repo: Path = REPO, kept: int | None = None) -> None:
+    """`kept`: the pid of the keeper that started it; it leaves when that keeper is gone or its own code changed, and a new one follows."""
+    from citadel.cli import request
+
+    held = keeper.lock(state / "dev.lock", wait=kept is not None)
+    if not held:
+        raise keeper.Failed("a hot reload already runs here; it writes to dev.log beside engine.log")
+    since = engine_since(state)
+    live = {name: at for name, at in stamps(repo).items() if at <= since}  # what the running engine is taken to run
     say(f"watching {repo}")
     while True:
         time.sleep(LOOK)
+        if kept is not None and os.getppid() != kept:
+            return
         now = stamps(repo)
         changed = {name for name in live.keys() | now.keys() if live.get(name) != now.get(name)}
         if not changed or time.time() - max(now.values()) < SETTLE:
@@ -74,14 +90,19 @@ def watch(state: Path, restart: Callable[[Path], None], repo: Path = REPO) -> No
         try:
             while stamps(repo) == now and spoken_lately(request(state, "GET", "/api/state")["call"]):
                 time.sleep(LOOK)
-        except Failed as error:  # no engine answers: nobody is speaking to it
+        except keeper.Failed as error:  # no engine answers: nobody is speaking to it
             logger.warning(f"dev: the engine's state could not be read before the restart: {error}")
         if stamps(repo) != now:
+            continue
+        if keeper.stopped(state):
+            say("the engine is stopped: this goes live when it is started")
             continue
         for last in (False, True):  # a restart that failed halfway may have left no engine: the second one starts it
             try:
                 restart(state)
                 say("live")
                 break
-            except Failed as error:
+            except keeper.Failed as error:
                 say(f"the restart failed{'' if last else ', trying once more'}: {error}")
+        if kept is not None and any(name.endswith(".py") for name in changed):
+            return
