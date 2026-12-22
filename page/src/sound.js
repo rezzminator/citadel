@@ -1,7 +1,7 @@
 // What Citadel sounds like under the voice: every sound is made here, in Web Audio, from nothing.
 //
 // reach = a deed starts · land = it ended well · fault = it failed · bell = a chat answered
-// (each chat has its own note, rung from where its house stands) · fold = the voice was given its
+// (each chat has its own note, rung from where its light stands) · fold = the voice was given its
 // wake again · open / close = a call. A low hum holds for as long as a deed runs, so silence means
 // nothing is happening. Everything drops to a third while either voice speaks.
 
@@ -95,7 +95,7 @@ export class Sound {
     this.tone({ freq: 196, type: 'sawtooth', gain: 0.035, decay: 0.4 });
   }
 
-  // A chat's own bell: its note from its name, its side from where its house stands.
+  // A chat's own bell: its note from its name, its side from where its light stands.
   bell(chat, pan, watched) {
     const [machine, ...name] = chat.split(':');
     const root = 392 * (hash(machine) % 2 ? 1 : 4 / 3);
@@ -151,7 +151,7 @@ export class Sound {
     }
   }
 
-  // One live event from the store. `pan(chat)` says where a chat's house stands, -1 to 1.
+  // One live event from the store. `pan(chat)` says where a chat's light stands, -1 to 1.
   handle(ev, state, pan) {
     switch (ev.kind) {
       case 'deed.start':

@@ -11,25 +11,26 @@ const ROWS = [4, 18, 32]; // the timeline's rows (you, citadel, deeds), px from 
 const VOICE_QUIET_MS = 600; // a voice pick waits this long for the next click before the engine is asked
 
 const KEY = [
-  ['tower', 'the tower: Citadel’s voice. Its windows light with the live sound, teal the voice, amber you; muted, they go out'],
-  ['gauge', 'the slot up its front: how much of the voice’s memory is in use'],
-  ['bailey', 'a walled court with a name: a project. It stands by its freshest chat’s last activity, the freshest nearest the tower'],
-  ['ring', 'a wall: a round time. Everything inside it was active more recently than that'],
-  ['ring outer', 'the outermost wall: the longest any chat has been idle'],
-  ['house k1', 'a house is a chat. Teal window: working'],
-  ['house k2', 'gold window and flag: waits on you'],
-  ['house k4', 'pale window: at work, without a word for a while'],
-  ['house k0', 'dark window: idle'],
-  ['house k3', 'broken house: dead, lost or killed'],
-  ['line teal', 'a line of light from the tower: a message to that chat'],
-  ['line ivory', 'a line toward the tower: the chat speaking back'],
+  ['heart', 'the heart: Citadel’s voice. Its cut opens and lights with the live sound, teal the voice, amber you; muted, it is closed and dark'],
+  ['gauge', 'the light in the cut, up its face and back over its top: how much of the voice’s memory is in use'],
+  ['channel', 'the channels in the floor: the voice’s sound runs out along them, yours runs in'],
+  ['slab', 'a slab with a name: a project. It stands by its freshest chat’s last activity, the freshest nearest the heart'],
+  ['ring', 'a rampart: a round time. Everything inside it was active more recently than that'],
+  ['ring outer', 'the outermost rampart: the longest any chat has been idle'],
+  ['lamp k1', 'a name on a slab is a chat. A teal light, breathing: working'],
+  ['lamp k2', 'gold: waits on you'],
+  ['lamp k4', 'slate: at work, without a word for a while'],
+  ['lamp k0', 'unlit: idle'],
+  ['lamp k3', 'dimmed: dead, lost or killed'],
+  ['line teal', 'a line of light from the heart: a message to that chat'],
+  ['line ivory', 'a line toward the heart: the chat speaking back'],
 ];
 
 export class Hud {
   constructor({ store, api, mode, act }) {
     Object.assign(this, { store, api, mode, act });
     const $ = (id) => document.getElementById(id);
-    this.el = { engine: $('engine'), pill: $('pill'), mute: $('b-mute'), voice: $('b-voice'), sound: $('b-sound'), calls: $('b-calls'), memory: $('b-memory'), limit: $('b-limit'), key: $('b-key'), pop: $('pop'), readout: $('readout'), time: $('timeline'), timeinfo: $('timeinfo'), banner: $('banner'), signal: $('signal'), say: $('say') };
+    this.el = { engine: $('engine'), pill: $('pill'), mute: $('b-mute'), voice: $('b-voice'), sound: $('b-sound'), calls: $('b-calls'), more: $('b-more'), menu: $('menu'), memory: $('b-memory'), limit: $('b-limit'), key: $('b-key'), pop: $('pop'), readout: $('readout'), time: $('timeline'), timeinfo: $('timeinfo'), banner: $('banner'), signal: $('signal'), say: $('say') };
     this.conn = { word: mode === 'live' ? 'connecting' : mode, detail: null };
     this.line = 'closed';
     this.settings = null;
@@ -45,6 +46,20 @@ export class Hud {
     e.memory.onclick = () => this.pop('memory');
     e.limit.onclick = () => this.pop('limit');
     e.key.onclick = () => this.pop('key');
+    // the fold: opened by its one button, closed by choosing from it or by any press elsewhere
+    const unfold = (open) => {
+      e.menu.classList.toggle('open', open);
+      e.more.setAttribute('aria-expanded', String(open));
+    };
+    e.more.onclick = () => unfold(!e.menu.classList.contains('open'));
+    e.menu.addEventListener('click', () => unfold(false));
+    // the press that closes it does nothing else: the view behind stays where it is
+    document.addEventListener('pointerdown', (ev) => {
+      if (!e.menu.classList.contains('open') || ev.target.closest('#more')) return;
+      unfold(false);
+      ev.stopPropagation();
+    }, { capture: true });
+    this.unfold = unfold;
     e.say.onsubmit = (ev) => {
       ev.preventDefault();
       const input = e.say.querySelector('input');
@@ -127,7 +142,7 @@ export class Hud {
     this.limit(state, now);
     const realU = signal.real('user');
     const realV = signal.real('voice');
-    e.signal.textContent = realU && realV ? 'the tower lights with both voices’ real audio' : realV || realU ? `the tower lights with ${realV ? 'the voice’s' : 'your'} real audio; the other side is drawn from its words` : 'no audio here: the tower lights with the words as they arrive';
+    e.signal.textContent = realU && realV ? 'the heart lights with both voices’ real audio' : realV || realU ? `the heart lights with ${realV ? 'the voice’s' : 'your'} real audio; the other side is drawn from its words` : 'no audio here: the heart lights with the words as they arrive';
     this.timeline(state, now, player);
   }
 
@@ -217,7 +232,7 @@ export class Hud {
       g.fillStyle = color;
       g.fillRect(x(a), y, Math.max(1.5, x(b) - x(a)), 6);
     };
-    g.fillStyle = 'rgba(120,160,190,0.14)';
+    g.fillStyle = 'rgba(214,226,244,0.07)';
     for (const y of ROWS) g.fillRect(0, y + 2, w, 1);
     const open = { user: null, voice: null };
     const deeds = new Map();
@@ -226,14 +241,14 @@ export class Hud {
         const who = ev.kind === 'user.speaking' ? 'user' : 'voice';
         if (ev.on) open[who] = ev.t;
         else if (open[who] !== null) {
-          bar(open[who], ev.t, who === 'user' ? ROWS[0] : ROWS[1], who === 'user' ? '#ffa838' : '#2ef2d6');
+          bar(open[who], ev.t, who === 'user' ? ROWS[0] : ROWS[1], who === 'user' ? '#ffa347' : '#35ebcf');
           open[who] = null;
         }
-      } else if (ev.kind === 'user.typed') bar(ev.t, ev.t, ROWS[0], '#ffa838');
+      } else if (ev.kind === 'user.typed') bar(ev.t, ev.t, ROWS[0], '#ffa347');
       else if (ev.kind === 'deed.start') deeds.set(ev.deed, ev.t);
-      else if (ev.kind === 'deed.end') bar(deeds.get(ev.deed) ?? ev.t, ev.t, ROWS[2], ev.ok ? '#d9f6ff' : '#ff4a3d');
+      else if (ev.kind === 'deed.end') bar(deeds.get(ev.deed) ?? ev.t, ev.t, ROWS[2], ev.ok ? '#c9d3e0' : '#ff6a5e');
       else if (ev.kind === 'chat.answered' || ev.kind === 'error' || ev.kind === 'memory.anchor') {
-        g.fillStyle = ev.kind === 'error' ? '#ff4a3d' : ev.kind === 'chat.answered' ? '#ffd9a0' : '#8fb4d0';
+        g.fillStyle = ev.kind === 'error' ? '#ff6a5e' : ev.kind === 'chat.answered' ? '#ffd386' : '#6e87a6';
         g.fillRect(x(ev.t) - 0.75, 2, 1.5, hgt - 4);
       }
     }

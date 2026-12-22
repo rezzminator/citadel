@@ -1,13 +1,25 @@
-// The citadel on the page: it reads the fleet, lays it out (layout.js), has it built (fortress.js), writes every
-// name where its house stands, and takes his hand: drag, wheel, a click on a project or a chat.
+// The citadel on the page: it reads the fleet, lays it out (layout.js), has the model built (model.js), writes
+// every name where its light stands, and takes his hand: drag, wheel, a click on a project or a chat.
 // Without graphics the same names stand on a drawn plan, and every control still works.
 
-import { arrange, housesOf, messageOf, onWall, quartersOf, towerBlocks } from './layout.js';
-import { Fortress } from './fortress.js';
+import { arrange, heartBlocks, messageOf, onWall, quartersOf, rowsOf, starOf } from './layout.js';
+import { Model } from './model.js';
 import { context, heeded } from './store.js';
 
-const LOOK_AGAIN_MS = 15000; // time passes: the walls and the baileys are placed again
+const LOOK_AGAIN_MS = 15000; // time passes: the ramparts and the slabs are placed again
 const GLIDE = 7; // 1/s, how fast the view reaches where it is going
+
+// which side of the heart each project stood on, kept in the browser: a reload finds it there again, however the
+// ages have moved since
+const PLACES = 'citadel.places';
+const recalled = () => {
+  try {
+    return new Map(JSON.parse(localStorage.getItem(PLACES) ?? '[]').map(([key, theta]) => [key, { theta }]));
+  } catch (err) {
+    console.warn('where the projects stood could not be read:', err);
+    return new Map();
+  }
+};
 
 const el = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -25,7 +37,7 @@ export class Citadel {
     this.goal = { k: 1, x: 0, y: 0 };
     this.focus = null; // the project he went to
     this.held = null;
-    this.places = new Map();
+    this.stood = recalled();
     this.layout = null;
     this.signature = '';
     this.looked = 0;
@@ -34,10 +46,10 @@ export class Citadel {
     this.signalState = '';
     this.ink = document.createElement('canvas').getContext('2d');
     try {
-      this.fortress = new Fortress(canvas, { calm });
+      this.model = new Model(canvas, { calm });
     } catch (err) {
       console.warn('the 3D view could not start:', err);
-      this.fortress = null;
+      this.model = null;
       this.fallback('No 3D view: the browser gave no WebGL.');
     }
     canvas.addEventListener('webglcontextlost', (ev) => {
@@ -46,7 +58,7 @@ export class Citadel {
     });
     canvas.addEventListener('webglcontextrestored', () => {
       document.body.classList.remove('flat');
-      this.fortress = this.lost;
+      this.model = this.lost;
       this.dirty = true;
       this.onFault(null);
     });
@@ -61,8 +73,8 @@ export class Citadel {
   }
 
   fallback(said) {
-    this.lost = this.fortress;
-    this.fortress = null;
+    this.lost = this.model;
+    this.model = null;
     document.body.classList.add('flat');
     this.dirty = true;
     queueMicrotask(() => this.onFault(`${said} Names and controls still work.`));
@@ -70,10 +82,11 @@ export class Citadel {
 
   measure = (text, kind) => {
     const f = this.font;
+    const title = kind === 'quarter';
     // the same stacks as style.css: whatever face the page falls back to, the measure falls back to it too
-    this.ink.font = kind === 'quarter' ? `600 ${f * 1.04}px Cinzel, serif` : `500 ${f}px 'IBM Plex Sans Variable', system-ui, sans-serif`;
-    this.ink.letterSpacing = kind === 'quarter' ? `${f * 0.14}px` : '0px';
-    return Math.ceil(this.ink.measureText(kind === 'quarter' ? text.toUpperCase() : text).width) + 2;
+    this.ink.font = title ? `600 ${f * 0.84}px Geist, system-ui, sans-serif` : `${kind === 'wall' ? 400 : 440} ${f}px Geist, system-ui, sans-serif`;
+    this.ink.letterSpacing = title ? `${f * 0.15}px` : '0px';
+    return Math.ceil(this.ink.measureText(title ? text.toUpperCase() : text).width) + 2;
   };
 
   handle(ev, state, isLive) {
@@ -84,7 +97,7 @@ export class Citadel {
     const message = messageOf(ev, state.rows, (e) => heeded(state, e));
     if (!message) return;
     if (this.layout === null) return;
-    if (!this.fortress?.message(message.chat, message.out)) this.pending = { ...message, at: performance.now() };
+    if (!this.model?.message(message.chat, message.out)) this.pending = { ...message, at: performance.now() };
     this.canvas.dataset.message = `${message.out ? 'out' : 'in'} ${message.chat}`;
     const name = this.names?.get(message.chat);
     if (name) {
@@ -94,11 +107,11 @@ export class Citadel {
     }
   }
 
-  /** -1 (left of the view) to 1: where a chat's house stands, for its bell. */
+  /** -1 (left of the view) to 1: where a chat's light stands, for its bell. */
   pan(chat) {
-    const house = this.spots?.get(chat);
-    if (!house) return 0;
-    const x = house.x * this.view.k + this.view.x;
+    const spot = this.spots?.get(chat);
+    if (!spot) return 0;
+    const x = spot.x * this.view.k + this.view.x;
     return Math.max(-1, Math.min(1, ((x - this.free.x) / this.free.w) * 2 - 1));
   }
 
@@ -109,7 +122,7 @@ export class Citadel {
     this.cover = cover;
     this.screen = { w, h };
     this.free = free;
-    this.fortress?.setSize(w, h, Math.min(devicePixelRatio, 2));
+    this.model?.setSize(w, h, Math.min(devicePixelRatio, 2));
     this.plan.setAttribute('viewBox', `0 0 ${w} ${h}`);
     // names never run out over the bars and the panel when the view is dragged or zoomed
     this.tags.style.clipPath = `inset(${free.y}px ${Math.max(0, w - free.x - free.w)}px ${Math.max(0, h - free.y - free.h)}px ${free.x}px)`;
@@ -125,9 +138,9 @@ export class Citadel {
     this.cover = cover;
     if (this.slid) this.goal = { ...this.goal, x: this.goal.x + this.slid };
     this.slid = 0;
-    const house = this.spots?.get(this.held);
-    if (cover && house) {
-      const right = house.x * this.goal.k + this.goal.x + this.measure(this.state.rows.get(this.held)?.name ?? '', 'chat') + this.font * 2.4;
+    const spot = this.spots?.get(this.held);
+    if (cover && spot) {
+      const right = spot.x * this.goal.k + this.goal.x + this.measure(this.state.rows.get(this.held)?.name ?? '', 'chat') + this.font * 2.4;
       this.slid = Math.max(0, right - (this.free.x + this.free.w - cover));
       this.goal = { ...this.goal, x: this.goal.x - this.slid };
     }
@@ -152,14 +165,25 @@ export class Citadel {
     this.dirty = false;
     this.signature = signature;
     this.built = t;
-    const previous = this.layout && !this.resized ? new Map(this.layout.places.map((p) => [p.key, p])) : null;
+    const previous = this.layout ? new Map(this.layout.places.map((p) => [p.key, p])) : this.stood;
     this.layout = arrange(quarters, this.free, { previous, focus: this.focus, font: this.font, measure: this.measure });
+    this.remember();
     this.draw_();
+  }
+
+  // A project gone for now keeps its side too.
+  remember() {
+    for (const { key, theta } of this.layout.places) this.stood.set(key, { theta: Math.round(theta * 1000) / 1000 });
+    try {
+      localStorage.setItem(PLACES, JSON.stringify([...this.stood].slice(-200).map(([key, { theta }]) => [key, theta])));
+    } catch (err) {
+      console.warn('where the projects stand could not be kept:', err);
+    }
   }
 
   draw_() {
     const { places, walls, frame } = this.layout;
-    this.fortress?.build(this.layout, this.font);
+    this.model?.build(this.layout, this.font, this.measure);
     this.tags.style.setProperty('--name', `${this.font}px`);
     this.spots = new Map();
     this.names = new Map();
@@ -176,22 +200,22 @@ export class Citadel {
       head.dataset.project = q.key;
       head.title = `Go to ${q.name}`;
       const rows = [head];
-      const houses = housesOf(q, this.font);
-      for (const house of houses) {
-        this.spots.set(house.chat.id, { x: house.x, y: house.y, q: q.key });
-        if (!house.named) continue;
-        const name = el('button', `name k${house.chat.kind}${house.chat.id === this.held ? ' held' : ''}`, house.chat.name);
-        name.dataset.chat = house.chat.id;
-        name.title = `${house.chat.name} · ${['idle', 'working', 'waits on you', 'dead', 'quiet'][house.chat.kind]}`;
-        this.names.set(house.chat.id, name);
+      const spots = rowsOf(q, this.font);
+      for (const spot of spots) {
+        this.spots.set(spot.chat.id, { x: spot.x, y: spot.y, q: q.key });
+        if (!spot.named) continue;
+        const name = el('button', `name k${spot.chat.kind}${spot.chat.id === this.held ? ' held' : ''}`, spot.chat.name);
+        name.dataset.chat = spot.chat.id;
+        name.title = `${spot.chat.name} · ${['idle', 'working', 'waits on you', 'dead', 'quiet'][spot.chat.kind]}`;
+        this.names.set(spot.chat.id, name);
         rows.push(name);
-        name.at = { x: house.nameX, y: house.nameY ?? house.y };
-        name.span = [0, this.measure(house.chat.name, 'chat') + 4];
+        name.at = { x: spot.nameX, y: spot.nameY ?? spot.y };
+        name.span = [0, this.measure(spot.chat.name, 'chat') + 4];
       }
-      if (!this.fortress) {
-        for (const house of houses) {
-          const dot = el('i', `house k${house.chat.kind}`);
-          dot.at = { x: house.x, y: house.y };
+      if (!this.model) {
+        for (const spot of spots) {
+          const dot = el('i', `lamp k${spot.chat.kind}`);
+          dot.at = { x: spot.x, y: spot.y };
           rows.push(dot);
         }
       }
@@ -211,16 +235,16 @@ export class Citadel {
     );
     this.drawPlan(frame, places, walls);
     this.moved();
-    if (this.pending && performance.now() - this.pending.at < 4000 && this.fortress?.message(this.pending.chat, this.pending.out)) this.pending = null;
+    if (this.pending && performance.now() - this.pending.at < 4000 && this.model?.message(this.pending.chat, this.pending.out)) this.pending = null;
   }
 
-  // Where a wall says its time: on the road where it crosses it, one under the other, so they read as one scale;
-  // failing that, anywhere along the wall clear of every bailey.
+  // Where a rampart says its time: on the road where it crosses it, one under the other, so they read as one
+  // scale; failing that, anywhere along the rampart clear of every slab.
   plaque(wall, frame, places) {
-    const w = this.measure(wall.words, 'chat') + 16;
+    const w = this.measure(wall.words, 'wall') + 16;
     const clear = (p) =>
       !places.some((q) => Math.abs(p.x - q.x) < (q.w + w) / 2 + 4 && Math.abs(p.y - q.y) < q.h / 2 + 12) &&
-      !towerBlocks(frame).some((b) => p.x + w / 2 > b.x && p.x - w / 2 < b.x + b.w && p.y > b.y - 8 && p.y < b.y + b.h + 8);
+      !heartBlocks(frame).some((b) => p.x + w / 2 > b.x && p.x - w / 2 < b.x + b.w && p.y > b.y - 8 && p.y < b.y + b.h + 8);
     for (const deg of [90, 82, 98, 74, 106, 66, 114, 270, 282, 258, 56, 124, 300, 240, 45, 135, 315, 225, 0, 180]) {
       const p = onWall(frame, wall.rho, (deg * Math.PI) / 180);
       if (p.x - w / 2 > this.free.x && p.x + w / 2 < this.free.x + this.free.w && p.y < this.free.y + this.free.h - 8 && clear(p)) return p;
@@ -228,30 +252,29 @@ export class Citadel {
     return onWall(frame, wall.rho, Math.PI / 2);
   }
 
-  // The flat plan that stands in when the graphics fail.
+  // The flat plan that stands in when the graphics fail: the same ramparts, slabs and heart, drawn.
   drawPlan(frame, places, walls) {
     this.plan.replaceChildren();
-    if (this.fortress) return;
-    const shape = (tag, attrs) => {
-      const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    if (this.model) return;
+    const shape = (points, className) => {
+      const node = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+      node.setAttribute('points', points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' '));
+      node.setAttribute('class', className);
       this.plan.append(node);
     };
-    for (const wall of walls) {
-      const points = Array.from({ length: 180 }, (_, i) => onWall(frame, wall.rho, (i / 180) * Math.PI * 2));
-      shape('polygon', { points: points.map((p) => `${p.x},${p.y}`).join(' '), class: 'ring' });
+    for (const wall of [...walls].reverse()) shape(starOf(frame, wall.rho), wall.outer ? 'ring outer' : 'ring');
+    for (const q of places) {
+      const [x0, x1, y0, y1, cut] = [q.x - q.w / 2, q.x + q.w / 2, q.y - q.h / 2, q.y + q.h / 2, 12];
+      shape([[x0 + cut, y0], [x1 - cut, y0], [x1, y0 + cut], [x1, y1], [x0, y1], [x0, y0 + cut]].map(([x, y]) => ({ x, y })), 'slab');
     }
-    for (const q of places) shape('rect', { x: q.x - q.w / 2, y: q.y - q.h / 2, width: q.w, height: q.h, rx: 8, class: 'bailey' });
-    // the tower, drawn: a broad foot, the shaft, a crenellated gallery, the lantern and its spire
-    const t = frame.tower;
-    const at = (dx, up) => `${(t.x + t.half * dx).toFixed(1)} ${(t.y - t.height * up).toFixed(1)}`;
-    const half = [[0.95, 0], [0.95, 0.09], [0.5, 0.09], [0.42, 0.62], [0.62, 0.66], [0.62, 0.72], [0.5, 0.72], [0.5, 0.69], [0.36, 0.69], [0.36, 0.72], [0.3, 0.72], [0.3, 0.86], [0.42, 0.86], [0, 1]];
-    const outline = [...half, ...half.slice(0, -1).reverse().map(([x, y]) => [-x, y])];
-    shape('path', { d: `M${outline.map(([x, y]) => at(x, y)).join('L')}Z`, class: 'keep' });
-    shape('path', { d: `M${at(-0.16, 0)}V${t.y - t.height * 0.07}Q${at(0, 0.11)} ${at(0.16, 0.07)}V${t.y}Z`, class: 'door' });
+    const c = frame.heart;
+    const at = ([x, y]) => ({ x: c.x + x * c.r, y: c.y + y * c.r });
+    shape([[0, -0.9], [0.56, -0.7], [1.04, -0.14], [0.86, 0.4], [0.34, 0.72], [-0.34, 0.72], [-0.86, 0.4], [-1.04, -0.14], [-0.56, -0.7]].map(at), 'heart');
+    shape([[-0.025, -0.86], [0.025, -0.86], [0.025, 0.7], [-0.025, 0.7]].map(at), 'cut');
+    this.cut = this.plan.lastChild;
   }
 
-  // Every name goes where the view now shows its house.
+  // Every name goes where the view now shows its light.
   moved() {
     const { k, x, y } = this.view;
     const f = this.free;
@@ -266,10 +289,10 @@ export class Citadel {
     for (const node of this.quarters.children) for (const child of node.children) set(child);
     for (const node of this.walls.children) set(node);
     this.plan.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
-    const tower = this.fortress?.towerAt;
-    if (tower) {
-      const p = this.fortress.screen(tower.gaugeFoot);
-      this.gauge.at = { x: p.x, y: p.y + 10 };
+    const c = this.layout?.frame.heart;
+    if (c) {
+      const p = this.model?.heartAt ? this.model.screen(this.model.heartAt.gaugeFoot) : { x: c.x, y: c.y + c.r * 0.86 };
+      this.gauge.at = { x: p.x, y: p.y + 9 };
       set(this.gauge);
     }
   }
@@ -279,7 +302,7 @@ export class Citadel {
     for (const [id, node] of this.names ?? []) node.classList.toggle('held', id === chat);
   }
 
-  // Goes to a project: its bailey takes the middle of the view, with every name on it.
+  // Goes to a project: its slab takes the middle of the view, with every name on it.
   go(key) {
     this.focus = key;
     this.dirty = true;
@@ -366,7 +389,7 @@ export class Citadel {
   }
 
   shown() {
-    this.fortress?.setView(this.view);
+    this.model?.setView(this.view);
     this.moved();
   }
 
@@ -381,10 +404,10 @@ export class Citadel {
       this.shown();
     }
     this.sound(signal);
-    this.fortress?.draw(dt);
+    this.model?.draw(dt);
   }
 
-  // The tower carries the call: who speaks, how loud, and how much of its memory is in use.
+  // The heart carries the call: who speaks, how loud, and how much of its memory is in use.
   sound(signal) {
     const state = this.state;
     if (!state) return;
@@ -394,9 +417,12 @@ export class Citadel {
     const share = state.usage && size ? Math.min(1, state.usage.window / size) : 0;
     const who = signal.userLevel > signal.voiceLevel ? 'user' : 'voice';
     const spectrum = who === 'user' ? signal.user : signal.voice;
-    this.fortress?.sound({ spectrum, level: who === 'user' ? signal.userLevel : signal.voiceLevel, who, awake, muted, share, voice: signal.voiceLevel, user: signal.userLevel });
+    this.model?.sound({ spectrum, level: who === 'user' ? signal.userLevel : signal.voiceLevel, who, awake, muted, share, voice: signal.voiceLevel, user: signal.userLevel });
     const words = state.usage && size ? `memory ${Math.round(share * 100)}%` : 'memory —';
+    this.gauge.classList.toggle('full', share > 0.8);
     if (this.gauge.textContent !== words) this.gauge.textContent = words;
-    this.canvas.dataset.tower = muted ? 'muted' : awake ? 'awake' : 'dark';
+    const stood = muted ? 'muted' : awake ? 'awake' : 'dark';
+    this.canvas.dataset.heart = stood;
+    this.plan.dataset.heart = stood;
   }
 }

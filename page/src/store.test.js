@@ -156,7 +156,7 @@ test.each([
   answered(state, 'here:a', extra);
   expect(state.lines.length - before).toBe(shown ? 1 : 0);
   expect(heeded(state, { chat: 'here:a', ...extra })).toBe(shown);
-  expect(state.answers.get('here:a').head).toBe('h'); // its tower hears of it either way
+  expect(state.answers.get('here:a').head).toBe('h'); // its light in the citadel hears of it either way
 });
 
 test('a voice picked on the open call becomes the call’s voice, and another call’s pick changes nothing', () => {

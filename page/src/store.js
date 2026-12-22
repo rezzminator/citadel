@@ -103,7 +103,7 @@ export function tightest(quota, now) {
 }
 
 // Whether an answer reaches the conversation and the bells: its chat is watched, or the voice read,
-// checked or sent to it on this call. Any other answer shows on its house only.
+// checked or sent to it on this call. Any other answer shows on its line in the citadel only.
 export const heeded = (state, ev) => Boolean(ev.watched) || state.watches.has(ev.chat) || state.touched.has(ev.chat);
 
 export function fold(state, ev) {

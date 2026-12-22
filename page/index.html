@@ -8,19 +8,24 @@
 <link rel="stylesheet" href="./src/style.css">
 </head>
 <body>
-<canvas id="stage" aria-label="The citadel: the voice’s tower in the middle, a walled court per project, a house per chat"></canvas>
+<canvas id="stage" aria-label="The citadel: a star fort, the voice’s heart in the middle, a slab per project, a line per chat"></canvas>
 <div id="tags"></div>
 <header id="top">
   <div class="brand"><h1>Citadel</h1><span id="engine"></span></div>
   <button id="pill" class="idle"></button>
   <nav>
     <button id="b-mute" title="Mute: the call sleeps and nothing goes to Google; this Mac listens for the wake word alone. M">Mute</button>
-    <button id="b-voice">Voice</button>
-    <button id="b-sound">Sound on</button>
     <button id="b-limit" hidden>Limit</button>
-    <button id="b-memory">Memory</button>
-    <button id="b-calls">Past calls</button>
-    <button id="b-key" title="What the citadel shows">?</button>
+    <div id="more">
+      <button id="b-more" aria-haspopup="true" aria-expanded="false" title="Voice, sound, memory, past calls and the key">More</button>
+      <div id="menu">
+        <button id="b-voice">Voice</button>
+        <button id="b-sound">Sound on</button>
+        <button id="b-memory">Memory</button>
+        <button id="b-calls">Past calls</button>
+        <button id="b-key" title="What the citadel shows">What the picture shows &nbsp;?</button>
+      </div>
+    </div>
   </nav>
 </header>
 <div id="banner" hidden></div>
