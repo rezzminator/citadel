@@ -27,7 +27,6 @@ from typing import Any
 from loguru import logger
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -54,13 +53,13 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
-from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
 from citadel import adapter as adapters
 from citadel import key
 from citadel.ear import Ear
+from citadel.hearing import Listener, Louder, turns
 from citadel.ledger import TOLD
 
 HERE = Path(__file__).parent
@@ -360,6 +359,7 @@ class Call:
         self.closed = False
         self.asleep = False  # muted: its line is open, no session is, and no call is on record
         self.ear: Ear | None = None
+        self.listener: Listener | None = None
         self._ended = asyncio.Event()
         self._owed: tuple[int, float] | None = None  # (his turn, when) while no answer to it has begun
         self._user_off = 0.0  # when he last started or stopped speaking
@@ -574,13 +574,13 @@ class Call:
             await self.adapter.rest(self.llm)
         self._handlers()
         self.messages = LLMContext(messages=[{"role": "user", "content": wake}] if wake else [])  # a resumed session holds its own
-        pair = LLMContextAggregatorPair(self.messages)
+        pair = LLMContextAggregatorPair(self.messages, user_params=turns())
         self.tap.roles[self.llm] = "llm"
         if connection is None:
             stages = [pair.user(), self.llm, self.gate, pair.assistant()]
         else:
             from pipecat.transports.base_transport import TransportParams
-            from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+            from citadel.pace import SmallWebRTCTransport
 
             transport = SmallWebRTCTransport(
                 webrtc_connection=connection,
@@ -589,10 +589,10 @@ class Call:
             self.ear = Ear(lambda: e.spotter, e.word_heard)
             if self.asleep:
                 self.ear.sleep()
-            vad = VADProcessor(vad_analyzer=SileroVADAnalyzer())
+            self.listener = Listener(e.hearing, lambda: self.asleep or self.llm.seeded.is_set(), self._afresh)
             self.tap.roles[transport.output()] = "out"
-            self.tap.roles[vad] = "vad"
-            stages = [transport.input(), self.ear, vad, pair.user(), self.llm, self.gate, transport.output(), pair.assistant()]
+            self.tap.roles[pair.user()] = "vad"
+            stages = [transport.input(), self.listener, self.ear, pair.user(), Louder(), self.llm, self.gate, transport.output(), pair.assistant()]
 
             @transport.event_handler("on_client_disconnected")
             async def gone(transport: Any, client: Any) -> None:
@@ -657,6 +657,8 @@ class Call:
             return
         kind = event["kind"]
         self._owe(event)
+        if self.listener and kind in ("user.words", "voice.words", "voice.speaking", "deed.start"):
+            self.listener.reacted()
         if kind == "usage":
             self.slid = self.slid or window_slid(self.window, event["window"], self.trigger)
             self.window = event["window"]

@@ -77,7 +77,8 @@ export class Api {
 // Fills the store from the engine and keeps it filled. `status(word, detail)` is told
 // 'connecting', 'live', 'down' (engine unreachable; it keeps trying) or 'refused' (no valid token).
 // `renewed()` is called once another engine answers than the first one met: the page's own code may be older than it.
-export async function live(store, api, status, renewed = () => {}) {
+// `heard(view)` is told what the engine hears of his microphone, five times a second while a line is open.
+export async function live(store, api, status, renewed = () => {}, heard = () => {}) {
   let wait = 500;
   let pid = null;
   let stopped = false;
@@ -114,6 +115,7 @@ export async function live(store, api, status, renewed = () => {}) {
               wait = 500;
               return;
             }
+            if (data.hearing) return heard(data.hearing);
             if (data.seq <= last) return;
             last = data.seq;
             store.push(data);

@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from citadel import fleet as fleet_module
-from citadel.chats import ChatError
+from citadel.chats import ChatError, Unanswered
 from citadel.fleet import Fleet
 from citadel.journal import Journal
 from citadel.ledger import Ledger
@@ -230,6 +230,18 @@ def test_an_answer_that_cannot_be_read_is_an_error_and_not_an_answer(watcher, ch
     asyncio.run(step(watcher, ([chat("machine-one", "alpha", "idle")], [])))
     assert [e["kind"] for e in events(journal, seen)] == ["fleet.change", "error"]
     assert events(journal, seen)[1] == {"kind": "error", "where": "fleet", "text": "The answer of machine-one:alpha could not be read: timed out"}
+
+
+def test_a_chat_that_has_not_answered_yet_is_no_error_and_is_read_again_when_it_has(watcher, chats, journal):
+    chats.answers = {"machine-one:alpha": Unanswered("alpha has not answered yet")}
+    asyncio.run(step(watcher, ([chat("machine-one", "alpha", "working")], [])))
+    seen = journal.last_seq
+    for answer in (None, None, "done", None):
+        if answer:
+            chats.answers = {"machine-one:alpha": answer}
+        asyncio.run(step(watcher, ([chat("machine-one", "alpha", "idle")], [])))
+    assert [(e["kind"], e.get("head")) for e in events(journal, seen)] == [("fleet.change", None), ("chat.answered", "done")]
+    assert chats.read.count(("last", "machine-one:alpha")) == 3
 
 
 def test_a_machine_that_cannot_be_listed_is_a_fault_that_keeps_its_chats_until_it_recovers(watcher, journal):

@@ -30,6 +30,7 @@ import citadel
 from citadel import adapter as adapters
 from citadel import ear, key, voice, window
 from citadel.app import head as build_commit
+from citadel.hearing import Hearing
 from citadel.journal import Journal
 from citadel.lanes import LaneError, Lanes
 from citadel.memory import SECTIONS
@@ -147,6 +148,7 @@ class Engine:
         self.word = ear.word()
         self.spotter: ear.Spotter | None = None  # there once its model is
         self.word_fault: str | None = None  # why the wake word is not listened for
+        self.hearing = Hearing(self.journal, lambda: self.call.id if self.call and not self.call.closed else None)
         self._opening = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._fleet_task: asyncio.Task | None = None
@@ -474,20 +476,25 @@ def app_make(engine: Engine) -> FastAPI:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict] = asyncio.Queue()
         stop = engine.journal.subscribe(lambda event: loop.call_soon_threadsafe(queue.put_nowait, event))
+        levels = engine.hearing.subscribe(lambda view: queue.put_nowait({"hearing": view})) if page else None
         engine.pages += bool(page)
         try:
             now = engine.journal.last_seq
             await socket.send_json({"hello": {"seq": now, "version": citadel.__version__, "pid": os.getpid()}})
+            if page:
+                await socket.send_json({"hearing": engine.hearing.view()})
             for event in engine.journal.read(since=since, until=now):
                 await socket.send_json(event)
             while True:
                 event = await queue.get()
-                if event["seq"] > now:
+                if "hearing" in event or event["seq"] > now:
                     await socket.send_json(event)
         except WebSocketDisconnect:
             pass
         finally:
             stop()
+            if levels:
+                levels()
             engine.pages -= bool(page)
 
     def memories_view() -> dict[str, Any]:
@@ -517,6 +524,7 @@ def app_make(engine: Engine) -> FastAPI:
         return {
             "engine": {"version": citadel.__version__, "pid": os.getpid(), "port": engine.port, "pages": engine.pages},
             "call": engine.call_view(),
+            "hearing": engine.hearing.view(),
             "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures()},
             "ledger": engine.ledger.state,
             "frontier": engine.memory.all(),
@@ -580,6 +588,14 @@ def app_make(engine: Engine) -> FastAPI:
         if chat_id is not None and not isinstance(chat_id, str):
             raise HTTPException(400, "chat must be a chat id or null")
         return {"seq": engine.journal.append("point", chat=chat_id)["seq"]}
+
+    @app.post("/api/microphone", dependencies=api)
+    async def microphone(request: Request) -> dict[str, Any]:
+        name = (await body(request)).get("name")
+        if name is not None and not isinstance(name, str):
+            raise HTTPException(400, "name must be the microphone's name or null")
+        engine.hearing.named(name)
+        return engine.hearing.view()
 
     @app.post("/api/watch", dependencies=api)
     async def watch(request: Request) -> dict[str, Any]:

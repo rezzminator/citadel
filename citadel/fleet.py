@@ -16,12 +16,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from citadel.chats import ChatError
+from citadel.chats import ChatError, Unanswered
 
 log = logging.getLogger("citadel.fleet")
 
 SNAPSHOT_EVERY = 600
 HEAD = 600
+READ_AGAIN = 10  # listings a chat that stopped working without an answer is read again at: its transcript may lag
 WATCHED = ("state", "dir", "last_prompt")
 DB_POLL = 0.2
 
@@ -40,6 +41,7 @@ class Fleet:
         self._faults: dict[str, str] = {}
         self._started = False
         self._prompted: dict[str, float] = {}  # chat -> when a new prompt showed on a chat listed idle
+        self._unread: dict[str, tuple[float, int]] = {}  # chat -> its answer's seconds and the listings left to read it at
         self._last_snapshot = 0.0
         self._listing_error: str | None = None
         self._lock = asyncio.Lock()
@@ -102,6 +104,9 @@ class Fleet:
                 events.append(("fleet.change", dict(chat=chat["id"], row=dict(row), changed=["new"])))
                 continue
             changed = [field for field in WATCHED if row[field] != chat[field]]
+            waiting = self._unread.pop(chat["id"], None)  # work it begins now ends in an answer of its own
+            if waiting and not changed:
+                self._spawn(self._answer(chat["id"], *waiting))
             # An answer quicker than the rest between listings never shows as working: a new prompt on an idle chat
             # that is still idle one listing later has been answered.
             prompted = self._prompted.pop(chat["id"], None)
@@ -160,10 +165,14 @@ class Fleet:
             row.update(fields)
             self.journal.append("fleet.change", chat=chat, row=dict(row), changed=changed)
 
-    async def _answer(self, chat: str, seconds: float) -> None:
+    async def _answer(self, chat: str, seconds: float, again: int = READ_AGAIN) -> None:
         try:
             async with self._reads:
                 text = await self.chats.last(chat)
+        except Unanswered:
+            if again:
+                self._unread[chat] = (seconds, again - 1)
+            return
         except ChatError as error:
             self.journal.append("error", where="fleet", text=f"The answer of {chat} could not be read: {error}")
             return

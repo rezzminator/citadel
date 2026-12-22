@@ -12,6 +12,7 @@ import { Chronicle } from './chronicle.js';
 import { Deck } from './deck.js';
 import { Hud } from './hud.js';
 import { Sound } from './sound.js';
+import { Meter, reading } from './hearing.js';
 import { Signal, Line } from './voice.js';
 import { report } from './window.js';
 
@@ -33,11 +34,12 @@ let player = null;
 let line = null;
 let scene = null;
 let held = null; // the chat whose readout is open
-let called = false; // the page has started its own call once
+let called = false; // the page has looked once whether it is the one to open a line
 let down = null; // when the engine stopped answering
 let feed = null; // the live feed: { stop, reload }
 let shown = null; // the lane whose conversation the view shows
-let asleep = false; // the line has been open while muted: when it closes by itself, the page opens it again, once
+let hearing = null; // what the engine hears of his microphone; its level is null while no page's line reaches it
+let unheard = null; // when that began
 let mutedWas = null; // lanes.muted as the last event left it: true -> false chimes
 const SAID_KEY = 'citadel.said';
 
@@ -61,18 +63,8 @@ const act = {
     if (line?.open) return;
     line ??= new Line(api, signal, ctx, (word, detail) => {
       hud.line = word;
-      if (word === 'failed') {
-        asleep = false; // a line that fails to open is not tried again
-        hud.banner(detail);
-      } else if (word === 'open') {
-        asleep = store.state.lanes.muted;
-        hud.banner(null);
-      } else if (word === 'closed') {
-        // closed by the engine while it slept (a voice or model change): the ear needs a line, so a new one opens, once
-        const again = asleep && mode === 'live';
-        asleep = false;
-        if (again) setTimeout(() => act.call(), 300);
-      }
+      if (word === 'failed') hud.banner(detail);
+      else if (word === 'open') hud.banner(null); // a line that closes is opened again by keepLine
     });
     await line.start();
     // A call the page opened by itself may have no click behind it yet: the browser holds
@@ -207,7 +199,6 @@ store.on((ev, state, isLive) => {
   scene?.handle(ev, state, isLive);
   if (isLive) sound.handle(ev, state, (chat) => scene?.pan(chat) ?? 0);
   if (ev.kind === 'reset' && state.call?.end === null && !line?.open) hud.line = 'closed';
-  if (isLive && ev.kind === 'lanes' && ev.muted && line?.open) asleep = true; // muted, here or on another page: the line stays for the ear
   // unmuted, here, on another page or by the wake word: a short chime
   if (ev.kind === 'reset') mutedWas = state.lanes.muted;
   else if (ev.kind === 'lanes') {
@@ -275,6 +266,21 @@ addEventListener('keydown', (ev) => {
 });
 addEventListener('pointerdown', () => sound.wake(), { once: true });
 
+// The engine hears no page: this one opens its line, muted or not. While another page's line reaches the engine this
+// one stays away, so two pages never take the line from each other; when that page goes, this one takes over.
+const UNHEARD_MS = 1000;
+function keepLine() {
+  meterPaint();
+  if (line?.open || line?.denied || !called || hud.conn.word !== 'live' || unheard === null || Date.now() - unheard < UNHEARD_MS) return;
+  unheard = Date.now(); // one try at a time, the next after as long again
+  act.call();
+}
+
+const meter = new Meter($('hearing'));
+function meterPaint() {
+  meter.show(reading(hearing, { live: mode === 'live' && hud.conn.word === 'live', muted: store.state.lanes.muted, gone: line?.open || unheard === null ? 0 : (Date.now() - unheard) / 1000 }));
+}
+
 async function start() {
   if (mode === 'live') {
     if (!key) {
@@ -298,14 +304,19 @@ async function start() {
         down = null;
         hud.banner(null);
         api.get('/api/state').then((s) => (hud.settings = s.settings), () => {});
-        // Opening Citadel is the call: the page opens its line by itself, once, unless a call is open. Muted, the
-        // line is the wake word's ear on this Mac, and nothing goes to Google.
-        if (!called) {
-          called = true;
-          if (!(store.state.call && store.state.call.end === null)) act.call();
-        }
       }
-    }, () => location.reload());
+    }, () => location.reload(), (view) => {
+      if (view.level !== null) unheard = null;
+      else unheard ??= Date.now();
+      hearing = view;
+      line?.microphone?.heard(view);
+      // Opening Citadel is the call: the page opens its line by itself, unless another page's line is open. Muted, the
+      // line is the wake word's ear on this Mac, and nothing goes to Google.
+      if (!called && view.level === null) act.call();
+      called = true;
+      meterPaint();
+    });
+    setInterval(keepLine, 1000);
     return;
   }
   try {

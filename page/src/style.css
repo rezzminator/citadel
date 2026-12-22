@@ -256,6 +256,18 @@ pre { margin: 0; font: 400 max(12px, 0.9em)/1.5 var(--mono); white-space: pre-wr
 .fold.open .inside { display: flex; }
 .empty { color: var(--quiet); font: italic 1em/1.5 var(--words); text-align: center; padding: 0 1em; }
 #newer { align-self: center; margin: 0 0 0.5em; padding: 0.25em 0.9em; border: 1px solid var(--teal); border-radius: 2em; color: var(--teal); font-size: var(--s); background: rgba(4, 12, 18, 0.9); }
+/* what the engine hears of his microphone */
+#hearing { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 0.2em 0.8em; margin: 0 1em; padding: 0.35em 0; color: var(--quiet); font-size: var(--s); }
+#hearing[hidden] { display: none; }
+#hearing .name { max-width: 24em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#hearing .bar { flex: 1; min-width: 6em; height: 0.4em; border-radius: 1em; overflow: hidden; background: rgba(186, 226, 236, 0.12); }
+#hearing .bar i { display: block; height: 100%; background: var(--teal); transform: scaleX(0); transform-origin: left; transition: transform 0.18s linear; }
+#hearing .level { width: 4.6em; text-align: right; font-variant-numeric: tabular-nums; }
+#hearing .warning { flex: 1 0 100%; margin: 0; }
+#hearing .warning:empty { display: none; }
+#hearing.bad { margin-bottom: 0.4em; padding: 0.6em 0.8em; border: 1px solid var(--red); border-radius: 0.5em; background: rgba(255, 90, 77, 0.16); }
+#hearing.bad .bar i { background: var(--red); }
+#hearing.bad .warning { color: #ffe1dd; font-size: var(--read); font-weight: 500; }
 #say { flex: none; display: flex; gap: 0.5em; padding: 0.7em 1em 1em; border-top: 1px solid rgba(186, 226, 236, 0.08); }
 #say input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: rgba(4, 12, 18, 0.8); border: 1px solid #2c4553; border-radius: 0.6em; padding: 0.55em 0.9em; }
 #say input::placeholder { color: var(--quiet); }

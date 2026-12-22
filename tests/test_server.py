@@ -446,3 +446,20 @@ def test_a_tab_come_back_to_is_given_the_memories_again_when_one_changed_meanwhi
         held = [m["content"] for m in call.messages.get_messages() if isinstance(m, dict) and "Your memories changed" in str(m.get("content"))]
     lines = "[citadel] Your memories changed while this conversation rested; these lines replace the ones you held.\nYour memories, one line each, newest use first; memory_open gives the whole text:\n- Demo day: The demo is on Monday."
     assert held == ([lines] if changed else [])
+
+
+def test_a_page_is_told_what_the_engine_hears_and_a_shell_is_not(engine):
+    headers = {"X-Citadel-Key": TOKEN}
+    with TestClient(app_make(engine)) as client:
+        with client.websocket_connect(f"/api/events?since=9&k={TOKEN}&page=1") as page, client.websocket_connect(f"/api/events?since=9&k={TOKEN}") as shell:
+            receive(page), receive(shell)  # each one's hello
+            first = receive(page)
+            assert client.post("/api/microphone", headers=headers, json={"name": 7}).status_code == 400
+            named = client.post("/api/microphone", headers=headers, json={"name": "Desk Microphone"}).json()
+            told = receive(page)
+            engine.journal.append("point", chat=None)
+            assert receive(shell)["kind"] == "point"
+        state = client.get("/api/state", headers=headers).json()["hearing"]
+    nothing = {"microphone": None, "level": None, "state": "well", "text": ""}
+    assert first == {"hearing": nothing}
+    assert (named, told, state) == ({**nothing, "microphone": "Desk Microphone"}, {"hearing": {**nothing, "microphone": "Desk Microphone"}}, {**nothing, "microphone": "Desk Microphone"})

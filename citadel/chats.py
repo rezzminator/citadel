@@ -35,6 +35,10 @@ class ChatError(Exception):
     """The chat layer failed; the text is its own words."""
 
 
+class Unanswered(ChatError):
+    """The chat has given no answer yet: nothing failed."""
+
+
 class Unconfirmed(ChatError):
     """A send that went out with its arrival unknown: the prompt may be in the chat."""
 
@@ -140,8 +144,13 @@ async def status(chat_id: str) -> dict[str, Any]:
 
 
 async def last(chat_id: str) -> str:
-    """The last finished answer, whole."""
-    return (await _run("last", await address(chat_id))).strip()
+    """The last finished answer, whole. Unanswered: there is none yet."""
+    try:
+        return (await _run("last", await address(chat_id))).strip()
+    except ChatError as error:
+        if re.search(r"has not (answered|written a transcript) yet", str(error)):
+            raise Unanswered(str(error)) from None
+        raise
 
 
 async def history(chat_id: str, n: int) -> tuple[list[dict[str, Any]], str | None]:

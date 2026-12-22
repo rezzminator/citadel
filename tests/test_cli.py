@@ -61,3 +61,18 @@ def test_the_usage_says_hanging_up_mutes(capsys):
     with pytest.raises(SystemExit):
         cli.main(["--help"])
     assert "hangup mute: end the current call and keep it ended" in " ".join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize(
+    ("hearing", "line"),
+    [
+        ({"microphone": "Desk Microphone", "level": -66.1, "state": "well", "text": ""}, ["hearing Desk Microphone, -66.1 dB now: well"]),
+        ({"microphone": None, "level": -120.0, "state": "silent", "text": "The microphone gives no sound at all."}, ["hearing a microphone, -120 dB now: The microphone gives no sound at all."]),
+        ({"microphone": None, "level": None, "state": "well", "text": ""}, []),  # no page's line is open
+    ],
+)
+def test_the_status_says_what_the_engine_hears(monkeypatch, capsys, tmp_path, hearing, line):
+    quota = {"adapter": "a", "provider": "P", "model": "m", "meters": []}
+    monkeypatch.setattr(cli, "request", lambda *a: {"engine": {"pid": 1, "port": 2, "version": "3"}, "call": None, "hearing": hearing, "fleet": {"rows": [], "failures": []}, "quota": quota})
+    cli.status(tmp_path)
+    assert [one for one in capsys.readouterr().out.splitlines() if one.startswith("hearing")] == line

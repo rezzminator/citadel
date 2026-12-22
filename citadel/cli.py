@@ -255,6 +255,9 @@ def status(state: Path) -> None:
     engine, call, fleet = found["engine"], found["call"], found["fleet"]
     print(f"engine  pid {engine['pid']}, port {engine['port']}, version {engine['version']}")
     print(f"call    {call['call']} ({call['mode']}, {call['adapter']}, {call['model']}, {call['voice']}{', told to be silent' if call.get('quiet') else ''})" if call else "call    none open")
+    heard = found["hearing"]
+    if heard["level"] is not None:
+        print(f"hearing {heard['microphone'] or 'a microphone'}, {heard['level']:g} dB now: {heard['text'] or 'well'}")
     states: dict[str, int] = {}
     for row in fleet["rows"]:
         states[row["state"]] = states.get(row["state"], 0) + 1

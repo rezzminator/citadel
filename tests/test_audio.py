@@ -3,15 +3,17 @@
 import asyncio
 import contextlib
 import socket
+import time
 import wave
 from pathlib import Path
 
 import httpx
 import uvicorn
-from microphone import RATE, Microphone
+import pytest
+from microphone import RATE, Microphone, at_level, hiss, samples_of
 from test_server import TOKEN, FakeFleet, FakeLedger
 
-from citadel import voice
+from citadel import hearing, voice
 from citadel.server import Engine, app_make
 
 SPEECH = Path(__file__).parent / "fixtures" / "speech.wav"
@@ -145,3 +147,80 @@ def test_his_speech_is_heard_and_answered_in_every_tab_through_switches_a_reset_
     assert turns == [("main", *turn), (lane, *turn), (lane, *turn), (lane, *turn), ("main", *turn), ("main", *turn), ("main", *turn)]
     assert ends == ["switched", "switched", "switched", "reset", "muted", "muted", "muted", "muted", "engine stop"]
     assert errors == []
+
+
+def stops(engine):
+    return sum(e["kind"] == "user.speaking" and not e["on"] for e in engine.journal.read())
+
+
+def hearings(engine):
+    return [(e["state"], e["microphone"]) for e in engine.journal.read() if e["kind"] == "hearing"]
+
+
+@pytest.mark.parametrize(
+    ("level", "stall", "frozen", "judged"),
+    [
+        (-30, 0, 0, []),
+        (-60, 0, 0, [("quiet", "Desk Microphone")]),  # the evening he was not heard: below the bound Silero ships with
+        (-30, 1.5, 0, []),  # a loaded machine held the line up mid-sentence: still one turn
+        (-30, 0, 1.5, []),  # and the engine
+    ],
+)
+def test_his_sentence_is_one_turn_heard_and_answered_however_quiet_it_arrives(tmp_path, monkeypatch, adapter_fake, level, stall, frozen, judged):
+    monkeypatch.setenv("CITADEL_ADAPTER", "fake")
+
+    async def scene():
+        async with served(tmp_path) as (engine, http, _), Microphone(http) as microphone:
+            await http.post("/api/microphone", json={"name": "Desk Microphone"})
+            microphone.track.room = hiss(-70)
+            await until(lambda: engine.call and (engine.hearing.level or -120) > -90, "the room being heard", engine)
+            said = at_level(samples_of(SPEECH), level)
+            half = len(said) * 2 // 5  # inside a word
+            await microphone.say(said[:half])
+            microphone.track.stall = stall
+            time.sleep(frozen)
+            await microphone.say(said[half:])
+            await until(lambda: engine.hearing.level < -60 and not engine.call.user_on, "the end of his speech", engine)
+            await until(lambda: len(heard(engine)) == stops(engine) and not engine.call.voice_on, "an answer to every turn", engine)
+            return heard(engine), hearings(engine)
+
+    assert asyncio.run(scene()) == ([("main", "his words", "Heard: his words")], judged)
+
+
+def test_a_line_that_goes_still_in_the_middle_of_a_word_ends_his_turn(tmp_path, monkeypatch, adapter_fake):
+    monkeypatch.setenv("CITADEL_ADAPTER", "fake")
+    monkeypatch.setattr(hearing, "LAST", 0.6)
+
+    async def scene():
+        async with served(tmp_path) as (engine, http, _), Microphone(http) as microphone:
+            microphone.track.room = hiss(-70)
+            await until(lambda: engine.call and (engine.hearing.level or -120) > -90, "the room being heard", engine)
+            said = at_level(samples_of(SPEECH), -30)
+            await microphone.say(said[: len(said) * 2 // 5])
+            microphone.track.stall = 60
+            await until(lambda: heard(engine), "an answer to what he said", engine)
+            return heard(engine)
+
+    assert asyncio.run(scene()) == [("main", "his words", "Heard: his words")]
+
+
+def test_a_microphone_that_roars_or_dies_is_named_and_a_session_that_does_not_react_is_replaced(tmp_path, monkeypatch, adapter_fake):
+    monkeypatch.setenv("CITADEL_ADAPTER", "fake")
+    monkeypatch.setattr(hearing, "REACT_SECONDS", 0.5)
+
+    async def scene():
+        async with served(tmp_path) as (engine, http, _), Microphone(http) as microphone:
+            await http.post("/api/microphone", json={"name": "Desk Microphone"})
+            for room, state in ((hiss(-70), "well"), (hiss(-9), "roaring"), (hiss(-70), "well"), (hiss(-70) * 0, "silent"), (hiss(-70), "well")):
+                microphone.track.room = room
+                await until(lambda: (engine.hearing.state, (engine.hearing.level or -120) > -90) == (state, state != "silent"), f"the microphone judged {state}", engine)
+            adapter_fake.deaf, before = True, len(adapter_fake.resumes)
+            await microphone.say(SPEECH)
+            await until(lambda: heard(engine), "his words said again to a new session", engine)
+            view = (await http.get("/api/state")).json()["hearing"]
+            return heard(engine), hearings(engine), len(adapter_fake.resumes) - before, (view["microphone"], view["state"], view["text"])
+
+    turns, judged, sessions, view = asyncio.run(scene())
+    assert turns == [("main", "his words", "Heard: his words")]
+    assert judged == [(state, "Desk Microphone") for state in ("roaring", "well", "silent", "well")]
+    assert (sessions, view) == (1, ("Desk Microphone", "well", ""))

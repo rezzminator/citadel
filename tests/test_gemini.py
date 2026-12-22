@@ -38,13 +38,9 @@ def test_a_refusal_names_the_limit_google_named_and_its_wait(text, refusal):
     assert Gemini().refusal(text) == refusal
 
 
-def _settings(monkeypatch, silence=None):
+def _settings():
     from citadel.adapter import gemini
 
-    if silence is None:
-        monkeypatch.delenv("CITADEL_SILENCE_MS", raising=False)
-    else:
-        monkeypatch.setenv("CITADEL_SILENCE_MS", silence)
     service = Gemini().service(key="k", model="models/gemini-4-live", voice="Charon", instruction="", tools=None, trigger=None, vocabulary=["alpha"], on_state=lambda *a: None, on_expired=lambda: None)
     assert isinstance(service, gemini.Live)
     return service
@@ -62,15 +58,9 @@ def test_a_non_blocking_tool_adds_no_words_to_the_instruction():
     assert (service._settings.system_instruction, service._function_is_async("stop_talking")) == ("Be brief.", True)
 
 
-@pytest.mark.parametrize(("silence", "ms"), [(None, 600), ("900", 900), ("", 600)])
-def test_the_turn_taking_is_quick_to_end_slow_to_start_and_the_silence_is_overridable(monkeypatch, silence, ms):
-    vad = _settings(monkeypatch, silence)._settings.vad
-    assert (vad.start_sensitivity.value, vad.end_sensitivity.value, vad.prefix_padding_ms, vad.silence_duration_ms) == (
-        "START_SENSITIVITY_LOW",
-        "END_SENSITIVITY_HIGH",
-        200,
-        ms,
-    )
+def test_the_calls_own_detector_makes_his_turns_and_not_googles():
+    service = _settings()
+    assert (service._vad_disabled, service._user_audio_preroll_secs) == (True, 1.0)
 
 
 @pytest.mark.parametrize(("terms", "sent"), [(["alpha", "gitter"], ["alpha", "gitter"]), ([], None)])
@@ -86,11 +76,43 @@ def test_the_vocabulary_biases_the_input_transcription_and_none_leaves_pipecats_
         seen.append(config.input_audio_transcription)
 
     monkeypatch.setattr(GeminiLiveLLMService, "_connection_task_handler", base)
-    service = _settings(monkeypatch)
+    service = _settings()
     service._vocabulary = terms
     config = LiveConnectConfig(input_audio_transcription=AudioTranscriptionConfig())
     asyncio.run(service._connection_task_handler(config))
     assert [t.custom_vocabulary for t in seen] == [sent]
+
+
+@pytest.mark.parametrize(("speaking", "sent"), [(False, 2), (True, 0)])  # within his turn his own sound goes
+def test_a_session_nobody_speaks_to_is_given_a_sign_of_life_every_half_minute(monkeypatch, speaking, sent):
+    import asyncio
+    from types import SimpleNamespace
+
+    from google.genai.types import LiveConnectConfig
+    from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+
+    from citadel.adapter import gemini
+
+    slept, signs, real = [], [], asyncio.sleep
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        await real(0)
+
+    async def send(audio):
+        signs.append((audio.data, audio.mime_type))
+
+    async def base(self, config):
+        for _ in range(100):
+            if len(slept) < 3:
+                await real(0)
+
+    monkeypatch.setattr(gemini.asyncio, "sleep", sleep)
+    monkeypatch.setattr(GeminiLiveLLMService, "_connection_task_handler", base)
+    service = _settings()
+    service._session, service._ready_for_realtime_input, service._user_is_speaking = SimpleNamespace(send_realtime_input=send), True, speaking
+    asyncio.run(service._connection_task_handler(LiveConnectConfig()))
+    assert (slept, signs) == ([30.0] * 3, [(bytes(640), "audio/pcm;rate=16000")] * sent)
 
 
 @pytest.mark.parametrize(
@@ -119,7 +141,7 @@ def test_a_handle_google_refuses_is_given_up_at_once_while_other_drops_resume_wi
 
     monkeypatch.setattr(gemini.asyncio, "sleep", sleep)
     monkeypatch.setattr(GeminiLiveLLMService, "_handle_connection_error", base)
-    service = _settings(monkeypatch)
+    service = _settings()
     service._session_resumption_handle = "h-1"
     told = []
     service._on_expired = lambda: told.append(service._session_resumption_handle)
@@ -136,7 +158,7 @@ def test_a_turn_google_ends_early_is_logged_with_its_reason(monkeypatch):
     lines = []
     sink = logger.add(lambda line: lines.append(line.record["message"]))
     message = LiveServerMessage(server_content=LiveServerContent(turn_complete_reason=TurnCompleteReason.MALFORMED_FUNCTION_CALL))
-    asyncio.run(_settings(monkeypatch)._handle_server_message(message))
+    asyncio.run(_settings()._handle_server_message(message))
     logger.remove(sink)
     assert [line for line in lines if "ended early" in line] == [f"the turn ended early: {TurnCompleteReason.MALFORMED_FUNCTION_CALL}"]
 

@@ -1,4 +1,4 @@
-"""A page's audio line without a browser: a WebRTC client whose microphone plays silence and the wavs it is told to say."""
+"""A page's audio line without a browser: a WebRTC client whose microphone plays its room and what it is told to say."""
 
 from __future__ import annotations
 
@@ -18,19 +18,39 @@ RATE = 16000
 STEP = RATE // 50
 
 
+def samples_of(wav: Path) -> np.ndarray:
+    with wave.open(str(wav)) as file:
+        assert (file.getframerate(), file.getnchannels(), file.getsampwidth()) == (RATE, 1, 2), f"{wav} is not 16 kHz mono PCM16"
+        return np.frombuffer(file.readframes(file.getnframes()), np.int16)
+
+
+def at_level(sound: np.ndarray, level: float) -> np.ndarray:
+    """`sound` at `level` dB RMS below full scale."""
+    louder = sound * 10 ** (level / 20) * 32768 / np.sqrt(np.mean(sound.astype(np.float64) ** 2))
+    return np.clip(louder, -32768, 32767).astype(np.int16)
+
+
+def hiss(level: float, seconds: int = 1) -> np.ndarray:
+    return at_level(np.random.default_rng(1).normal(size=RATE * seconds), level)
+
+
 class _Track(MediaStreamTrack):
     kind = "audio"
 
     def __init__(self) -> None:
         super().__init__()
         self.left = np.zeros(0, np.int16)
+        self.room = np.zeros(STEP, np.int16)  # what lies under everything, over and over
+        self.stall = 0.0  # seconds the next piece comes late, as on a machine under load
         self.sent, self.began = 0, None
 
     async def recv(self) -> AudioFrame:
         self.began = self.began or time.monotonic()
-        await asyncio.sleep(max(0, self.began + self.sent / RATE - time.monotonic()))
+        stall, self.stall = self.stall, 0.0  # one set while this piece waits is the next one's
+        await asyncio.sleep(max(0, self.began + self.sent / RATE - time.monotonic()) + stall)
         piece, self.left = self.left[:STEP], self.left[STEP:]
-        frame = AudioFrame.from_ndarray(np.pad(piece, (0, STEP - len(piece))).reshape(1, -1), format="s16", layout="mono")
+        room = np.take(self.room, range(self.sent, self.sent + STEP), mode="wrap")
+        frame = AudioFrame.from_ndarray((np.pad(piece, (0, STEP - len(piece))) + room).reshape(1, -1), format="s16", layout="mono")
         frame.sample_rate, frame.pts, frame.time_base = RATE, self.sent, fractions.Fraction(1, RATE)
         self.sent += STEP
         return frame
@@ -65,9 +85,7 @@ class Microphone:
                 await track.recv()
                 self.heard += 1
 
-    async def say(self, wav: Path) -> None:
-        with wave.open(str(wav)) as file:
-            assert (file.getframerate(), file.getnchannels(), file.getsampwidth()) == (RATE, 1, 2), f"{wav} is not 16 kHz mono PCM16"
-            self.track.left = np.frombuffer(file.readframes(file.getnframes()), np.int16)
+    async def say(self, wav: Path | np.ndarray) -> None:
+        self.track.left = wav if isinstance(wav, np.ndarray) else samples_of(wav)
         while len(self.track.left):
             await asyncio.sleep(0.02)
