@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from citadel.chats import ChatError
+from citadel.chats import ChatError, Unanswered
 from citadel.watcher import Watcher
 
 log = logging.getLogger("citadel.fleet")
@@ -321,27 +321,33 @@ class Fleet:
                     return  # it went on: the end of that turn is told
             status = await self._status(chat)
             how, text = self.chats.asks(status)
+            if guessed and status and status.get("last") == self._last.get(chat):
+                return
+            if how == "finished":
+                try:
+                    async with self._reads:
+                        text = await self.chats.last(chat)
+                except Unanswered:  # nothing failed: its transcript may lag
+                    how = "unread"
+                    continue
+                except ChatError as error:
+                    self.journal.append("error", where="fleet", text=f"The answer of {chat} could not be read: {error}")
+                    self._halted(chat, "unread", "")
+                    return
             if how not in ("open", "unwritten"):
                 break
             asked = await self._dialog(chat)
             if asked is not None:
                 how, text = "waits", asked or text
                 break
-        if guessed and status and status.get("last") == self._last.get(chat):
-            return
-        if how in ("waits", "open"):
+        if how == "unread":
+            self._halted(chat, "unread", "")
+        elif how in ("waits", "open"):
             if self._heard.get(chat) in RESTED:
                 # shortcut: a dialog he dismisses leaves the row blocked until the chat's next turn; upgrade when pfm reports dialogs
                 self._show(chat, "blocked", self._clock())
                 self._halted(chat, "waits", text)
         elif how == "finished":
-            try:
-                async with self._reads:
-                    text = await self.chats.last(chat)
-            except ChatError as error:
-                self.journal.append("error", where="fleet", text=f"The answer of {chat} could not be read: {error}")
-                self._halted(chat, "unread", "")
-                return
             self.journal.append(
                 "chat.answered",
                 chat=chat,

@@ -28,7 +28,6 @@ from typing import Any
 from loguru import logger
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -55,13 +54,13 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
-from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
 from citadel import adapter as adapters
 from citadel import key
 from citadel.ear import Ear
+from citadel.hearing import Listener, Louder, turns
 from citadel.ledger import TOLD, history_on
 from citadel.state import map_always
 
@@ -366,6 +365,7 @@ class Call:
         self.closed = False
         self.asleep = False  # muted: its line is open, no session is, and no call is on record
         self.ear: Ear | None = None
+        self.listener: Listener | None = None
         self._ended = asyncio.Event()
         self._owed: tuple[int, float] | None = None  # (his turn, when) while no answer to it has begun
         self._user_off = 0.0  # when he last started or stopped speaking
@@ -581,13 +581,13 @@ class Call:
             await self.adapter.rest(self.llm)
         self._handlers()
         self.messages = LLMContext(messages=[{"role": "user", "content": wake}] if wake else [])  # a resumed session holds its own
-        pair = LLMContextAggregatorPair(self.messages)
+        pair = LLMContextAggregatorPair(self.messages, user_params=turns())
         self.tap.roles[self.llm] = "llm"
         if connection is None:
             stages = [pair.user(), self.llm, self.gate, pair.assistant()]
         else:
             from pipecat.transports.base_transport import TransportParams
-            from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+            from citadel.pace import SmallWebRTCTransport
 
             transport = SmallWebRTCTransport(
                 webrtc_connection=connection,
@@ -596,10 +596,10 @@ class Call:
             self.ear = Ear(lambda: e.spotter, e.word_heard)
             if self.asleep:
                 self.ear.sleep()
-            vad = VADProcessor(vad_analyzer=SileroVADAnalyzer())
+            self.listener = Listener(e.hearing, lambda: self.asleep or self.llm.seeded.is_set(), self._afresh)
             self.tap.roles[transport.output()] = "out"
-            self.tap.roles[vad] = "vad"
-            stages = [transport.input(), self.ear, vad, pair.user(), self.llm, self.gate, transport.output(), pair.assistant()]
+            self.tap.roles[pair.user()] = "vad"
+            stages = [transport.input(), self.listener, self.ear, pair.user(), Louder(), self.llm, self.gate, transport.output(), pair.assistant()]
 
             @transport.event_handler("on_client_disconnected")
             async def gone(transport: Any, client: Any) -> None:
@@ -643,7 +643,11 @@ class Call:
 
     async def _afresh(self) -> None:
         """A new session in place of one that could not resume: from the conversation the call holds, or, when only
-        the lost session held it, from the lane's wake."""
+        the lost session held it, from the lane's wake. Neither holds cut words, so a restart due for them is done too."""
+        if self.closed or self.asleep:
+            return
+        if self._babble == self.lane:
+            self._babble = None
         if self.messages.get_messages():
             self._map_held("")
             await self.adapter.resume(self.llm, instruction(self.engine.ledger.state["orders"]), None)
@@ -669,6 +673,8 @@ class Call:
             return
         kind = event["kind"]
         self._owe(event)
+        if self.listener and kind in ("user.words", "voice.words", "voice.speaking", "deed.start"):
+            self.listener.reacted()
         if kind == "user.typed" or (kind == "user.words" and event["add"]):
             self.passing = False
         if kind == "usage":
@@ -728,9 +734,9 @@ class Call:
         return full and not self._compacting and not self.closed and time.time() - self._compact_failed >= COMPACT_RETRY
 
     async def _quiet(self) -> None:
-        """Waits up to QUIET_WAIT seconds for neither side speaking and no deed running."""
+        """Waits up to QUIET_WAIT seconds for neither side speaking, no deed running, and the session reacting to his last words."""
         deadline = time.monotonic() + QUIET_WAIT
-        while (self.voice_on or self.user_on or self.running) and time.monotonic() < deadline:
+        while (self.voice_on or self.user_on or self.running or (self.listener and self.listener.owed)) and time.monotonic() < deadline:
             await asyncio.sleep(0.25)
 
     async def _compact(self) -> None:
@@ -777,7 +783,7 @@ class Call:
                 break
         lane, self._babble = self._babble, None
         if self.closed or self.asleep or self.lane != lane:
-            return  # `_keep` left the lane no handle: its next session starts from the wake anyway
+            return  # `_afresh` replaced the session meanwhile, or `_keep` left the lane no handle: its next one starts from the wake anyway
         self._reseeded = time.monotonic()
         since = self.engine.memory.view(lane)["reset_seq"]
         lines = compaction.transcript(self.engine.journal, lane, since, {self.id: lane})
@@ -807,6 +813,7 @@ class Call:
     async def sleep(self) -> None:
         """Muted: the call on record ends and its session closes; the line stays open to the ear alone."""
         self.ear.sleep()  # first: from here nothing he says leaves this machine
+        self.listener.rest()
         self.gate.shut = True
         self._keep()
         self.end("muted")

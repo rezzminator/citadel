@@ -16,7 +16,7 @@ import wave
 from collections.abc import Callable
 from typing import Any
 
-from google.genai.types import AudioTranscriptionConfig, EndSensitivity, StartSensitivity
+from google.genai.types import AudioTranscriptionConfig, Blob
 from loguru import logger
 from pipecat.frames.frames import TTSAudioRawFrame, TTSStartedFrame
 from pipecat.processors.frame_processor import FrameDirection
@@ -110,6 +110,8 @@ def wav_bytes(pcm: bytes, rate: int) -> bytes:
     return out.getvalue()
 
 
+PREROLL = 1.0  # seconds from before his voice was noticed that go with his turn: a quiet one is noticed late
+STILL_HERE = 30.0  # seconds between two signs of life: Google closes a session that is sent nothing for two minutes
 RESUME_WAIT = 3.0  # seconds Google keeps a dropped session bound before a resume is accepted
 
 
@@ -155,7 +157,22 @@ class Live(GeminiLiveLLMService):
     async def _connection_task_handler(self, config):  # pipecat private: it hardcodes AudioTranscriptionConfig() on connect
         if self._vocabulary:
             config.input_audio_transcription = AudioTranscriptionConfig(custom_vocabulary=self._vocabulary)
-        await super()._connection_task_handler(config)
+        awake = asyncio.create_task(self._stay())
+        try:
+            await super()._connection_task_handler(config)
+        finally:
+            awake.cancel()
+
+    async def _stay(self) -> None:
+        """Keeps the session open while nobody speaks: his sound is sent only within his turns, and pipecat gives up at the
+        third closing in a row, after some six minutes of silence. Google drops what comes between turns unheard."""
+        while True:
+            await asyncio.sleep(STILL_HERE)
+            if self._session and self._ready_for_realtime_input and not (self._user_is_speaking or self.resting):
+                try:
+                    await self._session.send_realtime_input(audio=Blob(data=bytes(640), mime_type="audio/pcm;rate=16000"))
+                except Exception as error:  # the connection's own loop sees the same closing and reconnects
+                    logger.warning(f"the session took no sign of life: {key.redact(str(error))}")
 
     async def _handle_session_ready(self, session):  # pipecat private
         await super()._handle_session_ready(session)
@@ -211,12 +228,7 @@ class Gemini(Adapter):
             model=model,
             voice=voice,
             context_window_compression=ContextWindowCompressionParams(enabled=True, trigger_tokens=trigger),
-            vad=GeminiVADParams(
-                start_sensitivity=StartSensitivity.START_SENSITIVITY_LOW,
-                end_sensitivity=EndSensitivity.END_SENSITIVITY_HIGH,
-                prefix_padding_ms=200,
-                silence_duration_ms=int(os.environ.get("CITADEL_SILENCE_MS", "").strip() or 600),
-            ),
+            vad=GeminiVADParams(disabled=True),  # the call's own detector starts and ends his turns (citadel/hearing.py)
         )
         thinking = os.environ.get("CITADEL_THINKING", "").strip()
         if thinking:
@@ -225,6 +237,7 @@ class Gemini(Adapter):
             api_key=key,
             system_instruction=instruction,
             settings=settings,
+            user_audio_preroll_secs=PREROLL,
             tools=tools,
             inference_on_context_initialization=False,
             on_state=on_state,

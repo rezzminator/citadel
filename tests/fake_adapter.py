@@ -79,8 +79,10 @@ class Service(LLMService):
             await self._answer(frame.text)
         elif isinstance(frame, VADUserStartedSpeakingFrame):
             self.listening = self.seeded.is_set()  # a session that takes no input hears nothing
-        elif isinstance(frame, VADUserStoppedSpeakingFrame) and self.listening:  # both frames pass here twice, from the vad and from the aggregator
+        elif isinstance(frame, VADUserStoppedSpeakingFrame) and self.listening:
             self.listening = False
+            if self.adapter.deaf:
+                return
             await self.push_frame(TranscriptionFrame(text=SPOKEN, user_id="", timestamp=""), FrameDirection.UPSTREAM)
             await self._answer(SPOKEN)
 
@@ -133,6 +135,7 @@ class Fake(Adapter):
     answer: dict[str, Any] = {"add": [], "edit": [], "remove": [], "next": ""}  # what `text` answers; a test sets it
     texts: list[tuple[str, str, dict]] = []  # every text call: (system, user, schema)
     resumes: list[tuple[str, str | None]] = []  # every session swap: (instruction, handle)
+    deaf = False  # True: an open session does not react to his voice; the next one does
     seeds = True  # False: a resumed session takes no input until the test sets its `seeded`
 
     informed: list[str] = []  # every context given to the open session; a test empties it
@@ -140,6 +143,7 @@ class Fake(Adapter):
     def service(self, *, key: str, model: str, voice: str, instruction: str, tools: Any, trigger: int | None, vocabulary: list[str], on_state: Any, on_expired: Any, handle: str | None = None) -> Any:
         service = Service(voice=voice, on_state=on_state, on_expired=on_expired, handle=handle)
         service.vocabulary = vocabulary
+        service.adapter = self
         service.opened_with = handle
         return service
 
@@ -153,6 +157,7 @@ class Fake(Adapter):
     async def resume(self, service: Any, instruction: str, handle: str | None) -> None:
         service.resting = False
         self.resumes.append((instruction, handle))
+        self.deaf = False
         if handle == GONE:
             service.seeded.clear()
             service._on_expired()

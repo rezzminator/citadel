@@ -94,6 +94,35 @@ In the page:
   GitHub and checked against a pinned checksum. If it cannot be had, the journal
   says why and only the button unmutes.
 
+## Whether it hears you
+
+- The meter on the open conversation is drawn from what the engine receives, with
+  the microphone's name: when it moves with your voice, the whole way works.
+  `citadel status` prints the same.
+- A microphone that gives no sound, one that roars, a voice that arrives too
+  quietly and a voice model that does not react are each named under the meter
+  and in the journal (`hearing` events). Nothing is said while you are simply
+  not talking.
+- The journal keeps the quietest and the loudest level of every minute of a call
+  with the microphone's name (`hearing.minute`). Loudest near -60 dB while you
+  spoke means your voice never reached that microphone.
+- The page uses the input chosen in the Mac's Sound settings and follows a
+  change of it. A microphone that ends or falls silent is opened again without a
+  click; a session that does not react to you is replaced, and hears your last
+  words again. Only one page holds the line; when it goes, another open page
+  takes over.
+- The browser's automatic gain is off, because it moves the input volume of the
+  microphone itself; the engine raises a quiet voice instead.
+- Your turn is made on this machine: it starts with your voice, whatever its
+  volume, and ends `CITADEL_SILENCE_MS` after your last word, also over a steady
+  noise. Other people talking as loudly as you do are taken for you.
+- `uv run python tests/hearing_exam.py --port 4811 --runs 3` proves it: a
+  headless browser speaks sentences to the real voice model through a page of
+  its own, on a port of its own, and breaks its microphone in every way above.
+  Each run prints heard, answered, the median time to the answer and its tokens;
+  the first failed run is the last. It needs a built page and spends about
+  85,000 tokens and 13 minutes a run; part names run only those.
+
 ## The window and the app
 
 - The window reopens where it was: position, size, display and macOS full
