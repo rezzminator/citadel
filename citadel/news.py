@@ -1,11 +1,10 @@
 """News of the fleet for the voice: every change it takes in silently, and the few it says by itself.
 
 - News.on: a journal event becomes news. Finished, waiting on him, quiet, failed or died → aloud; every other change → silent.
-- News.back: what he missed while no call heard it, as one summary; News.catch_up: the silent changes he missed.
-- The level he chose (`news.level`: all, needs, none; for every chat or one) and what he missed live in {state}/news.json.
-
-Changes close together travel as one line, at the next pause. A chat he asked to hear once (`watch`) is told by the engine,
-so its answer is no news here.
+  The answer of a chat he asked to hear (`watch`) is news of the lane he asked in; one of a chat that told him itself is silent.
+- News.loud, News.away: what is due aloud, and what he missed while no call reached his ear; the queue (told.py) says both.
+- News.catch_up: the silent changes given to the open session, those of the time without one too.
+- The level he chose (`news.level`: all, needs, none; for every chat or one) and what is not said yet live in {state}/news.json.
 """
 
 from __future__ import annotations
@@ -17,24 +16,20 @@ import time
 from pathlib import Path
 from typing import Any
 
-from loguru import logger
-
 from citadel import keyboard
+from citadel.told import quoted
 
 GATHER = 3.0  # seconds changes are gathered into one line
-PAUSE = 1.5  # seconds neither side has spoken
-LOOK = 0.25
-VOICE_WAIT = 8.0  # seconds the voice may take to begin saying what it was told
 GIST = 240  # characters of an answer or a question
 GISTS = 3  # more finished chats than this are told by name alone
 AWAY_GISTS = 2
 NAMED = 8
 SILENT = "[citadel] Silent: "
-SAY = "News: "
 LEVELS = {"all": "all its news aloud", "needs": "aloud only when it needs him", "none": "nothing aloud"}
 LIFT = 'his "tell me everything" is the news tool with level all'
 SAID = {"waits": "waits on him", "quiet": "went quiet mid-work", "error": "stopped on an error", "died": "died mid-work", "unread": "finished, its answer could not be read"}
 DONE = ("finished", "unread")
+ORDER = ("waits", *DONE, "died", "error", "quiet")  # as they are said
 
 
 def _name(chat: str) -> str:
@@ -47,23 +42,23 @@ def _gist(text: str) -> str:
 
 
 def _said(chat: str, how: str, text: str) -> str:
-    return f"{_name(chat)} {SAID.get(how, how)}" + (f": {_gist(text)}" if text else "")
+    return f"{_name(chat)} {SAID.get(how, how)}" + (f": {quoted(_gist(text))}" if text else "")
 
 
-def line(items: dict[str, dict[str, str]], gists: int) -> str:
-    """One line for what several chats did; past `gists` finished chats, those are names only."""
-    done = {chat: item for chat, item in items.items() if item["how"] == "finished"}
-    parts = []
-    if len(done) > gists:
-        names = [_name(chat) for chat in done]
+def line(items: dict[str, dict[str, str]], gists: int, answers: list[str] = ()) -> str:
+    """One line for what several chats did, in ORDER, a lane's `answers` before the finished; past `gists` finished chats, those are names only."""
+    by_how = {how: [chat for chat in items if items[chat]["how"] == how] for how in ORDER}
+    parts = {how: [_said(chat, how, items[chat]["text"]) for chat in chats] for how, chats in by_how.items()}
+    if len(by_how["finished"]) > gists:
+        names = [_name(chat) for chat in by_how["finished"]]
         more = f" and {len(names) - NAMED} more" if len(names) > NAMED else ""
-        parts.append(f"{', '.join(names[:NAMED])}{more} finished")
-        items = {chat: item for chat, item in items.items() if chat not in done}
-    return "; ".join([_said(chat, item["how"], item["text"]) for chat, item in items.items()] + parts)
+        parts["finished"] = [f"{', '.join(names[:NAMED])}{more} finished"]
+    parts["waits"] += answers
+    return "; ".join(part for how in ORDER for part in parts[how])
 
 
 class News:
-    """`engine` holds call (the open one or None), journal, ledger and fleet."""
+    """`engine` holds journal, ledger, fleet, lanes, teller and watchers (chat → the lane it was watched in)."""
 
     def __init__(self, engine: Any, path: Path):
         self.engine, self.path = engine, Path(path)
@@ -78,24 +73,29 @@ class News:
             raise RuntimeError(f"the news settings cannot be read ({self.path}): {error}") from error
         self.silent: dict[str, str] = {}  # chat → its newest state, not yet taken in by the voice
         self.loud: dict[str, dict[str, str]] = {}  # chat → {how, text}, not yet said
-        self._delivery: asyncio.Task | None = None
+        self._since = 0.0  # when the oldest change not given yet came (monotonic)
         self._limits_told: str | None = None  # the call that knows the levels he set before it
 
     # -- events in -----------------------------------------------------------------------------------
 
     def on(self, event: dict[str, Any]) -> None:
-        kind = event["kind"]
+        kind, idle = event["kind"], not (self.silent or self.loud)
         if kind == "fleet.change":
             self._changed(event)
         elif kind == "chat.answered":
-            self.silent.pop(event["chat"], None)
-            if not event["watched"]:
-                self._add(event["chat"], "finished", event["head"], self._level_of(event["chat"]) == "all")
+            chat = event["chat"]
+            self.silent.pop(chat, None)
+            told = self.engine.teller.told_since_answer(_name(chat))
+            if event["watched"] and not told:
+                self.engine.lanes.wait(self.engine.watchers.get(chat, self.engine.lanes.focused), f"{_name(chat)} answered: {quoted(event['head'])}")
+            else:
+                self._add(chat, "finished", event["head"], not told and self._level_of(chat) == "all")
         elif kind == "chat.halted":
             self.silent.pop(event["chat"], None)
             level = self._level_of(event["chat"])
             asked = self.engine.ledger.watched(event["chat"])  # "tell me when this one answers" is owed the reason it does not
-            self._add(event["chat"], event["how"], event["text"], asked or level == "all" or (level == "needs" and event["how"] not in DONE))
+            told = event["how"] in DONE and self.engine.teller.told_since_answer(_name(event["chat"]))
+            self._add(event["chat"], event["how"], event["text"], not told and (asked or level == "all" or (level == "needs" and event["how"] not in DONE)))
         elif kind == "chat.renamed":
             old, now = event["chat"], event["now"]
             for held in (self.chats, self.away, self.loud):
@@ -105,11 +105,9 @@ class News:
             self.silent[now] = f"{_name(old)} is now called {_name(now)}"
             self._save()
         elif kind == "news.level":
-            return self._level_set(event["level"], event["chat"])
-        else:
-            return
-        if (self.silent or self.loud) and (self._delivery is None or self._delivery.done()):
-            self._delivery = asyncio.ensure_future(self._deliver())
+            self._level_set(event["level"], event["chat"])
+        if idle:
+            self._since = time.monotonic()
 
     def _changed(self, event: dict[str, Any]) -> None:
         chat, row = event["chat"], event["row"]
@@ -132,6 +130,7 @@ class News:
     def _add(self, chat: str, how: str, text: str, aloud: bool) -> None:
         if aloud:
             self.loud[chat] = {"how": how, "text": text}
+            self._save()
         else:
             self.silent[chat] = _said(chat, how, text)
 
@@ -147,51 +146,61 @@ class News:
                 self.chats.clear()
         self._save()
 
+    def told(self, name: str) -> bool:
+        """The chat called `name` tells him something itself: its finish still waiting here is the same news, and goes.
+        One at work again speaks of a later turn. Whether one went."""
+        if any(row["name"] == name and row["state"] in ("working", "quiet") for row in self.engine.fleet.rows().values()):
+            return False
+        gone = False
+        for held in (self.loud, self.away):
+            for chat in [chat for chat, item in held.items() if _name(chat) == name and item["how"] in DONE]:
+                item, gone = held.pop(chat), True
+                self._add(chat, item["how"], item["text"], aloud=False)
+        for lane in self.engine.lanes.view()["lanes"]:
+            answers = [text for text in self.engine.lanes.waiting(lane["id"]) if text.startswith(f"{name} answered: ")]
+            if answers:
+                self.engine.lanes.said(lane["id"], answers)
+                gone = True
+        self._save()
+        return gone
+
     # -- to the voice ----------------------------------------------------------------------------------
 
-    async def _deliver(self) -> None:
-        """Hands over what gathered, at a pause; with no call to hear it, what is for his ears waits for his return."""
-        try:
-            await asyncio.sleep(GATHER)
-            while self.silent or self.loud:
-                call = self.engine.call
-                if self.loud and (call is None or call.closed or call.quiet):
-                    self.away.update(self.loud)
-                    self.loud.clear()
-                    self._save()
-                if call is None or call.closed:
-                    return  # the silent changes stay, one a chat, for the next call
-                if not self._pause(call):
-                    await asyncio.sleep(LOOK)
-                    continue
-                if self.loud:
-                    await self._own_chat()
-                if self.engine.call is not call or not self._pause(call):
-                    continue
-                if not await self.catch_up(call):
-                    return  # the session takes nothing now: the next change tries again
-                if self.loud and not call.quiet:
-                    text = SAY + line(self.loud, GISTS)
-                    self.loud.clear()
-                    await call.tell(text, touch=False)
-                    self.engine.journal.append("news", call=call.id, text=text, aloud=True)
-                    since = time.monotonic()
-                    while not call.voice_on and not call.closed and time.monotonic() - since < VOICE_WAIT:
-                        await asyncio.sleep(LOOK)
-        except Exception:
-            logger.exception("news could not be handed to the voice")
-            self.engine.journal.append("error", where="voice", text="News of the chats could not be handed to the voice; see the engine's log.")
+    def due(self) -> bool:
+        """Whether the changes gathered long enough to travel as one line."""
+        return bool(self.silent or self.loud) and time.monotonic() - self._since >= GATHER
 
-    @staticmethod
-    def _pause(call: Any) -> bool:
-        return not (call.voice_on or call.user_on or call.running or call.owes) and time.time() - call.spoke >= PAUSE
+    def put_away(self, call: Any) -> None:
+        """With no call he hears, what is for his ears waits for his return."""
+        if self.loud and (call is None or call.closed or call.quiet or not call.hears):
+            self.away.update(self.loud)
+            self.loud.clear()
+            self._save()
 
-    async def _own_chat(self) -> None:
+    def line(self, items: dict[str, dict[str, str]], answers: list[str], late: bool) -> str:
+        return line(items, AWAY_GISTS if late else GISTS, answers)
+
+    def said(self, items: dict[str, dict[str, str]]) -> None:
+        for held in (self.loud, self.away):
+            for chat, item in items.items():
+                if held.get(chat) == item:  # one that changed meanwhile is news of its own
+                    del held[chat]
+        self._save()
+
+    def unsaid(self, items: dict[str, dict[str, str]], late: bool) -> None:
+        for chat, item in items.items():
+            (self.away if late else self.loud).setdefault(chat, item)
+        self._save()
+
+    async def own_chat(self) -> None:
         """What the chat he types in himself did is no news to him."""
+        if not self.loud:
+            return
         name = await asyncio.to_thread(keyboard.chat_at)
         for chat in [chat for chat in self.loud if name and chat == f"{self.engine.fleet.machine}:{name}"]:
             item = self.loud.pop(chat)
             self._add(chat, item["how"], item["text"], aloud=False)
+        self._save()
 
     async def catch_up(self, call: Any) -> bool:
         """The silent changes given to the open session, which answers nothing to them; whether it took them."""
@@ -215,17 +224,8 @@ class News:
             return ""
         return ", ".join([f"every chat: {LEVELS[self.level]}", *(f"{_name(chat)}: {LEVELS[level]}" for chat, level in self.chats.items()), LIFT])
 
-    def back(self) -> str | None:
-        """What he missed, as one summary, handed over once."""
-        if not self.away:
-            return None
-        text = line(self.away, AWAY_GISTS)
-        self.away.clear()
-        self._save()
-        return text
-
     def _save(self) -> None:
         tmp = self.path.with_suffix(".tmp")
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as file:
-            json.dump({"level": self.level, "chats": self.chats, "away": self.away}, file, ensure_ascii=False, indent=1)
+            json.dump({"level": self.level, "chats": self.chats, "away": {**self.away, **self.loud}}, file, ensure_ascii=False, indent=1)
         os.replace(tmp, self.path)

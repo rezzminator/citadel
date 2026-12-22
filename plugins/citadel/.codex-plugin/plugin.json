@@ -1,0 +1,9 @@
+{
+  "name": "citadel",
+  "version": "0.1.0",
+  "description": "Speak back to the owner of this chat through Citadel, his voice command center.",
+  "repository": "https://github.com/rezzminator/citadel",
+  "homepage": "https://github.com/rezzminator/citadel",
+  "keywords": ["codex", "voice", "mcp", "professor"],
+  "mcpServers": "./mcp.json"
+}

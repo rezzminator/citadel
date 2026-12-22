@@ -75,8 +75,8 @@ class FakeChats:
         return status.get("bytes")
 
 
-def chat(machine, name, state="idle", prompt="p", dir="~/projects/x"):
-    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": dir, "last_prompt": prompt}
+def chat(machine, name, state="idle", prompt="p", dir="~/projects/x", project="x"):
+    return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "dir": dir, "project": project, "last_prompt": prompt}
 
 
 def status(engine="cc", model="m1", size=100, idle=None, last="A done", **more):
@@ -138,13 +138,13 @@ def test_a_chat_that_appears_changes_or_leaves_is_one_change_event(watcher, chat
     asyncio.run(step(watcher, ([alpha], [])))
     seen = journal.last_seq
     clock.t += 30
-    beta = chat("machine-one", "beta", "working", dir="~/projects/y")
-    asyncio.run(step(watcher, ([chat("machine-one", "alpha", "blocked", "new prompt", "~/projects/z"), beta], [])))
-    row = {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "blocked", "dir": "~/projects/z", "last_prompt": "new prompt",
+    beta = chat("machine-one", "beta", "working", dir="~/projects/y", project="y")
+    asyncio.run(step(watcher, ([chat("machine-one", "alpha", "blocked", "new prompt", "~/projects/z", "z"), beta], [])))
+    row = {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "blocked", "dir": "~/projects/z", "project": "z", "last_prompt": "new prompt",
            "engine": None, "model": None, "since": T0 + 30, "work": None}  # fmt: skip
     new = {**beta, "engine": None, "model": None, "since": T0 + 30, "work": None}
     assert events(journal, seen) == [
-        {"kind": "fleet.change", "chat": "machine-one:alpha", "row": row, "changed": ["state", "dir", "last_prompt"]},
+        {"kind": "fleet.change", "chat": "machine-one:alpha", "row": row, "changed": ["state", "dir", "project", "last_prompt"]},
         {"kind": "fleet.change", "chat": "machine-one:beta", "row": new, "changed": ["new"]},
         {"kind": "chat.halted", "chat": "machine-one:alpha", "how": "waits", "text": ""},
     ]

@@ -49,7 +49,7 @@ def test_every_field_of_every_kind_is_required():
         (
             "fleet.snapshot",
             {"chats": [ROW, {"id": "mac:alpha"}], "failures": []},
-            "fleet row: missing ['dir', 'engine', 'last_prompt', 'machine', 'model', 'name', "
+            "fleet row: missing ['dir', 'engine', 'last_prompt', 'machine', 'model', 'name', 'project', "
             "'since', 'state', 'work']",
         ),
     ],
@@ -80,8 +80,9 @@ def test_a_chat_that_left_the_fleet_is_a_change_with_no_row():
         ("deed.end", {}, "The export is split by month."),
         ("deed.end", {"full": "the uncut answer"}, "the uncut answer"),
         ("chat.answered", {}, "The export is split by month."),
-        ("memory.note", {}, "He wants it split by month."),
-        ("memory.note", {"op": "remove", "text": None}, None),
+        ("memory.order", {}, "Answer in one or two short sentences."),
+        ("memory.order", {"op": "remove", "text": None}, None),
+        ("memory.write", {}, None),  # recall reads the memory itself, as it stands
         ("memory.frontier", {}, "Export by month: Split the export by month."),
         ("memory.frontier", {"op": "remove", "title": None, "text": None}, None),
         ("chat.halted", {}, "By month or by week?"),
@@ -94,3 +95,7 @@ def test_a_chat_that_left_the_fleet_is_a_change_with_no_row():
 def test_text_of_is_the_words_recall_searches(kind, changes, text):
     event = events.make(kind, **{**events.EXAMPLES[kind], **changes})
     assert events.text_of(event) == text
+
+
+def test_a_note_in_a_journal_from_before_the_memories_is_still_found():
+    assert events.text_of({"kind": "memory.note", "op": "add", "n": 2, "chat": None, "text": "Ask about dates."}) == "Ask about dates."

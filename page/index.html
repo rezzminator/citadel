@@ -14,7 +14,7 @@
   <div class="brand"><h1>Citadel</h1><span id="engine"></span></div>
   <button id="pill" class="idle"></button>
   <nav>
-    <button id="b-mute" title="Mute ends this tab's call and keeps it ended; M">Mute</button>
+    <button id="b-mute" title="Mute: the call sleeps and nothing goes to Google; this Mac listens for the wake word alone. M">Mute</button>
     <button id="b-voice">Voice</button>
     <button id="b-sound">Sound on</button>
     <button id="b-limit" hidden>Limit</button>
@@ -24,12 +24,19 @@
   </nav>
 </header>
 <div id="banner" hidden></div>
-<aside id="chronicle">
-  <div id="tabs" role="tablist" aria-label="Conversations"></div>
-  <div id="lines"></div>
-  <button id="newer" hidden>↓ newer lines</button>
-  <form id="say"><input type="text" name="say" autocomplete="off" placeholder="Type to the voice… ( / )" aria-label="Type to the voice"><button>Send</button></form>
-</aside>
+<section id="deck" aria-roledescription="carousel" aria-label="Conversations">
+  <div class="ring"></div>
+  <div class="steer">
+    <button class="prev" title="The conversation before (←)" aria-label="The conversation before">‹</button>
+    <div class="dots" role="group" aria-label="Conversations"></div>
+    <button class="next" title="The next conversation (→)" aria-label="The next conversation">›</button>
+  </div>
+  <div id="convo">
+    <div id="lines"></div>
+    <button id="newer" hidden>↓ newer lines</button>
+    <form id="say"><input type="text" name="say" autocomplete="off" placeholder="Type to the voice… ( / )" aria-label="Type to the voice"><button>Send</button></form>
+  </div>
+</section>
 <aside id="readout" hidden></aside>
 <div id="pop" hidden></div>
 <footer id="foot">

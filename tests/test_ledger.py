@@ -1,8 +1,10 @@
 import copy
+import json
 import time
 
 import pytest
 
+from citadel import ledger as ledger_door
 from citadel.journal import Journal
 from citadel.ledger import Ledger, ago
 
@@ -57,19 +59,28 @@ def test_ago_names_the_largest_whole_unit():
     ]  # fmt: skip
 
 
-def test_orders_and_notes_are_numbered_edited_and_removed_by_number(journal, ledger, clock):
+def test_orders_are_numbered_edited_and_removed_by_number(journal, ledger, clock):
     journal.append("memory.order", op="add", n=1, text="Be brief.")
-    journal.append("memory.note", op="add", n=2, chat="machine-one:alpha", text="Split by month.")
-    journal.append("memory.note", op="add", n=3, chat=None, text="Ask about dates.")
-    assert ledger.next_n == 4
+    journal.append("memory.order", op="add", n=2, text="Say names first.")
+    assert ledger.next_n == 3
     clock.t += 10
     journal.append("memory.order", op="edit", n=1, text="Be very brief.")
-    journal.append("memory.note", op="edit", n=2, chat="machine-one:alpha", text="Split by week.")
-    journal.append("memory.note", op="remove", n=3, chat=None, text=None)
-    journal.append("memory.note", op="edit", n=9, chat=None, text="no such note")
+    journal.append("memory.order", op="remove", n=2, text=None)
+    journal.append("memory.order", op="edit", n=9, text="no such order")
     assert ledger.state["orders"] == [{"n": 1, "t": T0, "text": "Be very brief."}]
-    assert ledger.state["notes"] == [{"n": 2, "t": T0, "chat": "machine-one:alpha", "text": "Split by week."}]
-    assert ledger.next_n == 4
+    assert ledger.next_n == 3
+
+
+def test_a_journal_and_a_saved_ledger_from_before_the_memories_still_load(tmp_path):
+    (tmp_path / "journal").mkdir()
+    old = [
+        {"seq": 1, "t": T0, "kind": "memory.order", "op": "add", "n": 1, "text": "Be brief."},
+        {"seq": 2, "t": T0, "kind": "memory.note", "op": "add", "n": 2, "chat": "machine-one:alpha", "text": "Split by month."},
+    ]
+    (tmp_path / "journal" / "2025-12-21.jsonl").write_text("".join(json.dumps(event) + "\n" for event in old))
+    (tmp_path / "ledger.json").write_text(json.dumps({**ledger_door._empty(), "seq": 2, "notes": [{"n": 2, "t": T0, "chat": None, "text": "Split by month."}]}))
+    loaded = Ledger(Journal(tmp_path / "journal"), tmp_path / "ledger.json").state
+    assert (loaded["seq"], loaded["orders"]) == (2, [{"n": 1, "t": T0, "text": "Be brief."}])
 
 
 def test_a_sent_prompt_joins_its_storyline_and_a_read_clears_what_was_unheard(journal, ledger, clock):
@@ -207,7 +218,6 @@ def record_a_session(journal, clock):
     journal.append("voice.words", call="c-1", turn=2, text="Alpha", add="Alpha")
     journal.append("voice.words", call="c-1", turn=2, text="Alpha is done, beta waits.", add=" is done, beta waits.")
     journal.append("voice.speaking", call="c-1", turn=2, on=False)
-    journal.append("memory.note", op="add", n=2, chat="machine-one:alpha", text="Split by month.")
     deed(journal, clock, "c-1", 3, "chat_send", {"chat": "beta", "prompt": "Pick a date format."}, "machine-one:beta")
     journal.append("watch", chat="machine-one:beta", on=True, by="voice")
     answered(journal, "machine-one:beta", head="ISO", chars=3)
@@ -244,7 +254,6 @@ def test_a_damaged_ledger_file_is_rebuilt_from_the_journal(journal, ledger, tmp_
 def tell_a_story(journal, clock):
     journal.append("memory.order", op="add", n=1, text="Answer in one or two short sentences.")
     journal.append("memory.order", op="add", n=2, text="Say names first.")
-    journal.append("memory.note", op="add", n=3, chat="machine-one:alpha", text="He wants the export split by month.")
     journal.append("call.start", call="c-1", lane="main", mode="audio", adapter="a", model="m", voice="v", context=4000, trigger=3200)
     clock.t = T0 + 100
     deed(journal, clock, "c-1", 1, "chat_send", {"chat": "alpha", "prompt": "Split the export."}, "machine-one:alpha")
@@ -259,23 +268,24 @@ def tell_a_story(journal, clock):
 
 
 def fleet_rows(now):
-    def row(machine, name, state, since):
-        return {"id": f"{machine}:{name}", "machine": machine, "name": name, "state": state, "since": now - since}
+    def row(machine, name, project, state, since):
+        return {"id": f"{machine}:{name}", "machine": machine, "name": name, "project": project, "state": state, "since": now - since}
 
-    return {r["id"]: r for r in [row("machine-one", "alpha", "working", 240), row("machine-one", "beta", "idle", 7200)]}
+    return {r["id"]: r for r in [row("machine-one", "alpha", "exporter", "working", 240), row("machine-one", "beta", None, "idle", 7200)]}
 
 
 WAKE = """CITADEL WAKE, Sunday 2025-12-21 07:00
 Standing orders, his words, binding:
 [1] Answer in one or two short sentences.
 [2] Say names first.
-The fleet now (2 chats on 2 machines):
-machine-one
-  alpha · working 4 min · You last said: "Alpha finished the export and waits."
-  beta · idle 2 h · not read yet
-machine-two (could not be listed: timed out)
+The fleet map now (2 chats in 2 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
+machine-two could not be listed: timed out
+exporter
+  alpha · machine-one · working since 06:56 · You last said: "Alpha finished the export and waits."
+(no folder)
+  beta · machine-one · idle since 05:00 · not read yet
 Storylines you worked on, newest first:
-alpha (machine-one): notes [3] He wants the export split by month.; you sent 06:55: "Split the export."; it answered 06:56 (2210 characters): "Export done."; you told him: "Alpha finished the export and waits."
+alpha (machine-one): you sent 06:55: "Split the export."; it answered 06:56 (2210 characters): "Export done."; you told him: "Alpha finished the export and waits."
 Waiting on an answer he asked to hear: beta (since 06:56)
 Answered while no call was open: alpha (1 answer)
 The last call's closing turns, verbatim:
@@ -286,10 +296,11 @@ NO_FLEET_TAIL = """CITADEL WAKE, Sunday 2025-12-21 07:00
 Standing orders, his words, binding:
 [1] Answer in one or two short sentences.
 [2] Say names first.
-The fleet now (2 chats on 2 machines):
-machine-one
-  alpha · working 4 min · You last said: "Alpha finished the export and waits."
-  beta · idle 2 h · not read yet
+The fleet map now (2 chats in 2 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
+machine-two could not be listed: timed out
+exporter
+  alpha · machine-one · working since 06:56 · You last said: "Alpha finished the export and waits."
+(no folder)
 (1 more: use recall)
 Storylines you worked on, newest first:
 (1 more: use recall)
@@ -301,7 +312,7 @@ FLEET_CUT = """CITADEL WAKE, Sunday 2025-12-21 07:00
 Standing orders, his words, binding:
 [1] Answer in one or two short sentences.
 [2] Say names first.
-The fleet now: (5 more: use recall)
+The fleet now: (6 more: use recall)
 Storylines you worked on, newest first:
 (1 more: use recall)
 Waiting on an answer he asked to hear: (1 more: use recall)
@@ -312,9 +323,9 @@ EVERYTHING_CUT = FLEET_CUT.replace("[1] Answer in one or two short sentences.\n[
 
 CUTS = [
     (10_000, WAKE),
-    (788, WAKE),  # the budget is the text's length
-    (787, NO_TURNS),  # one under: the bottom section gives up its last line
-    (560, NO_FLEET_TAIL),
+    (878, WAKE),  # the budget is the text's length
+    (877, NO_TURNS),  # one under: the bottom section gives up its last line
+    (700, NO_FLEET_TAIL),
     (410, FLEET_CUT),
     (409, EVERYTHING_CUT),
 ]
@@ -344,12 +355,12 @@ def test_the_frontier_sits_after_the_standing_orders_and_turns_replace_the_closi
     text = ledger.wake([], 10_000, now=T0 + 400, closing=True, frontier=["Frontier:", "[1] Goal: Split."], turns=["He: lane turn"])
     assert text == (
         "CITADEL WAKE, Sunday 2025-12-21 07:00\nStanding orders, his words, binding:\n[1] Be brief.\nFrontier:\n[1] Goal: Split.\n"
-        "The fleet now (0 chats on 0 machines):\nThe last call's closing turns, verbatim:\nHe: lane turn"
+        "The fleet map now (0 chats in 0 projects on 0 machines; liveliest project first; a chat is name · machine · state since when):\nThe last call's closing turns, verbatim:\nHe: lane turn"
     )
 
 
 def test_an_empty_ledger_wakes_with_its_title_and_the_fleet_only(ledger):
-    assert ledger.wake([], 10_000, now=T0 + 400) == "CITADEL WAKE, Sunday 2025-12-21 07:00\nThe fleet now (0 chats on 0 machines):"
+    assert ledger.wake([], 10_000, now=T0 + 400) == "CITADEL WAKE, Sunday 2025-12-21 07:00\nThe fleet map now (0 chats in 0 projects on 0 machines; liveliest project first; a chat is name · machine · state since when):"
 
 
 def test_a_gist_is_cut_to_140_characters_in_the_fleet_and_whole_in_the_storyline(journal, ledger, clock):
@@ -373,11 +384,12 @@ def test_a_fresh_wake_holds_no_past_call(journal, ledger, clock):
 Standing orders, his words, binding:
 [1] Answer in one or two short sentences.
 [2] Say names first.
-The fleet now (2 chats on 2 machines):
-machine-one
-  alpha · working 4 min
-  beta · idle 2 h
-machine-two (could not be listed: timed out)
+The fleet map now (2 chats in 2 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
+machine-two could not be listed: timed out
+exporter
+  alpha · machine-one · working since 06:56
+(no folder)
+  beta · machine-one · idle since 05:00
 Waiting on an answer he asked to hear: beta (since 06:56)
 Answered while no call was open: alpha (1 answer)""", text
 
@@ -390,12 +402,68 @@ def test_a_wake_after_a_restart_carries_on_only_the_last_calls_closing_turns(jou
 Standing orders, his words, binding:
 [1] Answer in one or two short sentences.
 [2] Say names first.
-The fleet now (2 chats on 2 machines):
-machine-one
-  alpha · working 4 min
-  beta · idle 2 h
-machine-two (could not be listed: timed out)
+The fleet map now (2 chats in 2 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
+machine-two could not be listed: timed out
+exporter
+  alpha · machine-one · working since 06:56
+(no folder)
+  beta · machine-one · idle since 05:00
 Waiting on an answer he asked to hear: beta (since 06:56)
 Answered while no call was open: alpha (1 answer)
 The last call's closing turns, verbatim:
 You: Alpha finished the export and waits.""", text
+
+
+def fleet_links(*links, hour=(), unplaced=0, fault=None):
+    held = [{"from": f, "to": to, "kind": kind, "count": n, "last": int(last), "text": text} for f, to, kind, n, last, text in links]
+    return {"links": held, "hour": dict(hour), "unplaced": unplaced, "fault": fault}
+
+
+def test_the_fleet_map_puts_the_liveliest_project_first_and_says_who_messaged_whom_in_the_last_hour(journal, ledger):
+    now = T0 + 7200  # 08:53
+    rows = [
+        {"id": f"{machine}:{name}", "machine": machine, "name": name, "project": project, "state": state, "since": now - since}
+        for machine, name, project, state, since in [
+            ("mac", "talker", "quiet-site", "idle", 90000),
+            ("mac", "builder", "busy-shop", "working", 60),
+            ("mini", "helper", "busy-shop", "idle", 600),
+            ("mini", "old", "busy-shop", "dead", 30),
+            ("mac", "napper", "sleepy", "idle", 1200),
+        ]
+    ]
+    journal.append(
+        "fleet.links",
+        **fleet_links(
+            ("citadel", "mac:talker", "call", 2, now - 60, "x" * 61),
+            ("mac:builder", "mini:helper", "spawn", 1, now - 3600, "Look at\nthe cart."),
+            ("mini:helper", "mac:builder", "call", 1, now - 3601, "an hour and a second ago"),
+            hour={"quiet-site": 2},
+        ),
+    )
+    text = ledger.fleet_map(rows, now=now, history=False)
+    assert text == (
+        "The fleet map now (5 chats in 3 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):\n"
+        "quiet-site (2 messages this hour)\n  talker · mac · idle since 20 Dec\n"
+        "busy-shop\n  builder · mac · working since 08:52\n  helper · mini · idle since 08:43\n  1 dead: old\n"
+        "sleepy\n  napper · mac · idle since 08:33\n"
+        "Messages between chats, last hour (counts over a day):\n"
+        f'  Citadel sent talker 2 messages, last 08:52: <<<{"x" * 60}…>>>\n'
+        '  builder started helper, last 07:53: <<<Look at the cart.>>>'
+    ), text
+    journal.append("fleet.links", **fleet_links(fault="pfm's message ledger is missing: /p/pfm.db"))
+    assert ledger.fleet_map(rows, now=now, history=False).endswith("\nMessages between chats unknown: pfm's message ledger is missing: /p/pfm.db")
+
+
+def test_a_map_of_25_chats_fits_2500_characters_its_oldest_links_giving_way(journal, ledger):
+    now = T0 + 7200
+    rows = [
+        {"id": f"mac:chat-number-{i:02}", "machine": "mac", "name": f"chat-number-{i:02}", "project": f"project-{i % 8}", "state": "idle", "since": now - 60 * i}
+        for i in range(25)
+    ]
+    bare = ledger.fleet_map(rows, now=now, history=False)
+    journal.append("fleet.links", **fleet_links(*[("citadel", f"mac:chat-number-{i:02}", "call", 1, now - i, "w" * 200) for i in range(25)]))
+    text = ledger.fleet_map(rows, now=now, history=False)
+    shown = [line.split()[2] for line in text.splitlines() if line.startswith("  Citadel sent")]
+    assert text.startswith(bare + "\nMessages between chats")
+    assert 2500 - 120 < len(text) <= 2500, len(text)
+    assert shown == [f"chat-number-{i:02}" for i in range(len(shown))] and 0 < len(shown) < 25

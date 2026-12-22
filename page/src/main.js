@@ -6,9 +6,10 @@
 
 import './style.css';
 import { Store, seed } from './store.js';
-import { Api, live, Player, lines } from './feed.js';
+import { Api, live, lineHeard, Outage, Player, lines } from './feed.js';
 import { Scene } from './scene.js';
 import { Chronicle } from './chronicle.js';
+import { Deck } from './deck.js';
 import { Hud } from './hud.js';
 import { Sound } from './sound.js';
 import { Signal, Line } from './voice.js';
@@ -19,7 +20,6 @@ const query = new URLSearchParams(location.search);
 const key = new URLSearchParams(location.hash.slice(1)).get('k') ?? localStorage.getItem('citadel.key');
 if (key) localStorage.setItem('citadel.key', key);
 const mode = query.has('fixture') ? 'fixture' : query.has('replay') ? 'replay' : 'live';
-const RELOAD_MS = 20000; // an engine gone for less is a restart, not a fault
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 document.body.classList.toggle('calm', calm);
 
@@ -33,20 +33,24 @@ let line = null;
 let scene = null;
 let held = null; // the chat whose readout is open
 let called = false; // the page has started its own call once
-let down = null; // when the engine stopped answering
+const outage = new Outage(); // the engine gone, and what the banner says of it
 let feed = null; // the live feed: { stop, reload }
 let shown = null; // the lane whose conversation the view shows
+let asleep = false; // the line has been open while muted: when it closes by itself, the page opens it again, once
+let mutedWas = null; // lanes.muted as the last event left it: true -> false chimes
+const SAID_KEY = 'citadel.said';
 
 const act = {
-  // Mute ends the focused lane's session and keeps it ended, across a reload and a restart; unmuting opens it again.
+  // Mute puts the call to sleep and keeps it asleep, across a reload and a restart: nothing goes to Google, and the
+  // page's line stays open to the engine, which listens on this Mac for the wake word alone. Unmuting wakes it on
+  // that line; a line is opened only when none is.
   async mute() {
     if (mode !== 'live') return;
-    if (!store.state.lanes.muted) {
-      await line?.stop();
-      await send('/api/mute', { muted: true });
-    } else if (await send('/api/mute', { muted: false })) await act.call();
+    const muted = !store.state.lanes.muted;
+    if ((await send('/api/mute', { muted })) && !muted && !line?.open) await act.call();
   },
   focus: (lane) => send('/api/focus', { lane }),
+  reset: (lane) => send(`/api/lanes/${encodeURIComponent(lane)}/reset`),
   add: () => send('/api/lanes', { name: `Lane ${store.state.lanes.lanes.length + 1}` }),
   rename: (lane, name) => send(`/api/lanes/${encodeURIComponent(lane)}`, { name }, 'PATCH'),
   close: (lane) => send(`/api/lanes/${encodeURIComponent(lane)}`, undefined, 'DELETE'),
@@ -56,14 +60,16 @@ const act = {
     if (line?.open) return;
     line ??= new Line(api, signal, ctx, (word, detail) => {
       hud.line = word;
-      if (word === 'failed') hud.banner(detail);
-      else if (word === 'open') hud.banner(null);
+      const next = lineHeard(word, { asleep, muted: store.state.lanes.muted, down: !!outage.since, live: mode === 'live' });
+      asleep = next.asleep;
+      if (next.banner !== undefined) hud.banner(next.banner === null ? null : detail);
+      if (next.again) setTimeout(() => act.call(), 300);
     });
     await line.start();
     // A call the page opened by itself may have no click behind it yet: the browser holds
     // its sound until the first one, so the first click or key anywhere lets it out.
     if (ctx.state === 'suspended') {
-      hud.banner('Click anywhere to hear Citadel.');
+      hud.banner('Click anywhere to hear Citadel.', false); // calm: nothing is broken
       const free = () => {
         ctx.resume();
         line.speaker.play().catch(() => {});
@@ -130,14 +136,48 @@ async function send(path, body, method = 'POST') {
     await api.request(method, path, body ?? (method === 'POST' ? {} : undefined));
     return true;
   } catch (err) {
+    if (outage.since) return false; // the outage's own banner stands
     hud.banner(err.message);
-    setTimeout(() => hud.banner(null), 9000);
+    setTimeout(() => outage.since || hud.banner(null), 9000);
     return false;
   }
 }
 
 const hud = new Hud({ store, api, mode, act });
-const chronicle = new Chronicle($('chronicle'), { onChat: (chat) => act.pick(chat) });
+const chronicle = new Chronicle($('convo'), { onChat: (chat) => act.pick(chat) });
+const deck = new Deck($('deck'), {
+  live: mode === 'live',
+  calm,
+  // the ring came to rest on a card: that lane is the focus, said to the engine once
+  async onSettle(lane) {
+    if (mode !== 'live' || lane === store.state.lanes.focused) return;
+    deck.sent(lane);
+    if (!(await act.focus(lane))) {
+      deck.pending = null;
+      deck.go(store.state.lanes.lanes.findIndex((l) => l.id === store.state.lanes.focused));
+    }
+  },
+  onAdd: () => act.add(),
+  onRename: (lane, name) => act.rename(lane, name),
+  onClose: (lane) => act.close(lane),
+  onReset: (lane) => act.reset(lane),
+  onHosted: () => chronicle.bottom(true),
+});
+// the last line spoken in each lane, kept for the cards at the sides
+if (mode === 'live') {
+  try {
+    for (const [lane, said] of Object.entries(JSON.parse(localStorage.getItem(SAID_KEY) ?? '{}'))) deck.said.set(lane, said);
+  } catch (err) {
+    console.warn('the kept last lines could not be read:', err);
+  }
+}
+function remember(lane, said) {
+  const was = deck.said.get(lane);
+  if (was?.who === said?.who && was?.text === said?.text) return;
+  if (said) deck.said.set(lane, said);
+  else deck.said.delete(lane);
+  if (mode === 'live') localStorage.setItem(SAID_KEY, JSON.stringify(Object.fromEntries(deck.said)));
+}
 try {
   scene = new Scene($('stage'), $('tags'), { calm, onHover: () => {}, onPick: (chat) => act.pick(chat) });
 } catch (err) {
@@ -149,15 +189,32 @@ const now = () => (player ? player.now : store.at !== null ? store.state.t : Dat
 
 store.on((ev, state, isLive) => {
   signal.note(ev);
-  chronicle.handle(ev, state, isLive);
-  scene?.handle(ev, state, isLive);
-  if (isLive) sound.handle(ev, state, (chat) => scene?.pan(chat) ?? 0);
-  if (ev.kind === 'reset' && state.call?.end === null && !line?.open) hud.line = 'closed';
-  if (isLive && ev.kind === 'lanes' && ev.muted && line?.open) line.stop(); // muted on another page
   // Another lane's conversation: shown afresh, from the call the switch opened (or none, when no call runs).
   const arrived = ev.kind === 'call.start' ? ev.lane : ev.kind === 'lanes' && !(state.call && state.call.end === null) ? ev.focused : null;
   if (isLive && arrived && shown !== null && arrived !== shown) feed?.reload();
   if (ev.kind === 'reset' || arrived) shown = state.call && state.call.end === null ? state.call.lane : state.lanes.focused;
+  chronicle.lane = shown;
+  chronicle.handle(ev, state, isLive);
+  if (ev.kind === 'reset' || arrived) deck.host(shown);
+  scene?.handle(ev, state, isLive);
+  if (isLive) sound.handle(ev, state, (chat) => scene?.pan(chat) ?? 0);
+  if (ev.kind === 'reset' && state.call?.end === null && !line?.open) hud.line = 'closed';
+  if (isLive && ev.kind === 'lanes' && ev.muted && line?.open) asleep = true; // muted, here or on another page: the line stays for the ear
+  // unmuted, here, on another page or by the wake word: a short chime
+  if (ev.kind === 'reset') mutedWas = state.lanes.muted;
+  else if (ev.kind === 'lanes') {
+    if (isLive && mutedWas === true && ev.muted === false) {
+      sound.wake();
+      sound.chime();
+    }
+    mutedWas = ev.muted;
+  }
+  if (ev.kind === 'lanes') paintDeck();
+  if (ev.kind === 'memory.reset') remember(ev.lane, null);
+  else if (shown && (ev.kind === 'reset' || ev.kind === 'user.words' || ev.kind === 'user.typed' || ev.kind === 'voice.words')) {
+    const last = state.lines.findLast((l) => (l.kind === 'user' || l.kind === 'voice') && l.text);
+    if (last) remember(shown, { who: last.kind, text: last.text.slice(-320) });
+  }
   const touches = ev.kind === 'reset' || ev.kind === 'fleet.snapshot' || ev.kind === 'fleet.fault' || ((ev.kind === 'fleet.change' || ev.kind === 'memory.gist' || ev.kind === 'watch') && ev.chat === held);
   if (held && touches) hud.select(held, now());
 });
@@ -168,7 +225,7 @@ function layout() {
   const tall = w / h < 0.8;
   document.body.classList.toggle('tall', tall);
   const top = $('top').getBoundingClientRect().bottom;
-  const chron = $('chronicle').getBoundingClientRect();
+  const chron = $('deck').getBoundingClientRect();
   const foot = $('foot').getBoundingClientRect();
   const read = $('readout').hidden ? 0 : $('readout').getBoundingClientRect().width;
   const free = tall ? { x: 0, y: top, w, h: chron.top - top } : { x: chron.right, y: top, w: w - chron.right - read, h: foot.top - top };
@@ -189,11 +246,15 @@ addEventListener('keydown', (ev) => {
   const digit = ev.altKey && !ev.metaKey && !ev.ctrlKey ? /^Digit([1-9])$/.exec(ev.code)?.[1] : null;
   if (digit && mode === 'live') {
     ev.preventDefault();
-    const lane = store.state.lanes.lanes[Number(digit) - 1];
-    if (lane) act.focus(lane.id);
+    if (store.state.lanes.lanes[Number(digit) - 1]) deck.go(Number(digit) - 1);
     return;
   }
   if (typing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+    ev.preventDefault();
+    deck.step(ev.key === 'ArrowLeft' ? -1 : 1);
+    return;
+  }
   if (ev.key === '/') {
     ev.preventDefault();
     $('say').querySelector('input').focus();
@@ -213,7 +274,7 @@ async function start() {
       store.load([]);
       return;
     }
-    feed = live(store, api, (word, detail) => {
+    feed = await live(store, api, (word, detail) => {
       hud.conn = { word, detail };
       if (word === 'refused') {
         // A restart opened a fresh page with the new key: this one closes itself (a window the browser will not let close keeps the banner).
@@ -222,17 +283,16 @@ async function start() {
         hud.banner('This tab has no current key: open Citadel from Spotlight, or run `uv run citadel up`.');
       }
       else if (word === 'down') {
-        down ??= Date.now();
-        if (Date.now() - down < RELOAD_MS) hud.banner('Loading a new build… the call carries on by itself.', false);
-        else hud.banner('The engine is not answering. Start it with `citadel`; this page reconnects by itself.');
+        hud.banner(...outage.down(Date.now(), detail));
       } else if (word === 'live') {
-        down = null;
+        outage.back();
         hud.banner(null);
         api.get('/api/state').then((s) => (hud.settings = s.settings), () => {});
-        // Opening Citadel is the call: the page starts one by itself, once, unless one is open or he muted.
+        // Opening Citadel is the call: the page opens its line by itself, once, unless a call is open. Muted, the
+        // line is the wake word's ear on this Mac, and nothing goes to Google.
         if (!called) {
           called = true;
-          if (!store.state.lanes.muted && !(store.state.call && store.state.call.end === null)) act.call();
+          if (!(store.state.call && store.state.call.end === null)) act.call();
         }
       }
     }, () => location.reload());
@@ -251,6 +311,15 @@ async function start() {
   }
 }
 
+// No card before the engine's state is in: a hand on the blank one's cards would be thrown away when the real
+// ones arrive (or worse, land as a focus nobody chose), and the ring would visibly turn from the wrong card.
+function paintDeck() {
+  if (!store.loaded) return;
+  const call = store.state.call;
+  deck.render(store.state, { callLane: call && call.end === null && !store.state.lanes.muted ? call.lane : null, wake: store.state.wake });
+}
+paintDeck();
+
 let before = performance.now();
 let painted = 0;
 function frame(at) {
@@ -258,9 +327,11 @@ function frame(at) {
   before = at;
   player?.tick(dt);
   scene?.draw(dt, signal.read(dt), now());
+  signal.hush = mode === 'live' && store.state.lanes.muted;
   if (at - painted > 250) {
     painted = at;
     hud.render(store.state, now(), signal, sound, player);
+    paintDeck();
   }
   requestAnimationFrame(frame);
 }
@@ -271,4 +342,4 @@ start().then(() => {
   requestAnimationFrame(frame);
 });
 if (mode === 'live' && key) report(window, (body) => api.request('POST', '/api/window', body).catch(() => {})); // the next start opens the window here
-window.citadel = { store, scene, player: () => player }; // for looking inside from the console
+window.citadel = { store, scene, deck, player: () => player }; // for looking inside from the console

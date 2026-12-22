@@ -17,6 +17,7 @@ from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
 
 from citadel import voice
 from citadel.journal import Journal
+from citadel.signature import HERE
 from citadel.tools import Result
 from citadel.voice import DOWN, UP, Reply, Tap, deed, finish, window_slid
 
@@ -238,22 +239,21 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
             self.held = {born["id"]: born}
 
     async def scene():
-        gate, told = asyncio.Event(), []
+        gate, held = asyncio.Event(), []
 
         class Chats:
-            async def send(self, chat, text):
+            async def way_back(self, machine):
+                return HERE
+
+            async def send(self, chat, text, way):
                 await gate.wait()
 
         journal = Journal(tmp_path)
         engine = SimpleNamespace(
-            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None, quota=None, memory=None
+            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, chats=Chats(), fleet=Fleet(), ledger=None, pointed=None, quota=None, memory=None, memories=None,
+            lanes=SimpleNamespace(wait=lambda lane, text: held.append((lane, text))),
         )
         call = Call(engine, "audio")
-
-        async def tell(text):
-            told.append(text)
-
-        call.tell = tell
         answered = []
 
         async def result_callback(text):
@@ -269,10 +269,10 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
         gate.set()
         for _ in range(5):
             await asyncio.sleep(0)
-        return told, answered, [e["chat"] for e in journal.read() if e["kind"] == "deed.start"]
+        return held, answered, [e["chat"] for e in journal.read() if e["kind"] == "deed.start"]
 
     assert asyncio.run(scene()) == (
-        ["The chat_send call his interruption cut off ran to its end: Sent to newborn."],
+        [("main", "The chat_send call his interruption cut off ran to its end: Sent to newborn.")],
         [],
         ["machine-one:newborn"],
     )
@@ -360,7 +360,7 @@ def test_the_vocabulary_is_cut_at_a_hundred_terms_and_off_when_the_env_says_zero
     assert _call(adapter_fake, many, Journal(tmp_path))._vocabulary() == []
 
 
-ALL = {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "note", "order", "memory", "news", "watch", "recall", "limit"}
+ALL = {"fleet", "chat_read", "chat_search", "chat_send", "chat_new", "chat_rename", "chat_status", "memory_write", "memory_open", "memory_forget", "order", "frontier", "news", "watch", "recall", "limit"}
 
 
 @pytest.mark.parametrize(
@@ -393,14 +393,17 @@ def test_a_deed_that_ends_after_he_left_its_lane_waits_in_that_lane(tmp_path, ad
         gate = asyncio.Event()
 
         class Chats:
-            async def send(self, chat, text):
+            async def way_back(self, machine):
+                return HERE
+
+            async def send(self, chat, text, way):
                 await gate.wait()
 
         held = []
         fleet = SimpleNamespace(rows=lambda: {born["id"]: born})
         lanes = SimpleNamespace(wait=lambda lane, text: held.append((lane, text)))
         engine = SimpleNamespace(
-            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path), chats=Chats(), fleet=fleet, ledger=None, pointed=None, quota=None, memory=None, lanes=lanes
+            adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path), chats=Chats(), fleet=fleet, ledger=None, pointed=None, quota=None, memory=None, memories=None, lanes=lanes
         )
         call = Call(engine, "audio")
         got = []

@@ -28,7 +28,7 @@ log = logging.getLogger("citadel.fleet")
 
 SNAPSHOT_EVERY = 600
 HEAD = 600
-WATCHED = ("state", "dir", "last_prompt")
+WATCHED = ("state", "dir", "project", "last_prompt")
 DB_POLL = 0.2
 RESTED = ("idle", "waiting")
 AT_WORK = ("working", "blocked", "quiet")
@@ -140,7 +140,7 @@ class Fleet:
             owned = chat["id"] in self._watch or self._said.get(chat["id"], begun) > begun  # a listing begun before the watcher spoke is older
             state = before if owned or (before, chat["state"]) == ("quiet", "working") else chat["state"]  # only the watcher tells quiet from working
             now_row = {**chat, "state": state}
-            changed = [field for field in WATCHED if (before if field == "state" else row[field]) != now_row[field]]
+            changed = [field for field in WATCHED if (before if field == "state" else row.get(field)) != now_row.get(field)]
             # An answer quicker than the rest between listings never shows as working: a new prompt on an idle chat
             # that is still idle one listing later has been answered.
             prompted = self._prompted.pop(chat["id"], None)
@@ -152,7 +152,7 @@ class Fleet:
             if not changed:
                 continue
             since = row["since"]
-            row.update({field: now_row[field] for field in changed})
+            row.update({field: now_row.get(field) for field in changed})
             if "state" in changed:
                 self._heard[chat["id"]] = state
                 row["since"] = now

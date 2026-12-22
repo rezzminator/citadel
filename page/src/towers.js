@@ -6,7 +6,7 @@
 //
 // What a tower says: height = the chat's transcript size (hatched when the size cannot be read);
 // lit windows and a teal beacon = working; an amber pulsing beacon = waits on the owner;
-// a pale steady beacon = idle; a grey stub on the outer wall = dead, lost or killed.
+// a dim teal steady beacon = gone quiet at work; a pale steady beacon = idle; a grey stub on the outer wall = dead, lost or killed.
 // distance from the Keep = time since its last activity: working stands nearest, a week-old chat farthest;
 // RINGS are the marks on the ground that say so.
 
@@ -26,12 +26,13 @@ const GATE = (56 * Math.PI) / 180; // the open stretch facing the owner
 const CAP = 256;
 
 const WAITING = new Set(['waiting', 'blocked']);
-export const kindOf = (state) => (gone(state) ? 3 : state === 'working' ? 1 : WAITING.has(state) ? 2 : 0);
+export const kindOf = (state) => (gone(state) ? 3 : state === 'working' ? 1 : WAITING.has(state) ? 2 : state === 'quiet' ? 4 : 0);
 const COLORS = [
   [0.55, 0.68, 0.82], // idle
   [0.18, 0.95, 0.84], // working
   [1.0, 0.66, 0.22], // waiting
   [0.25, 0.29, 0.35], // gone
+  [0.36, 0.62, 0.66], // quiet
 ];
 
 // Between two marks the distance grows with the logarithm of the time, so minutes stay apart as days do.
@@ -144,7 +145,7 @@ uniform float uTime, uPx;
 varying vec3 vCol;
 void main() {
   float kind = aP.y;
-  float pulse = kind < 0.5 ? 0.62 : kind < 1.5 ? 0.8 + 0.2 * sin(uTime * 6.0 + aP.z * 6.28) : 0.55 + 0.45 * sin(uTime * 2.4 + aP.z);
+  float pulse = kind < 0.5 || kind > 3.5 ? 0.62 : kind < 1.5 ? 0.8 + 0.2 * sin(uTime * 6.0 + aP.z * 6.28) : 0.55 + 0.45 * sin(uTime * 2.4 + aP.z);
   vCol = aCol * pulse;
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
   gl_Position = projectionMatrix * mv;
@@ -362,14 +363,15 @@ export class Towers {
       const fade = it.stale * 0.75;
       const c = COLORS[it.kind].map((v, k) => v + (COLORS[3][k] - v) * fade);
       this.aCol.setXYZ(i, c[0], c[1], c[2]);
-      this.aA.setXYZW(i, it.h, [0.1, 0.5, 0.22, 0][it.kind] * (1 - fade), it.phase, it.kind);
+      this.aA.setXYZW(i, it.h, [0.1, 0.5, 0.22, 0, 0.16][it.kind] * (1 - fade), it.phase, it.kind);
       this.aB.setXYZW(i, it.row.work == null && it.kind !== 3 ? 1 : 0, it.pointed || hover === id ? 1 : 0, it.flash, 0);
       this.aRing.setXY(i, it.watched ? 1 : 0, it.pointed ? 1 : 0);
       this.bPos.setXYZ(i, it.pos.x, it.h + 0.28, it.pos.z);
       this.bCol.setXYZ(i, c[0], c[1], c[2]);
-      this.bP.setXYZ(i, it.kind === 3 ? 0 : [3, 7, 8][it.kind], it.kind, it.phase);
+      this.bP.setXYZ(i, it.kind === 3 ? 0 : [3, 7, 8, 0, 5][it.kind], it.kind, it.phase);
     });
     for (const attr of [this.mesh.instanceMatrix, this.rings.instanceMatrix, this.aCol, this.aA, this.aB, this.aRing, this.bPos, this.bCol, this.bP]) attr.needsUpdate = true;
+    this.mesh.boundingSphere = null; // the hit-test sphere: cached from a frame with no towers it would never be hit
     this.tags(view, clock, hover, time);
   }
 
@@ -440,6 +442,6 @@ export class Towers {
 
   rank(it, hovered) {
     if (it.pointed || hovered) return 0;
-    return [4, 2, 1, 9][it.kind] - (it.watched ? 1 : 0) - (it.unheard ? 1 : 0) + (it.stale ?? 0); // the freshest names first
+    return [4, 2, 1, 9, 3][it.kind] - (it.watched ? 1 : 0) - (it.unheard ? 1 : 0) + (it.stale ?? 0); // the freshest names first
   }
 }

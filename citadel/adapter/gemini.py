@@ -161,11 +161,11 @@ class Live(GeminiLiveLLMService):
             self._on_state("lost", said)
             await self.push_error(error_msg=said, exception=error, force_treat_as_permanent=True)
             return False
-        # Two refusals of the handle, which pipecat would send again until the third ends the call: "not found or
-        # expired", and "already connected", since Google keeps a session it dropped (1006) bound a few seconds. The
+        # Two refusals of the handle, which pipecat would send again until the third ends the call: "not found" (one
+        # it never issued gets no more; an old one "not found or expired"), and "already connected", since Google keeps a session it dropped (1006) bound a few seconds. The
         # call then starts a fresh session from its conversation.
         held = "already connected to an existing client" in said
-        if self._session_resumption_handle and (held or "session not found or expired" in said):
+        if self._session_resumption_handle and (held or "session not found" in said):
             self._session_resumption_handle = None
             self._on_state("reconnecting", said)
             if held:
@@ -231,7 +231,8 @@ class Gemini(Adapter):
         service._sent_system_instruction = instruction  # pipecat private: the reconnect below sends it
         service._session_resumption_handle = handle  # pipecat private: with one the server restores the conversation, without one the context seeds it
         await service._reconnect()  # pipecat private
-        await service._process_completed_function_calls(send_new_results=False)  # pipecat private: the disconnect forgot which tool calls were answered
+        if service._context:  # pipecat private: none has reached a session switched right after it opened, which has no tool call to forget
+            await service._process_completed_function_calls(send_new_results=False)  # pipecat private: the disconnect forgot which tool calls were answered
 
     async def inform(self, service: Any, text: str) -> bool:
         if not service.seeded.is_set() or not service._session:  # pipecat private

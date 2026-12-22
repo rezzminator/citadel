@@ -14,7 +14,7 @@ import json
 import re
 from typing import Any
 
-from citadel import key, memory
+from citadel import key, memory, remember
 from citadel.ledger import TOLD, history_on
 from citadel.voice import env_int
 
@@ -126,7 +126,7 @@ def transcript(journal: Any, lane: str, since: int, known: dict[str, str] | None
     return [line for line in lines if line]
 
 
-def _newest(lines: list[str], cap: int) -> list[str]:
+def newest(lines: list[str], cap: int) -> list[str]:
     """The newest lines whose joined text fits `cap`."""
     kept, size = [], 0
     for line in reversed(lines):
@@ -137,16 +137,16 @@ def _newest(lines: list[str], cap: int) -> list[str]:
     return kept[::-1]
 
 
-def _known(engine: Any, lane: str) -> dict[str, str]:
+def lane_known(engine: Any, lane: str) -> dict[str, str]:
     return {engine.call.id: lane} if engine.call else {}
 
 
 def wake(engine: Any, lane: str = "main", closing: bool = False, turns: list[str] | None = None) -> str:
-    """The text a session starts from: standing orders, the lane's frontier, the fleet and, with `closing`,
+    """The text a session starts from: standing orders, the memories' lines, the lane's frontier, the fleet and, with `closing`,
     the last turns (`turns`, else the ledger's)."""
     rows = list(engine.fleet.rows().values())
     return TOLD + engine.ledger.wake(
-        rows, env_int("CITADEL_WAKE_CHARS", 24000), history=history_on(), closing=closing, frontier=engine.memory.lines(lane), turns=turns
+        rows, env_int("CITADEL_WAKE_CHARS", 24000), history=history_on(), closing=closing, frontier=[*engine.memories.index(), *engine.memory.lines(lane)], turns=turns
     )
 
 
@@ -154,11 +154,12 @@ async def run(engine: Any, lane: str = "main") -> str:
     """Updates `lane`'s frontier from its conversation since the last compaction, journals `memory.compact`
     and returns the new wake text, which ends with the lane's last turns verbatim. Raises CompactionFailed."""
     store = engine.memory
+    memories = remember.start(engine, lane)  # beside this call, and past it when this one fails
     frontier = store.view(lane)
     seq = engine.journal.last_seq
-    lines = transcript(engine.journal, lane, frontier["compacted_seq"], _known(engine, lane))
+    lines = transcript(engine.journal, lane, frontier["compacted_seq"], lane_known(engine, lane))
     window = engine.call.window if engine.call else None
-    sent = "\n".join(_newest(lines, TRANSCRIPT_CAP))
+    sent = "\n".join(newest(lines, TRANSCRIPT_CAP))
     user = (
         f"Current frontier (JSON):\n{json.dumps({s: frontier[s] for s in (*memory.SECTIONS, 'next')}, ensure_ascii=False)}\n\n"
         f"Transcript since it was last updated:\n" + sent
@@ -173,5 +174,6 @@ async def run(engine: Any, lane: str = "main") -> str:
     engine.journal.append(
         "memory.compact", lane=lane, call=engine.call.id if engine.call else None, window=window, chars=store.chars(lane), **counts
     )
+    await remember.settle(memories)
     spoken = [line for line in lines if line.startswith(("He:", "You:"))]
-    return wake(engine, lane, closing=True, turns=_newest(spoken, TURNS_CAP) if spoken else None)
+    return wake(engine, lane, closing=True, turns=newest(spoken, TURNS_CAP) if spoken else None)

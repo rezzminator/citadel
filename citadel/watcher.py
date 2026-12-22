@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from contextlib import aclosing
 from typing import Any
@@ -15,8 +14,8 @@ from typing import Any
 from loguru import logger
 
 from citadel.chats import ChatError, parse_watch
+from citadel.state import quiet_seconds
 
-QUIET_SECONDS = 900  # a chat working this long without a word has gone quiet
 REST, REST_MAX = 1.0, 300.0
 STEADY = 600  # a watcher that lived this long starts the waits over
 HANG = 60  # seconds the listing may contradict the watcher; pfm samples every 10
@@ -26,7 +25,7 @@ LOOK = 2.0
 class Watcher:
     def __init__(self, chats: Any, fleet: Any, journal: Any):
         self.chats, self.fleet, self.journal = chats, fleet, journal
-        self.quiet = int(os.environ.get("CITADEL_QUIET_SECONDS") or QUIET_SECONDS)
+        self.quiet = quiet_seconds()
         self._known: set[tuple[str, str | None, str]] = set()  # disagreements a fresh watcher repeated: pfm's own two views, no hang
 
     async def run(self) -> None:

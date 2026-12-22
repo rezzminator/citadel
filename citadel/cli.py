@@ -1,4 +1,4 @@
-"""The `citadel` command: up, serve, app, launch, ask, say, tell, hangup, status, stop, log, check.
+"""The `citadel` command: up, serve, install, uninstall, app, launch, ask, say, tell, hangup, status, stop, restart, dev, log, check, mcp.
 
 Every verb but serve, up and check talks to the running engine over HTTP with the page token
 from engine.json; `citadel` alone is `citadel up`.
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import http.client
 import json
 import os
 import shutil
@@ -22,32 +23,20 @@ from pathlib import Path
 from typing import Any
 
 from citadel import adapter as adapters
-from citadel import app, key, window
+from citadel import app, key, keeper, launchd, told, window
+from citadel.keeper import Failed, engine_found
 from citadel.quota import words
-from citadel.server import PAGE, carry_on_mark, engine_file, log_file, serve, settings_load, state_dir
+from citadel.state import CARRY_ON, carry_on_mark, engine_file, log_file, settings_load, state_dir
 
+REPO = Path(__file__).parents[1]
 START_SECONDS = 30
 STOP_SECONDS = 15
-
-
-class Failed(Exception):
-    """A verb could not do its job; the message says why in words the owner can act on."""
-
-
-def engine_found(state: Path) -> dict[str, Any] | None:
-    """engine.json of a live engine, else None."""
-    try:
-        found = json.loads(engine_file(state).read_text(encoding="utf-8"))
-        os.kill(found["pid"], 0)
-    except (OSError, ValueError, KeyError):
-        return None
-    return found
 
 
 def request(state: Path, method: str, path: str, payload: dict | None = None, timeout: float = 30) -> Any:
     found = engine_found(state)
     if not found:
-        raise Failed("no engine is running: start one with `citadel up`")
+        raise Failed(keeper.why_down(state))
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
         f"http://127.0.0.1:{found['port']}{path}",
@@ -62,24 +51,24 @@ def request(state: Path, method: str, path: str, payload: dict | None = None, ti
         detail = error.read().decode(errors="replace")
         with_detail = json.loads(detail).get("detail", detail) if detail.startswith("{") else detail
         raise Failed(f"the engine answered {error.code}: {with_detail}") from None
-    except (urllib.error.URLError, TimeoutError) as error:
+    except (OSError, http.client.HTTPException) as error:  # gone, or ended halfway through its answer
         raise Failed(f"the engine did not answer: {getattr(error, 'reason', error)}") from None
 
 
 PAGE_SECONDS = 8  # for the open page to find a restarted engine; it retries every 2 s at the slowest
 
 
-def page_build() -> None:
-    """bun install and bun run build in page/ when page/dist is missing or older than page/src."""
-    if not (PAGE / "package.json").exists():
+def page_build(page: Path) -> None:
+    """bun install and bun run build in `page` when its dist is missing or older than its src."""
+    if not (page / "package.json").exists():
         return
-    src = [p.stat().st_mtime for p in (PAGE / "src").rglob("*") if p.is_file()]
-    dist = [p.stat().st_mtime for p in (PAGE / "dist").rglob("*") if p.is_file()]
+    src = [p.stat().st_mtime for p in (page / "src").rglob("*") if p.is_file()]
+    dist = [p.stat().st_mtime for p in (page / "dist").rglob("*") if p.is_file()]
     if dist and (not src or max(dist) >= max(src)):
         return
     for step in (["bun", "install"], ["bun", "run", "build"]):
-        if subprocess.run(step, cwd=PAGE).returncode != 0:
-            raise Failed(f"the page did not build: `{' '.join(step)}` failed in {PAGE}")
+        if subprocess.run(step, cwd=page).returncode != 0:
+            raise Failed(f"the page did not build: `{' '.join(step)}` failed in {page}")
 
 
 def page_open(url: str, place: dict[str, Any] | None = None) -> None:
@@ -137,40 +126,66 @@ def page_back(state: Path) -> bool:
     return False
 
 
-def up(state: Path, again: bool = False) -> None:
-    """The engine, started when none runs, and a page on it. `again` (a restart): the open page stays and reloads."""
+def page_fresh(state: Path) -> None:
+    """Closes the open page windows, their place saved first: the window's real place is more exact than the page's last report."""
+    if live := window.live_read():
+        window.save(state, live)
+    page_close()
+
+
+def repo_served(state: Path) -> Path:
+    """The checkout the engine runs from: the keeper's, else this one."""
+    keeping = keeper.kept(state)
+    return Path(keeping["repo"]) if keeping else REPO
+
+
+def ready(state: Path) -> None:
+    """What a start needs, seen to while the old engine still runs."""
+    if not keeper.kept(state):  # the keeper's engine finds its key in the keeper's environment, not in this one
+        key.load(state, adapters.load(settings_load(state)["adapter"]))
+    page_build(repo_served(state) / "page")
+
+
+def up(state: Path, again: bool = False, window_too: bool = True) -> None:
+    """The engine, started when none runs (by the keeper when there is one), and a page on it. `again` (a restart): the
+    open page stays and reloads; without `window_too` no window opens when no page came back."""
     found = engine_found(state)
-    if not found:
-        key.load(state, adapters.load(settings_load(state)["adapter"]))  # a missing key is said here, not in a background log
-        page_build()
-        if live := window.live_read():  # the window's real place, before it closes: more exact than the page's last report
-            window.save(state, live)
+    if found:
+        keeper.wish_write(state, "up")
+    else:
+        ready(state)
         if not again:
-            page_close()  # a new engine: every open page holds the old key
-        child = subprocess.Popen(
-            [sys.executable, "-m", "citadel.cli", "serve"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+            page_fresh(state)
+        keeping, child, asked = keeper.kept(state), None, time.time()
+        keeper.wish_write(state, "up")
+        if not keeping:
+            child = subprocess.Popen(
+                [sys.executable, "-m", "citadel.cli", "serve"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
         deadline = time.monotonic() + START_SECONDS
         while True:
-            if child.poll() is not None:
-                raise Failed(f"the engine stopped while starting; see {log_file()}")
             found = engine_found(state)
-            if found and found["pid"] == child.pid:
+            if found:
                 try:
                     request(state, "GET", "/api/state", timeout=2)
                     break
                 except Failed:
                     pass
+            elif child and child.poll() is not None:
+                raise Failed(f"the engine stopped while starting; see {log_file()}")
+            fault = (keeper.kept(state) or {}).get("fault")
+            if fault and fault["at"] > asked:
+                raise Failed(f"{fault['text']} It keeps trying.")
             if time.monotonic() > deadline:
                 raise Failed(f"the engine did not answer within {START_SECONDS} seconds; see {log_file()}")
             time.sleep(0.3)
-    if not (again and page_back(state)):
+    if window_too and not (again and page_back(state)):
         if again:
-            page_close()
+            page_fresh(state)
         page_open(f"http://127.0.0.1:{found['port']}/#k={found['key']}", page_place(state))
     print(f"Citadel is up: pid {found['pid']}, port {found['port']}")
 
@@ -202,7 +217,7 @@ def launch(state: Path, repo: Path) -> None:
     changed = app.changed_files(repo, found["commit"], now) if found and found.get("commit") and now else ["uv.lock", "page/src/"]
     for step in app.launch_steps(changed, shutil.which("uv") or "uv", shutil.which("bun") or "bun"):
         print(f"{stamp} build: {' '.join(step)}")
-        if subprocess.run(step, cwd=repo if step[0] != "bun" else PAGE).returncode != 0:
+        if subprocess.run(step, cwd=repo / "page" if Path(step[0]).name == "bun" else repo).returncode != 0:
             raise Failed(f"`{' '.join(step)}` failed; see {state / 'app.log'}")
     print(f"{stamp} {'restart' if found else 'start'} on {(now or '?')[:9]}")
     (restart if found else up)(state)
@@ -216,44 +231,77 @@ def install_app(directory: Path | None) -> None:
     print(f"installed {bundle}; its launcher runs the develop build of {app.main_checkout(Path(__file__).parent)}")
 
 
-def restart(state: Path) -> None:
+def restart(state: Path, window_too: bool = True) -> None:
     """The engine stopped and started on the code on disk: its first call carries on the last call's conversation,
     and the open page, whose key the new engine keeps, reloads where it is."""
+    ready(state)
     found = engine_found(state)
-    stop(state)
-    carry_on_mark(state, found["key"] if found else "")
-    up(state, again=True)
+    if found or not (engine_file(state).exists() or (state / CARRY_ON).exists()):  # one that died left its own key
+        carry_on_mark(state, found["key"] if found else "")
+    if found:
+        end(state, found["pid"])
+    up(state, again=True, window_too=window_too)
+
+
+def end(state: Path, pid: int) -> None:
+    """The engine gone: asked first, killed when it does not go within STOP_SECONDS."""
+    for sign, seconds in ((signal.SIGTERM, STOP_SECONDS), (signal.SIGKILL, 5)):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, sign)
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            with contextlib.suppress(ChildProcessError):  # not this process's child
+                os.waitpid(pid, os.WNOHANG)
+            if (engine_found(state) or {}).get("pid") != pid:
+                print(f"stopped the engine (pid {pid})")
+                return
+            time.sleep(0.1)
+    raise Failed(f"the engine (pid {pid}) did not stop, not even when killed")
 
 
 def stop(state: Path) -> None:
+    """The engine stopped, and kept stopped until `up`, the app or a restart."""
+    keeper.wish_write(state, "stopped")
     found = engine_found(state)
-    if not found:
-        print("no engine is running")
-        return
-    pid = found["pid"]
-    args = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True).stdout
-    if "citadel" not in args:
-        raise Failed(f"engine.json names pid {pid}, which is not a Citadel engine; remove {engine_file(state)} by hand")
-    os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + STOP_SECONDS
-    while time.monotonic() < deadline:
-        with contextlib.suppress(ChildProcessError):  # not this process's child
-            os.waitpid(pid, os.WNOHANG)  # `citadel dev` started it: an ended child still answers kill(0) until it is reaped
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            break
-        time.sleep(0.2)
+    if found:
+        end(state, found["pid"])
     else:
-        raise Failed(f"the engine (pid {pid}) did not stop within {STOP_SECONDS} seconds")
+        print("no engine is running")
     engine_file(state).unlink(missing_ok=True)
-    print(f"stopped the engine (pid {pid})")
+    (state / CARRY_ON).unlink(missing_ok=True)  # the next call starts afresh
+
+
+def install(state: Path) -> None:
+    """macOS keeps the engine and the hot reload of this checkout running; one installed from another checkout moves here."""
+    adapter = adapters.load(settings_load(state)["adapter"])
+    given = os.environ.pop(adapter.key_env, None) if adapter.key_env else None
+    try:
+        key.load(state, adapter)
+    except key.KeyMissing as error:
+        raise Failed(f"{error}" + (f". {adapter.key_env} is set in this shell only: macOS starts the engine without it" if given else "")) from None
+    page_build(REPO / "page")
+    launchd.install(REPO, state)
+    deadline = time.monotonic() + START_SECONDS
+    while (keeper.kept(state) or {}).get("repo") != str(REPO):
+        if time.monotonic() > deadline:
+            raise Failed(f"macOS did not start the keeper within {START_SECONDS} seconds; see {state / 'keeper.log'}")
+        time.sleep(0.2)
+    restart(state)  # one that ran before may run another checkout's code
+    print(f"macOS keeps Citadel running from {REPO} ({launchd.label()}); `citadel uninstall` ends that")
+
+
+def uninstall(state: Path) -> None:
+    was = launchd.uninstall(state)
+    left = engine_found(state)
+    print(("macOS no longer keeps Citadel running" if was else "macOS was not keeping Citadel running") + (f"; the engine (pid {left['pid']}) runs on until `citadel stop`" if left else ""))
 
 
 def status(state: Path) -> None:
     found = request(state, "GET", "/api/state")
     engine, call, fleet = found["engine"], found["call"], found["fleet"]
     print(f"engine  pid {engine['pid']}, port {engine['port']}, version {engine['version']}")
+    keeping = keeper.kept(state)
+    print(f"kept    by macOS, from {keeping['repo']}" if keeping else "kept    no: once it ends it stays down; `citadel install` changes that")
     print(f"call    {call['call']} ({call['mode']}, {call['adapter']}, {call['model']}, {call['voice']}{', told to be silent' if call.get('quiet') else ''})" if call else "call    none open")
     states: dict[str, int] = {}
     for row in fleet["rows"]:
@@ -265,6 +313,39 @@ def status(state: Path) -> None:
         print(f"        {failure['machine']} could not be listed: {failure['error']}")
     for n, line in enumerate(words(found["quota"], time.time()).splitlines()):
         print(("limit   " if n == 0 else "        ") + line)
+
+
+def tell(state: Path, text: str, sender: str | None, session: str | None = None) -> dict[str, Any]:
+    """The one door every chat's message to the owner passes: written down, then handed to the engine when one runs.
+    Raises told.Refused when nothing was kept."""
+    message = told.Told(state).keep(text, sender or whoami(), session)
+    return _tell_state(state, message, lambda: request(state, "POST", "/api/tell", {"id": message}, timeout=10))
+
+
+def tell_status(state: Path, message: str) -> dict[str, Any]:
+    if told.Told(state).get(message) is None:
+        raise told.Refused(f"no message {message} is on record")
+    return _tell_state(state, message, lambda: request(state, "GET", f"/api/tell/{message}", timeout=10))
+
+
+def _tell_state(state: Path, message: str, ask: Any) -> dict[str, Any]:
+    running = engine_found(state) is not None
+    try:
+        return ask()
+    except Failed:  # on disk it is safe: the next engine, or this one's next look, says it
+        kept = told.Told(state).get(message)
+        if kept and kept["state"] == "spoken":
+            return told.answer(message, "spoken", kept["why"])
+        return told.answer(message, "waiting", "Citadel does not answer right now" if running else "Citadel is restarting" if (state / CARRY_ON).exists() else "Citadel is not running")
+
+
+def whoami() -> str:
+    """The name of the chat this command runs in, as pfm derives it; "shell" outside any chat."""
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        done = subprocess.run([os.environ.get("CITADEL_PFM", "pfm"), "whoami", "--label"], capture_output=True, text=True, timeout=10)
+        if done.returncode == 0 and done.stdout.strip():
+            return done.stdout.strip()
+    return "shell"
 
 
 def line_of(event: dict[str, Any]) -> str:
@@ -292,7 +373,7 @@ def follow(state: Path, back: int = 20) -> None:
 
     found = engine_found(state)
     if not found:
-        raise Failed("no engine is running: start one with `citadel up`")
+        raise Failed(keeper.why_down(state))
     since = max(0, request(state, "GET", "/api/state")["seq"] - back)
     with connect(f"ws://127.0.0.1:{found['port']}/api/events?since={since}&k={found['key']}") as socket:
         for message in socket:
@@ -343,25 +424,34 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="citadel", description="A voice command center for a fleet of coding-agent chats.")
     verbs = parser.add_subparsers(dest="verb")
     verbs.add_parser("up", help="start the engine in the background and open the page")
-    verbs.add_parser("serve", help="the engine in the foreground")
+    serve_verb = verbs.add_parser("serve", help="the engine in the foreground")
+    verbs.add_parser("install", help="macOS keeps the engine and the hot reload of this checkout running, from login on; run it in another checkout to move there")
+    verbs.add_parser("uninstall", help="undo install; the engine runs on until it is stopped")
     app_verb = verbs.add_parser("app", help="install Citadel.app (Spotlight finds it); its launcher runs the latest develop build")
     app_verb.add_argument("--dir", type=Path, help="where to install it, default ~/Applications")
     verbs.add_parser("launch", help="what the Citadel.app launcher runs: raise the window, or build what changed and restart")
     for name, what in (("ask", "type a line and print what the voice answered"), ("say", "type a line into the call")):
         verbs.add_parser(name, help=what).add_argument("text", nargs="+")
-    tell_verb = verbs.add_parser("tell", help="have the voice tell the owner something")
-    tell_verb.add_argument("text", nargs="+")
-    tell_verb.add_argument("--from", dest="sender", default="shell")
+    tell_verb = verbs.add_parser("tell", help="have the voice tell the owner something; it waits on disk until said")
+    tell_verb.add_argument("text", nargs="*", help="what to say; - reads it from stdin")
+    tell_verb.add_argument("--from", dest="sender", help="who speaks, default the chat this runs in")
+    tell_verb.add_argument("--session", help="the speaking chat's session id")
+    tell_verb.add_argument("--json", action="store_true", help='print {"id", "state", "why"}')
+    tell_verb.add_argument("--status", metavar="ID", help="where a message sent before stands")
+    verbs.add_parser("mcp", help="serve tell_owner over MCP on stdin and stdout, for a chat's engine")
     for name, what in (
-        ("hangup", "close the open call"),
+        ("hangup", "mute: end the current call and keep it ended"),
         ("status", "engine, call and fleet counts"),
-        ("stop", "stop the engine"),
+        ("stop", "stop the engine; it stays stopped until up, the app or a restart"),
         ("restart", "stop and start again on the code on disk: the open page reloads in place and the new call carries on the last one"),
         ("dev", "hot reload: each change on disk that passes the tests goes live by a restart, once nobody has spoken for a while"),
         ("log", "follow the journal"),
         ("check", "the tools, the key, the chat layer and one session of the voice model"),
     ):
-        verbs.add_parser(name, help=what)
+        added = verbs.add_parser(name, help=what)
+        if name == "dev":
+            added.add_argument("--kept", type=int, metavar="KEEPER", help=argparse.SUPPRESS)
+    serve_verb.add_argument("--kept", type=int, metavar="KEEPER", help=argparse.SUPPRESS)  # the pid of the keeper that starts it
     args = parser.parse_args(argv)
     state = state_dir()
     verb = args.verb or "up"
@@ -371,12 +461,26 @@ def main(argv: list[str] | None = None) -> int:
         elif verb == "app":
             install_app(args.dir)
         elif verb == "launch":
-            launch(state, Path(__file__).parents[1])
+            launch(state, repo_served(state))
         elif verb == "serve":
             running = engine_found(state)
             if running:  # a second engine would take over engine.json, fail to bind, then remove it
                 raise Failed(f"an engine already runs (pid {running['pid']}, port {running['port']}); stop it first")
-            serve()
+            if not args.kept and keeper.kept(state):
+                raise Failed("macOS keeps the engine here: use `citadel up`, or `citadel uninstall` first")
+            # the voice library, a second to import: only the engine loads it. Outside the try: broken code must leave its traceback for the keeper
+            from citadel.server import serve
+
+            try:
+                serve()
+            except key.KeyMissing:
+                raise
+            except Exception as error:  # the keeper reads this line; the traceback is in engine.log
+                raise Failed(key.redact(str(error) or type(error).__name__)) from None
+        elif verb == "install":
+            install(state)
+        elif verb == "uninstall":
+            uninstall(state)
         elif verb == "ask":
             found = request(state, "POST", "/api/ask", {"text": " ".join(args.text)}, timeout=200)
             print(found["spoken"])
@@ -386,7 +490,16 @@ def main(argv: list[str] | None = None) -> int:
         elif verb == "say":
             print(request(state, "POST", "/api/say", {"text": " ".join(args.text)})["call"])
         elif verb == "tell":
-            request(state, "POST", "/api/tell", {"sender": args.sender, "text": " ".join(args.text)})
+            try:
+                found = tell_status(state, args.status) if args.status else tell(state, sys.stdin.read() if args.text == ["-"] else " ".join(args.text), args.sender, args.session)
+            except told.Refused as error:
+                found = told.answer(None, "refused", str(error))
+            print(json.dumps(found, ensure_ascii=False) if args.json else told.sentence(found))
+            return int(found["state"] == "refused")
+        elif verb == "mcp":
+            from citadel import mcp
+
+            mcp.serve()
         elif verb == "hangup":
             closed = request(state, "POST", "/api/hangup")["call"]
             print(f"hung up {closed}" if closed else "no call was open")
@@ -399,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
         elif verb == "dev":
             from citadel import dev
 
-            dev.watch(state, restart)
+            dev.watch(state, lambda state: restart(state, window_too=False), kept=args.kept)
         elif verb == "log":
             follow(state)
         elif verb == "check":
