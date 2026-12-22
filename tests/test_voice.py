@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 import pytest
 from pipecat.frames.frames import (
@@ -459,3 +460,40 @@ def test_the_compaction_line_defaults_to_seventy_percent_of_the_context(adapter_
     below = call._compact_due()
     call.windows.append(2800)
     assert (below, call._compact_due()) == (False, True)
+
+
+@pytest.mark.parametrize(("since_last", "waits"), [pytest.param(3600.0, False, id="at once"), pytest.param(10.0, True, id="one a minute")])
+def test_a_cut_is_journaled_and_the_session_starts_afresh_without_it(tmp_path, adapter_fake, monkeypatch, since_last, waits):
+    from types import SimpleNamespace
+
+    from citadel import compaction
+    from citadel.voice import Call
+
+    journal = Journal(tmp_path)
+    seeded = []
+    memory = SimpleNamespace(view=lambda lane: {"reset_seq": 0})
+    ledger = SimpleNamespace(state={"orders": []})
+    engine = SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal, memory=memory, ledger=ledger, call=None)
+    monkeypatch.setattr(compaction, "wake", lambda engine, lane, closing, turns: "\n".join(turns))
+    adapter_fake.resumes.clear()
+
+    async def scene():
+        call = Call(engine, "audio")
+        call.llm = adapter_fake.service(key="k", model="fake-1", voice="Alto", instruction="", tools=None, trigger=None, vocabulary=[], on_state=None, on_expired=None)
+        call.messages = SimpleNamespace(set_messages=seeded.append)
+        call._map_held = lambda wake: None
+        call._reseeded = time.monotonic() - since_last
+        journal.append("call.start", call=call.id, mode="audio", adapter="fake", model="fake-1", voice="Alto", context=1, trigger=1, lane="main")
+        journal.append("user.words", call=call.id, turn=1, text="Tell me more.", add="", final=True)
+        journal.append("voice.words", call=call.id, turn=2, text="I will. update.", add=" update.")
+        call._babbled("নদী " * 100, 4.1)
+        await asyncio.sleep(0.05)
+        for task in list(call._tasks):
+            task.cancel()
+
+    asyncio.run(scene())
+    assert [(e["where"], e["text"]) for e in journal.read(since=0) if e["kind"] == "error"] == [
+        ("words", "cut 400 characters the audio could not have said (4.1 s of it), beginning: " + ("নদী " * 100)[:40])
+    ]
+    assert seeded == ([] if waits else [[{"role": "user", "content": "He: Tell me more.\nYou: I will. update."}]])
+    assert len(adapter_fake.resumes) == (0 if waits else 1)

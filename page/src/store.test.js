@@ -316,3 +316,21 @@ test('memories are folded by name, seeded from the engine, follow a renamed chat
     ['remembered', 'forgot: Demo day'],
   ]);
 });
+
+test('the lag after him runs from when he stopped, and speech nobody asked for shows none', () => {
+  const state = blank();
+  let seq = 0;
+  const say = (kind, t, more = {}) => fold(state, { kind, seq: ++seq, t, call: 'c', ...more });
+  const lags = () => state.lines.filter((l) => l.kind === 'voice').map((l) => l.lag);
+  say('user.speaking', 100, { on: false });
+  // Google sends his words together with the answer
+  say('user.words', 100.4, { turn: 1, text: 'Tell me more.', add: '', final: true });
+  say('voice.words', 100.5, { turn: 2, text: 'Gladly.' });
+  say('voice.words', 120, { turn: 3, text: 'A chat finished.' });
+  say('user.speaking', 130, { on: false });
+  say('news', 131, { text: 'n', aloud: true });
+  say('voice.words', 132, { turn: 4, text: 'News.' });
+  say('user.typed', 140, { turn: 5, text: 'and?' });
+  say('voice.words', 141, { turn: 6, text: 'Yes.' });
+  expect(lags()).toEqual([0.5, null, null, 1]);
+});

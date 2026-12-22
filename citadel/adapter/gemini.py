@@ -18,10 +18,12 @@ from typing import Any
 
 from google.genai.types import AudioTranscriptionConfig, EndSensitivity, StartSensitivity
 from loguru import logger
+from pipecat.frames.frames import TTSAudioRawFrame, TTSStartedFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.async_tool_llm_extension import AsyncToolLLMExtension
 from pipecat.services.google.gemini_live.llm import ContextWindowCompressionParams, GeminiLiveLLMService, GeminiVADParams
 
-from citadel import key
+from citadel import babble, key
 from citadel.adapter import Adapter, Limit, Model, Refusal, Voice
 
 SOURCE = "Google's rate-limit page, read 2026-12-21"
@@ -125,6 +127,23 @@ class Live(GeminiLiveLLMService):
         self._on_state, self._on_expired, self._refusal = on_state, on_expired, refusal
         self.resting = False  # no session is wanted: nothing connects until Gemini.resume
         self.seeded = asyncio.Event()
+        self.on_babble: Callable[[str, float], None] = lambda cut, seconds: None
+        self._scripts: set[str] = set()
+        self._spoken = babble.Turn(self._scripts)
+
+    async def push_frame(self, frame: Any, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
+        if isinstance(frame, TTSStartedFrame):
+            self._spoken = babble.Turn(self._scripts)
+        elif isinstance(frame, TTSAudioRawFrame):
+            self._spoken.seconds += len(frame.audio) / 2 / frame.sample_rate
+        await super().push_frame(frame, direction)
+
+    async def _push_output_transcription_text_frames(self, text: str):  # pipecat private: the one way the voice's words leave the service
+        kept, cut = self._spoken.words(text)
+        if cut:
+            self.on_babble(cut, self._spoken.seconds)
+        if kept:
+            await super()._push_output_transcription_text_frames(kept)
 
     async def _connect(self, session_resumption_handle: str | None = None):  # pipecat private
         if self.resting:

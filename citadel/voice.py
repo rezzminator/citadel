@@ -86,6 +86,7 @@ SEED_WAIT = 30  # seconds a new session has to take input
 ANSWER_SECONDS = 8.0  # seconds after his last word before a voice that began nothing is asked again
 MAP_AGAIN = "The fleet changed. Take this in silently; it replaces every earlier map.\n"
 STOP, MUTE = "stop_talking", "mute"
+BABBLE_SECONDS = 60  # the least time between two sessions started afresh for cut words
 SPOKEN = (TTSStartedFrame, TTSAudioRawFrame, TTSTextFrame, TTSStoppedFrame)
 
 
@@ -350,6 +351,8 @@ class Call:
 
     def __init__(self, engine: Any, mode: str, lane: str = "main"):
         self.engine, self.mode, self.lane = engine, mode, lane
+        self._babble: str | None = None  # the lane whose session holds cut words and is due afresh
+        self._reseeded = float("-inf")
         self.id = _call_id()
         self.windows: deque[int] = deque(maxlen=COMPACT_RUNS)
         self._compacting = False
@@ -573,6 +576,7 @@ class Call:
             on_expired=self._expired,
             handle=handle,
         )
+        self.llm.on_babble = self._babbled
         if self.asleep:
             await self.adapter.rest(self.llm)
         self._handlers()
@@ -754,6 +758,32 @@ class Call:
         await self.adapter.resume(self.llm, instruction(self.engine.ledger.state["orders"]), None)
         self.engine.journal.append("memory.anchor", call=self.id, reason="fresh", chars=len(wake), window=self.window)
 
+    def _babbled(self, cut: str, seconds: float) -> None:
+        """Transcript text the audio could not have said, already dropped before the pipeline: journaled, and the
+        session, which still holds it, is started afresh."""
+        self.engine.journal.append("error", where="words", text=f"cut {len(cut)} characters the audio could not have said ({seconds:.1f} s of it), beginning: {cut[:40]}")
+        pending, self._babble = self._babble, self.lane
+        if pending is None:
+            self._spawn(self._refresh())
+
+    async def _refresh(self) -> None:
+        """A new session from a conversation without the babble, at a quiet moment, at most one a BABBLE_SECONDS."""
+        from citadel import compaction
+
+        while True:
+            await asyncio.sleep(max(0.0, self._reseeded + BABBLE_SECONDS - time.monotonic()))
+            await self._quiet()
+            if time.monotonic() >= self._reseeded + BABBLE_SECONDS:
+                break
+        lane, self._babble = self._babble, None
+        if self.closed or self.asleep or self.lane != lane:
+            return  # `_keep` left the lane no handle: its next session starts from the wake anyway
+        self._reseeded = time.monotonic()
+        since = self.engine.memory.view(lane)["reset_seq"]
+        lines = compaction.transcript(self.engine.journal, lane, since, {self.id: lane})
+        spoken = [line for line in lines if line.startswith(("He:", "You:"))]
+        await self._reseed(compaction.wake(self.engine, lane, closing=True, turns=compaction.newest(spoken, compaction.TURNS_CAP)))
+
     async def move(self, lane: str) -> None:
         """Takes the call to another lane behind the same pipeline: the leaving lane keeps its resumption handle,
         its call ends (reason `switched`), the arriving lane's call starts, resumed from its handle when
@@ -765,9 +795,13 @@ class Call:
         self.lane = lane
         await self.begin()
 
+    def _handle(self) -> str | None:
+        """The session's resumption handle; none while it holds cut words, so it is never resumed."""
+        return None if self._babble == self.lane else self.adapter.handle(self.llm)
+
     def _keep(self) -> None:
         """What the lane's next session goes on from."""
-        self.engine.lanes.handle_keep(self.lane, self.adapter.handle(self.llm), self.model)
+        self.engine.lanes.handle_keep(self.lane, self._handle(), self.model)
         self._contexts[self.lane] = list(self.messages.get_messages())
 
     async def sleep(self) -> None:
@@ -955,7 +989,7 @@ class Call:
             self._unsubscribe()
             if not self.asleep:
                 if hasattr(self, "llm"):  # a call that failed before its service has no handle
-                    self.engine.lanes.handle_keep(self.lane, self.adapter.handle(self.llm), self.model)
+                    self.engine.lanes.handle_keep(self.lane, self._handle(), self.model)
                 self.engine.journal.append("call.end", call=self.id, reason=reason)
             self.engine.on_call_closed(self)
         finally:
