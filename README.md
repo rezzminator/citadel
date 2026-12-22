@@ -64,7 +64,7 @@ In the page:
 - The page shows only the focused tab's open call; earlier calls are under
   Past calls, by tab.
 - The text box types to the voice.
-- A click on a chat's name or window holds that chat ("this chat"); a click on
+- A click on a chat's name or its light holds that chat ("this chat"); a click on
   a project goes to it, Escape comes back, drag moves and the wheel zooms.
 - Space plays or pauses a replay.
 - Past calls replays any earlier call: words and deeds only, no audio is
@@ -76,19 +76,27 @@ In the page:
 
 ## The citadel
 
-One fortress holds the whole fleet; `?` on the page says what each part is.
+One citadel holds the whole fleet: a low star fort seen from above, in black
+stone. `?` on the page (also under More, as What the picture shows) says what
+each part is.
 
-- The tower in the middle is the voice: its windows and the light it throws
-  across the courts move with the live sound of the call, teal for the voice and
-  amber for you; muted, it is dark. The slot up its front is the voice's memory
-  in use.
-- A project is one walled court, a chat is one house in it: teal window working,
-  gold window and flag waiting on you, dark idle, rubble dead.
-- The walls are times, read down the road from the tower's door to the gate. A
-  court stands by its freshest chat's last activity; the outermost wall is the
-  longest any chat has been idle and says it.
-- A message is a line of light from the tower to that chat's window, and back
-  when the chat speaks, for about eight seconds.
+- The heart in the middle is the voice: a low faceted block cut by one slit of
+  light that opens and moves with the live sound of the call, teal for the voice
+  and amber for you, while channels in the floor carry the sound out to the
+  fort's points; muted, it is closed and dark. The slit is also the voice's
+  memory in use, with the figure under it.
+- A project is one slab with its name, a chat one line on it with a light at its
+  edge: teal and breathing working, gold waiting on you, slate at work without a
+  word for a while, unlit idle, dimmed dead. A crowded fleet shows some slabs as
+  fields of small lights, naming the chats that wait on you.
+- The ramparts are times, read along the road from the heart outward. A slab
+  stands by its freshest chat's last activity, the freshest nearest; the
+  outermost rampart is the longest any chat has been idle and says it.
+- A message is a line of light run along the floor from the heart to that chat,
+  under any slab in its way, and back when the chat speaks, for about eight
+  seconds.
+- Mute, the call's state and the limit stay in the top bar; voice, sound,
+  memory, past calls and the key are under More.
 - With no 3D graphics the same names stand on a drawn plan and every control
   still works.
 
