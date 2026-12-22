@@ -69,10 +69,36 @@ def test_the_usage_says_hanging_up_mutes(capsys):
         ({"microphone": "Desk Microphone", "level": -66.1, "state": "well", "text": ""}, ["hearing Desk Microphone, -66.1 dB now: well"]),
         ({"microphone": None, "level": -120.0, "state": "silent", "text": "The microphone gives no sound at all."}, ["hearing a microphone, -120 dB now: The microphone gives no sound at all."]),
         ({"microphone": None, "level": None, "state": "well", "text": ""}, []),  # no page's line is open
+        (None, ["hearing unknown: this engine does not report it"]),  # an engine of older code sends no such field
     ],
 )
 def test_the_status_says_what_the_engine_hears(monkeypatch, capsys, tmp_path, hearing, line):
     quota = {"adapter": "a", "provider": "P", "model": "m", "meters": []}
-    monkeypatch.setattr(cli, "request", lambda *a: {"engine": {"pid": 1, "port": 2, "version": "3"}, "call": None, "hearing": hearing, "fleet": {"rows": [], "failures": []}, "quota": quota})
+    monkeypatch.setattr(cli, "request", lambda *a: {"engine": {"pid": 1, "port": 2, "version": "3"}, "call": None, **({} if hearing is None else {"hearing": hearing}), "fleet": {"rows": [], "failures": []}, "quota": quota})
     cli.status(tmp_path)
     assert [one for one in capsys.readouterr().out.splitlines() if one.startswith("hearing")] == line
+
+
+@pytest.mark.parametrize(
+    ("changed", "later", "built"),
+    [
+        ("src/app.js", 1, True),
+        ("src/app.js", 0, False),  # as old as the build
+        ("index.html", 1, True),
+        ("package.json", 1, True),
+        ("bun.lock", 1, True),
+        ("fixtures/journal.jsonl", 1, True),
+        ("notes.md", 1, False),  # no part of the build
+    ],
+)
+def test_the_page_is_rebuilt_when_something_it_is_built_from_is_newer(tmp_path, monkeypatch, changed, later, built):
+    page = tmp_path / "page"
+    for name in ("src/app.js", "index.html", "package.json", "bun.lock", "fixtures/journal.jsonl", "notes.md", "dist/index.html"):
+        (page / name).parent.mkdir(parents=True, exist_ok=True)
+        (page / name).write_text("x")
+        os.utime(page / name, (1000, 1000))
+    os.utime(page / changed, (1000 + later, 1000 + later))
+    ran = []
+    monkeypatch.setattr(cli.subprocess, "run", lambda step, cwd: ran.append(step) or subprocess.CompletedProcess(step, 0))
+    cli.page_build(page)
+    assert ran == ([["bun", "install"], ["bun", "run", "build"]] if built else [])

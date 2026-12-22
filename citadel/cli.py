@@ -59,10 +59,11 @@ PAGE_SECONDS = 8  # for the open page to find a restarted engine; it retries eve
 
 
 def page_build(page: Path) -> None:
-    """bun install and bun run build in `page` when its dist is missing or older than its src."""
+    """bun install and bun run build in `page` when its dist is missing or older than what it is built from (app.PAGE_SOURCES)."""
     if not (page / "package.json").exists():
         return
-    src = [p.stat().st_mtime for p in (page / "src").rglob("*") if p.is_file()]
+    built_from = [page / name.removeprefix("page/") for name in app.PAGE_SOURCES]
+    src = [p.stat().st_mtime for one in built_from for p in (one.rglob("*") if one.is_dir() else [one]) if p.is_file()]
     dist = [p.stat().st_mtime for p in (page / "dist").rglob("*") if p.is_file()]
     if dist and (not src or max(dist) >= max(src)):
         return
@@ -303,8 +304,10 @@ def status(state: Path) -> None:
     keeping = keeper.kept(state)
     print(f"kept    by macOS, from {keeping['repo']}" if keeping else "kept    no: once it ends it stays down; `citadel install` changes that")
     print(f"call    {call['call']} ({call['mode']}, {call['adapter']}, {call['model']}, {call['voice']}{', told to be silent' if call.get('quiet') else ''})" if call else "call    none open")
-    heard = found["hearing"]
-    if heard["level"] is not None:
+    heard = found.get("hearing")
+    if heard is None:  # an engine of older code, still running
+        print("hearing unknown: this engine does not report it")
+    elif heard["level"] is not None:
         print(f"hearing {heard['microphone'] or 'a microphone'}, {heard['level']:g} dB now: {heard['text'] or 'well'}")
     states: dict[str, int] = {}
     for row in fleet["rows"]:

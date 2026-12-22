@@ -1,14 +1,19 @@
 """The voice's exam: the owner's own kinds of sentence, typed to the real voice model, judged by the tools it ran.
 
-    uv run python tests/exam.py [WORDS]    every line, or only those whose sentence holds WORDS
+    uv run python tests/exam.py [WORDS] [--respect FOLDER]    every line, or only those whose sentence holds WORDS
 
 It opens real sessions on the owner's key (about 150,000 tokens for all lines), so pytest does not collect it: run it
 after a change to voice.md, voice_tools.md, a tool or the adapter. Chats are invented and answer from memory; nothing
-reaches a real one. Exits 1 when a line fails, printing what the voice did instead.
+reaches a real one. Exits 1 when a line fails, printing what the voice did instead, or when no sentence holds WORDS.
+
+The exam shares the key's quota with the owner's own engine and can break his call. `--respect FOLDER` names that
+engine's journal folder: the exam does not start, and no further sentence is typed, while the last call there has not
+ended.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import os
 import re
@@ -17,6 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from owner_call import respect
 from test_fleet import FakeChats, chat as row
 
 from citadel import adapter as adapters
@@ -215,7 +221,7 @@ def verdict(spoken: str, ran: list[tuple[str, bool]], did: list, tools: set[str]
     return "it says it is unable" if UNABLE.search(spoken) else None
 
 
-async def sit(words: str) -> int:
+async def sit(lines: list[tuple], respected: Path | None) -> int:
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
         os.environ["CITADEL_PFM_DB"] = os.path.join(folder, "pfm.db")  # never the host's message ledger
@@ -225,32 +231,48 @@ async def sit(words: str) -> int:
         engine = Engine(Path(folder), 0, chats=chats)
         for name, line, text in MEMORIES:
             engine.memories.write(name, line, text)
-        for said, tools, act, check in (line for line in LINES if words.lower() in line[0].lower()):
-            await engine.fleet.refresh()  # the map holds what earlier lines changed
-            chats.did.clear()
-            began, call = time.monotonic(), await engine.text_call()
-            from citadel.voice import Reply
+        try:
+            for said, tools, act, check in lines:
+                respect(respected)  # before the sentence: he may have opened a call during the last one
+                await engine.fleet.refresh()  # the map holds what earlier lines changed
+                chats.did.clear()
+                began, call = time.monotonic(), await engine.text_call()
+                from citadel.voice import Reply
 
-            reply = Reply(engine.journal, call.id)
-            await (call.tell(said.removeprefix(TOLD)) if said.startswith(TOLD) else call.say(said))
-            try:
-                answer = await reply.wait(60)
-                ran = [(d["tool"], bool(d["ok"])) for d in answer["deeds"]]
-                wrong = verdict(answer["spoken"], ran, chats.did, tools, act) or (check and check(answer["spoken"], [n for n, _ in ran], engine, chats))
-            except TimeoutError:
-                answer, wrong = reply.answer(), "no reply within 60 s"
-            failed += wrong is not None
-            print(f"{'FAILED' if wrong else 'ok    '} {time.monotonic() - began:4.1f}s  {said}\n        ran {[d['tool'] for d in answer['deeds']]}, said {answer['spoken']!r}" + (f"\n        WRONG: {wrong}" if wrong else ""), flush=True)
-        if engine.call:
-            await engine.call.close("exam over")
+                reply = Reply(engine.journal, call.id)
+                await (call.tell(said.removeprefix(TOLD)) if said.startswith(TOLD) else call.say(said))
+                try:
+                    answer = await reply.wait(60)
+                    ran = [(d["tool"], bool(d["ok"])) for d in answer["deeds"]]
+                    wrong = verdict(answer["spoken"], ran, chats.did, tools, act) or (check and check(answer["spoken"], [n for n, _ in ran], engine, chats))
+                except TimeoutError:
+                    answer, wrong = reply.answer(), "no reply within 60 s"
+                failed += wrong is not None
+                print(f"{'FAILED' if wrong else 'ok    '} {time.monotonic() - began:4.1f}s  {said}\n        ran {[d['tool'] for d in answer['deeds']]}, said {answer['spoken']!r}" + (f"\n        WRONG: {wrong}" if wrong else ""), flush=True)
+        finally:
+            if engine.call:
+                await engine.call.close("exam over")
         for event in engine.journal.read():
             if event["kind"] == "error":
                 print("error:", event["text"])
     return failed
 
 
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Types to Citadel's voice and judges the tools it runs.")
+    parser.add_argument("words", nargs="*", help="only the lines whose sentence holds these words; none: all")
+    parser.add_argument("--respect", type=Path, help="the journal folder of the owner's engine: no live run while a call is open there")
+    asked = parser.parse_args(argv)
+    words = " ".join(asked.words)
+    lines = [line for line in LINES if words.lower() in line[0].lower()]
+    if not lines:
+        raise SystemExit(f"no sentence holds {words!r}: nothing was asked")
+    respect(asked.respect)
+    return 1 if asyncio.run(sit(lines, asked.respect)) else 0
+
+
 if __name__ == "__main__":
     from loguru import logger
 
     logger.remove()
-    sys.exit(1 if asyncio.run(sit(" ".join(sys.argv[1:]))) else 0)
+    sys.exit(main())

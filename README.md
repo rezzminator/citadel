@@ -154,8 +154,8 @@ each part is.
   Each run prints heard, answered, the median time to the answer and its tokens;
   the first failed run is the last. It needs a built page and spends about
   85,000 tokens and 13 minutes a run; part names run only those. While your own
-  engine runs, pass `--respect {its state folder}/journal`: no run starts while a
-  call is open there.
+  engine runs, pass `--respect {its state folder}/journal`: no run starts, and no
+  further sentence is said, while a call is open there.
 
 ## The window and the app
 
@@ -168,8 +168,10 @@ each part is.
   running Brave). A display that is gone means Brave's default placement.
   macOS asks once to let the terminal control System Events.
 - `uv run citadel app` writes `Citadel.app` with its icon (drawn by
-  `citadel/assets/icon.py`). Its launcher always runs the main checkout, not the
-  checkout `app` was run from: when the engine already runs that checkout's HEAD
+  `citadel/assets/icon.py`). Its launcher runs the `citadel` command of the main
+  checkout, not of the checkout `app` was run from. The checkout it builds and
+  starts is that one too, until `citadel install` ran: from then on it is the one
+  `install` was run from. When the engine already runs that checkout's HEAD
   commit (recorded in `engine.json`) it raises the window; otherwise it runs
   `uv sync` if `uv.lock` or `pyproject.toml` changed and `bun run build` if
   the page sources changed since the engine's commit, then restarts the engine
@@ -325,7 +327,10 @@ settings. The tests ship a fake adapter as an example.
 
 - Python tests: `uv run pytest -q`
 - The voice's exam: `uv run python tests/exam.py [WORDS]` types his kinds of
-  sentence to the real model and judges the tools it runs. It spends about
+  sentence to the real model and judges the tools it runs. While your own engine
+  runs, pass `--respect {its state folder}/journal`, as for the hearing's exam: it
+  does not start, and types no further sentence, while a call is open there. It
+  exits non-zero when no sentence holds `WORDS`. It spends about
   150,000 tokens on the key, so pytest does not run it: run it after a change to
   `citadel/voice.md`, `citadel/voice_tools.md`, a tool or an adapter.
 - Page: `cd page && bun test && bun run build`

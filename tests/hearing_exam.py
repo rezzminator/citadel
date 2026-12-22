@@ -43,6 +43,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import websockets
+from owner_call import journalled, respect
 
 WINDOW = 2000  # tokens: the context window the exam's sessions slide at
 RATE = 16000
@@ -176,27 +177,6 @@ def matches(said: str, heard: str) -> bool:
     """Whether at least half of the sentence's words were heard."""
     wanted, got = words_of(said), set(words_of(heard))
     return sum(word in got for word in wanted) * 2 >= len(wanted)
-
-
-def journalled(folder: Path) -> list[dict]:
-    """The events of the journal in `folder`, oldest first."""
-    found = []
-    for file in sorted(folder.glob("*.jsonl")):
-        for line in file.read_text(encoding="utf-8").splitlines():
-            with contextlib.suppress(ValueError):  # the line being written now
-                found.append(json.loads(line))
-    return found
-
-
-def respect(journal: Path | None) -> None:
-    """Ends the exam while a call is open in `journal`, the folder of the owner's engine; None: nothing to respect."""
-    if journal is None:
-        return
-    if not any(journal.glob("*.jsonl")):
-        raise SystemExit(f"no journal in {journal}: whether a call is open cannot be told, so no live run")
-    calls = [e["kind"] for e in journalled(journal) if e.get("kind") in ("call.start", "call.end")]
-    if calls[-1:] == ["call.start"]:
-        raise SystemExit(f"a call is open in {journal}: no live run while the owner is on it")
 
 
 # -- the engine, in its own process so that it can be restarted -------------------------------------------------------
