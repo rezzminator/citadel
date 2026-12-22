@@ -16,7 +16,10 @@ import tempfile
 import time
 from pathlib import Path
 
+from test_fleet import FakeChats, chat as row
+
 from citadel import key
+from citadel.chats import project
 from citadel.server import Engine
 from citadel.state import state_dir
 from citadel.signature import HERE
@@ -25,14 +28,17 @@ ANSWERS = {"payments": "The refund bug is fixed: 12 tests pass.", "search": "Whi
 STATES = {"payments": "idle", "search": "waiting", "Citadel": "working"}
 
 
-class Chats:
-    """The chat layer's shape over three invented chats; `did` is what reached it."""
+class Chats(FakeChats):
+    """The fleet tests' stand-in for the chat layer over three invented chats, whose watcher has seen each as the listing
+    has it; `did` is what reached it."""
 
     def __init__(self) -> None:
+        super().__init__()
         self.answers, self.states, self.did = dict(ANSWERS), dict(STATES), []
+        self.lines = [f"SEEN {n} {s}" for n, s in self.states.items()]
 
     async def list(self):
-        return [{"id": f"mac:{n}", "machine": "mac", "name": n, "state": s, "dir": "/tmp", "last_prompt": "Go on."} for n, s in self.states.items()], []
+        return [row("mac", n, s, prompt="Go on.", dir="/tmp", project=project("/tmp")) for n, s in self.states.items()], []
 
     async def here(self):
         return "mac"
@@ -59,9 +65,6 @@ class Chats:
     async def rename(self, chat, name):
         self.did.append(("rename", self._name(chat)))
         self.states[name], self.answers[name] = self.states.pop(self._name(chat)), self.answers.pop(self._name(chat))
-
-    def work(self, status):
-        return None
 
     @staticmethod
     def _name(chat):

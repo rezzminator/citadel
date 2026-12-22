@@ -121,7 +121,9 @@ In the page:
   its own, on a port of its own, and breaks its microphone in every way above.
   Each run prints heard, answered, the median time to the answer and its tokens;
   the first failed run is the last. It needs a built page and spends about
-  85,000 tokens and 13 minutes a run; part names run only those.
+  85,000 tokens and 13 minutes a run; part names run only those. While your own
+  engine runs, pass `--respect {its state folder}/journal`: no run starts while a
+  call is open there.
 
 ## The window and the app
 
