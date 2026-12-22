@@ -3,14 +3,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "rm -rf dist && bun build ./index.html --outdir dist --minify --sourcemap=linked && bun src/faces.js dist && cp fixtures/journal.jsonl dist/fixture.jsonl",
+    "build": "rm -rf dist && bun build ./index.html --outdir dist --minify --sourcemap=linked && cp fixtures/journal.jsonl dist/fixture.jsonl",
     "dev": "bun ./index.html",
     "test": "bun test"
   },
   "dependencies": {
-    "@fontsource-variable/ibm-plex-sans": "^5.3.1",
-    "@fontsource-variable/jetbrains-mono": "^5.3.1",
-    "@fontsource/cinzel": "^5.3.1",
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist-mono": "^5.3.1",
     "@pipecat-ai/client-js": "1.20.0",
     "@pipecat-ai/small-webrtc-transport": "1.12.1",
     "three": "0.188.0"

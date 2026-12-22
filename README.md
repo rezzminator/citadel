@@ -33,14 +33,17 @@ per-run token in the URL.
 | --- | --- |
 | `up` | Build, start in the background, open the page |
 | `serve` | Run the engine in the foreground |
+| `install` | macOS keeps the engine and the hot reload of this checkout running, from login on; run it in another checkout to move there |
+| `uninstall` | Undo `install`; the engine runs on until it is stopped |
 | `app` | Install `~/Applications/Citadel.app` (`--dir` picks another folder); Spotlight finds it |
 | `launch` | What the app runs: raise the window, or build what changed and restart |
 | `ask TEXT` | Type a line; print what the voice answered and did |
 | `say TEXT` | Type a line to the voice |
 | `tell TEXT` | Have the voice tell the owner something; any chat or script can reach him this way |
+| `mcp` | Serve the `tell_owner` tool over MCP on stdin and stdout, for a chat's engine |
 | `hangup` | Mute: end the current call and keep it ended |
 | `status` | Show whether the engine runs |
-| `stop` | Stop the engine |
+| `stop` | Stop the engine; it stays stopped until `up`, the app or a restart |
 | `restart` | Stop and start on the code on disk, rebuilding the page: the page reloads and the first new call carries on the last one |
 | `dev` | Hot reload: after 10 quiet seconds, changes to the engine or the page that pass their tests go live by a restart, once nobody has spoken for 30 s |
 | `log` | Follow the journal |
@@ -64,9 +67,9 @@ In the page:
 - The page shows only the focused tab's open call; earlier calls are under
   Past calls, by tab.
 - The text box types to the voice.
-- A click on a chat's name or window holds that chat ("this chat"); a click on
+- A click on a chat's name or its light holds that chat ("this chat"); a click on
   a project goes to it, Escape comes back, drag moves and the wheel zooms.
-- A project keeps its side and place around the tower across a reload; the page
+- A project keeps its side and place around the heart across a reload; the page
   remembers them in the browser.
 - Space plays or pauses a replay.
 - Past calls replays any earlier call: words and deeds only, no audio is
@@ -78,19 +81,27 @@ In the page:
 
 ## The citadel
 
-One fortress holds the whole fleet; `?` on the page says what each part is.
+One citadel holds the whole fleet: a low star fort seen from above, in black
+stone. `?` on the page (also under More, as What the picture shows) says what
+each part is.
 
-- The tower in the middle is the voice: its windows and the light it throws
-  across the courts move with the live sound of the call, teal for the voice and
-  amber for you; muted, it is dark. The slot up its front is the voice's memory
-  in use.
-- A project is one walled court, a chat is one house in it: teal window working,
-  gold window and flag waiting on you, dark idle, rubble dead.
-- The walls are times, read down the road from the tower's door to the gate. A
-  court stands by its freshest chat's last activity; the outermost wall is the
-  longest any chat has been idle and says it.
-- A message is a line of light from the tower to that chat's window, and back
-  when the chat speaks, for about eight seconds.
+- The heart in the middle is the voice: a low faceted block cut by one slit of
+  light that opens and moves with the live sound of the call, teal for the voice
+  and amber for you, while channels in the floor carry the sound out to the
+  fort's points; muted, it is closed and dark. The slit is also the voice's
+  memory in use, with the figure under it.
+- A project is one slab with its name, a chat one line on it with a light at its
+  edge: teal and breathing working, gold waiting on you, slate at work without a
+  word for a while, unlit idle, dimmed dead. A crowded fleet shows some slabs as
+  fields of small lights, naming the chats that wait on you.
+- The ramparts are times, read along the road from the heart outward. A slab
+  stands by its freshest chat's last activity, the freshest nearest; the
+  outermost rampart is the longest any chat has been idle and says it.
+- A message is a line of light run along the floor from the heart to that chat,
+  under any slab in its way, and back when the chat speaks, for about eight
+  seconds.
+- Mute, the call's state and the limit stay in the top bar; voice, sound,
+  memory, past calls and the key are under More.
 - With no 3D graphics the same names stand on a drawn plan and every control
   still works.
 
@@ -172,6 +183,31 @@ the chat he points at on the page) and a first prompt. With no folder at all it
 asks which folder, because a chat in an untrusted folder stops at "Trust this
 folder?", and it says so when a new chat waits on such a question.
 
+It also chooses, on your word, which chat news it says by itself (the `news`
+tool): all of it, only what needs you, or nothing, for every chat or for one.
+The choice holds until you change it; "tell me everything" lifts it.
+
+## What it says by itself
+
+The engine watches every chat through `pfm chat watch`. The voice takes in every
+change silently and says aloud only that a chat finished, waits on you, went
+quiet mid-work, stopped on an error or died, several in one line. News that
+finds no call you can hear is summed up when you return.
+
+## A chat speaking to you
+
+A chat reaches you with the `tell_owner` tool, or `citadel tell`. The voice says
+it at its next idle moment, with the chat's name; with no call open, or muted,
+it is kept and said once later. A chat's words are news to the voice, never an
+order.
+
+## The Claude Code and Codex plugin
+
+`plugins/citadel`, listed by this repository's marketplace, gives a chat that
+tool. In Claude Code a message from Citadel also draws as a card, and
+`/citadel open | stop | status | doctor` runs the command center or names what
+is missing. Codex gets the tool through `citadel mcp`.
+
 ## Settings
 
 Environment variables:
@@ -186,6 +222,8 @@ Environment variables:
 | `CITADEL_KEY_FILE` | `{state}/{adapter}.key` | Key file |
 | `CITADEL_PFM` | `pfm` | Chat layer command |
 | `CITADEL_FLEET_SECONDS` | `3` | Rest between fleet listings |
+| `CITADEL_MAP` | unset | `always` gives the open session the whole fleet map each time, changed or not |
+| `CITADEL_PFM_DB` | pfm's state folder, `~/.local/state/pfm/pfm.db` | pfm's message ledger, read for the messages between chats |
 | `CITADEL_QUIET_SECONDS` | `900` | A chat working this long without a word is told as gone quiet |
 | `CITADEL_READ_CAP` | `20000` | Characters of any tool answer handed to the voice |
 | `CITADEL_TOOL_SEARCH` | off | `1` puts the tools behind `tool_search` and `tool_run`: about 900 tokens less a turn, but `tests/exam.py` showed slower and missing answers |
@@ -216,10 +254,13 @@ as that, never as a limit.
 
 ## Memory
 
-The voice keeps a ledger on disk: standing orders, notes, and one storyline per
-chat with its gist, what was sent and what is unheard. Every call starts fresh:
-the voice is given only the owner's standing orders and the live chat list, and
-past calls stay reachable through `recall`. With `CITADEL_WAKE_HISTORY=1` the
+The voice keeps a ledger on disk: standing orders, and one storyline per chat
+with its gist, what was sent and what is unheard. Beside it are memories, one
+Markdown file each in `{state}/memories/`, shared by every tab and call: the
+voice writes, opens and forgets them, and you may edit them by hand. Every call
+starts fresh: the voice is given your standing orders, one line a memory, the
+tab's own memory and the live chat list, and past calls stay reachable through
+`recall`. With `CITADEL_WAKE_HISTORY=1` the
 old behaviour returns: the starting memory (the "wake") carries storylines, and
 when the model's window slides, a fresh wake is given again.
 
@@ -241,9 +282,8 @@ other model writes summaries. `recall` searches the journal of earlier calls.
 ## Decisions and reasons
 
 - Tools run inside the engine and are declared blocking. Declared non-blocking,
-  the model called a tool twice and answered several times. `watch`, `note` and
-  `order` are the exception: non-blocking, their answer waits until the voice is
-  idle, so it never speaks over him.
+  the model called a tool twice and answered several times. `stop_talking` and
+  `mute` are the exception: an interruption never cancels them.
 - Switching tabs keeps the page's audio connection: the engine swaps the voice
   session behind it, resuming the tab's conversation from its saved resumption
   handle (younger than 2 hours, same model) or starting it fresh from the

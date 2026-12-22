@@ -456,6 +456,25 @@ def test_recall_renders_what_was_said_and_done_as_dated_lines(ctx, monkeypatch):
     time.tzset()
 
 
+@pytest.mark.parametrize(
+    ("raised", "text", "plain"),
+    [
+        (RuntimeError("q" * 40), "limit failed: RuntimeError: " + "q" * 40, "Something went wrong inside the limit tool."),
+        (ChatError("q" * 40), "The chat layer failed: " + "q" * 40, "The chat layer could not do that."),
+    ],
+)
+def test_a_raising_tools_error_is_held_to_the_read_cap_too(ctx, monkeypatch, raised, text, plain):
+    monkeypatch.setenv("CITADEL_READ_CAP", "30")
+
+    def say(self, now):
+        raise raised
+
+    ctx.quota = type("Quota", (), {"say": say})()
+    result = call(ctx, "limit")
+    note = f"\n[… {len(text) - 30} characters cut; search the chat, or read its outline and then exact entries …]\n"
+    assert (result.text, result.full, result.ok, result.plain) == (text[:20] + note + text[-10:], text, False, plain)
+
+
 def test_a_long_read_is_cut_and_the_whole_text_travels_with_it(ctx, monkeypatch):
     monkeypatch.setenv("CITADEL_READ_CAP", "30")
     ctx.chats.answer = "a" * 20 + "b" * 40

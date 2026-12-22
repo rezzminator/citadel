@@ -389,7 +389,7 @@ def _said(text: str) -> str:
 def resolve(spoken: str, rows: Any, pointed: str | None) -> str:
     """The id of the one chat `spoken` means; raises NoSuchChat naming the closest otherwise.
 
-    Ported from the voice-command-center plugin's chat_name: exact name, then the spoken form, then a
+    Tried in order: exact name, then the spoken form, then a
     name that starts or extends the spoken one, then the one nearly spelled. The same name on two
     machines resolves only when the machine is spoken (`machine:name`) or one of them is pointed at.
     """

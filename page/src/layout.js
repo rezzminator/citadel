@@ -1,8 +1,8 @@
 // Where everything stands, in screen pixels: the pure half of the view, tested without a browser.
 //
-// The tower's foot is the middle. Around it run walls, each a time: the outermost is the longest-idle chat of the
-// fleet, whatever that is. A project is one bailey, standing as far out as its freshest chat's last activity; its
-// chats are the houses inside it, one to a row beside their names. Nothing overlaps.
+// The heart is the middle. Around it run star-shaped ramparts, each a time: the outermost is the longest-idle chat
+// of the fleet, whatever that is. A project is one slab, standing as far out as its freshest chat's last activity;
+// its chats are the lines of type on it, a light at the start of each. Nothing overlaps.
 
 export const kindOf = (state) =>
   state === 'working' ? 1 : state === 'waiting' || state === 'blocked' ? 2 : state === 'quiet' ? 4 : ['dead', 'lost', 'killed', 'exited', 'stopped', 'ended'].includes(state) ? 3 : 0;
@@ -29,8 +29,8 @@ export function ageWords(s) {
 }
 
 /**
- * The fleet as quarters: a chat belongs to its project's quarter; a dead chat keeps its house but lends its
- * quarter no freshness while a live sibling stands there.
+ * The fleet as quarters: a chat belongs to its project's quarter; a dead chat keeps its line but lends its
+ * project no freshness while a live sibling stands there.
  */
 export function quartersOf(rows, now) {
   const by = new Map();
@@ -63,28 +63,56 @@ export function timeScale(max) {
   return (age) => clamp(Math.log1p(Math.max(0, age) / tau) / whole, 0, 1);
 }
 
-// ---- the walls' shape: a rounded fortress, |x/ax|^N + |y/ay|^N = rho^N ------------------------
+// ---- the ramparts' shape: a star fort, eight angular bastions on a wide rounded plan --------------------
 
-export const N = 2.6;
-export const OUTER = 1.04; // the outermost wall's rho
-const WIDEST = 2.7; // the walls' width to height, at most
+export const OUTER = 1.04; // the outermost rampart's rho
+const WIDEST = 2.7; // the fort's width to height, at most
 const NOW_AT = 0.34;
 const LONGEST_AT = 0.9;
+export const SALIENTS = Array.from({ length: 8 }, (_, i) => 22.5 + i * 45); // screen degrees; 90 is the front, a curtain
 
+/**
+ * The plan's corners at rho 1, in the order of their angles, reaching exactly 1 on both axes: eight equal bastions,
+ * each two long faces to one point, joined by straight curtains, mirrored on both axes.
+ */
+export const STAR = (() => {
+  const points = SALIENTS.flatMap((s) =>
+    [[-13, 0.89], [0, 1.1], [13, 0.89]].map(([d, r]) => {
+      const a = ((s + d) * Math.PI) / 180;
+      return { x: Math.cos(a) * r, y: Math.sin(a) * r };
+    }),
+  );
+  const mx = Math.max(...points.map((p) => Math.abs(p.x)));
+  const my = Math.max(...points.map((p) => Math.abs(p.y)));
+  return points
+    .map((p) => ({ x: p.x / mx, y: p.y / my }))
+    .map((p) => ({ ...p, a: (Math.atan2(p.y, p.x) + Math.PI * 2) % (Math.PI * 2) }))
+    .sort((p, q) => p.a - q.a);
+})();
+
+/** Where the ray at `theta` crosses the rampart of `rho`. */
 export function onWall(frame, rho, theta) {
-  const c = Math.cos(theta);
-  const s = Math.sin(theta);
-  return { x: frame.x + frame.ax * rho * Math.sign(c) * Math.abs(c) ** (2 / N), y: frame.y + frame.ay * rho * Math.sign(s) * Math.abs(s) ** (2 / N) };
+  const a = ((theta % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+  let i = STAR.length - 1;
+  while (i > 0 && STAR[i].a > a) i -= 1;
+  if (a < STAR[0].a) i = STAR.length - 1;
+  const p = STAR[i];
+  const q = STAR[(i + 1) % STAR.length];
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  const t = (p.x * (q.y - p.y) - p.y * (q.x - p.x)) / (c * (q.y - p.y) - s * (q.x - p.x));
+  return { x: frame.x + frame.ax * rho * c * t, y: frame.y + frame.ay * rho * s * t };
 }
 
-export const rhoOf = (frame, x, y) => (Math.abs((x - frame.x) / frame.ax) ** N + Math.abs((y - frame.y) / frame.ay) ** N) ** (1 / N);
+/** The rampart of `rho` as its own corners. */
+export const starOf = (frame, rho) => STAR.map((p) => ({ x: frame.x + frame.ax * rho * p.x, y: frame.y + frame.ay * rho * p.y }));
 
 // ---- sizes ------------------------------------------------------------------------------------
 
-export const metrics = (font) => ({ font, row: Math.round(font * 1.46), head: Math.round(font * 1.95), icon: Math.round(font * 2.1), pad: Math.round(font * 0.75), cell: Math.round(font * 1.45) });
+export const metrics = (font) => ({ font, row: Math.round(font * 1.5), head: Math.round(font * 2.05), icon: Math.round(font * 0.8), pad: Math.round(font * 0.9), cell: Math.round(font * 1.45) });
 
 /**
- * A quarter's block: `full` names every chat on its own row; `compact` stands them as a yard of houses and
+ * A project's slab: `full` names every chat on its own row; `compact` stands them as a field of lights and
  * names only the ones that wait on him.
  */
 export function sizeOf(q, mode, font, measure) {
@@ -102,13 +130,13 @@ export function sizeOf(q, mode, font, measure) {
   return { w: Math.ceil(Math.max(head, cols * cell, mode === 'compact' ? names : 0) + m.pad * 2), h: m.head + rows * cell + (mode === 'compact' ? named.length * m.row : 0) + m.pad, cols, cell };
 }
 
-/** Where each chat of a placed quarter stands: its house (x, y) and, when named, the name's left edge. */
-export function housesOf(place, font) {
+/** Where each chat of a placed project stands: its light (x, y) and, when named, the name's left edge. */
+export function rowsOf(place, font) {
   const m = metrics(font);
   const left = place.x - place.w / 2 + m.pad;
   const top = place.y - place.h / 2 + m.head;
   if (place.mode === 'full') {
-    return place.chats.map((c, i) => ({ chat: c, x: left + m.icon * 0.36, y: top + (i + 0.5) * m.row, named: true, nameX: left + m.icon }));
+    return place.chats.map((c, i) => ({ chat: c, x: place.x - place.w / 2 + 3, y: top + (i + 0.5) * m.row, named: true, nameX: left + m.icon - 3 }));
   }
   const { cols, cell } = place;
   const yard = place.chats.map((c, i) => ({ chat: c, x: left + (i % cols + 0.5) * cell, y: top + (Math.floor(i / cols) + 0.5) * cell, named: false }));
@@ -118,28 +146,22 @@ export function housesOf(place, font) {
   return yard;
 }
 
-// ---- the frame: the middle, the walls' axes and the tower ------------------------------------------
+// ---- the frame: the middle, the ramparts' axes and the heart ----------------------------------------
 
 export function frameOf(view) {
   const ay = (view.h / 2 - 16) / OUTER;
-  // on a very wide screen it stays a fortress rather than stretching into a band
+  // on a very wide screen it stays a fort rather than stretching into a band
   const ax = Math.min((view.w / 2 - 6) / OUTER, ay * WIDEST);
   const frame = { x: view.x + view.w / 2, y: view.y + view.h / 2 - 2, ax, ay };
-  const height = clamp(Math.min(view.h * 0.5, view.w * 0.62), 180, 760);
-  const half = height * 0.2;
-  const foot = { x: frame.x, y: frame.y + height * 0.24 };
-  return { ...frame, tower: { x: foot.x, y: foot.y, height, half } };
+  return { ...frame, heart: { x: frame.x, y: frame.y, r: clamp(Math.min(view.h * 0.132, view.w * 0.108), 56, 250) } };
 }
 
-/** What the tower covers on screen: its shaft and the works at its foot. */
-export const towerBlocks = ({ tower: t }) => [
-  { x: t.x - t.half * 0.74, y: t.y - t.height, w: t.half * 1.48, h: t.height },
-  { x: t.x - t.half * 1.12, y: t.y - t.half * 0.95, w: t.half * 2.24, h: t.half * 1.45 },
-];
+/** What the heart covers on screen. */
+export const heartBlocks = ({ heart: c }) => [{ x: c.x - c.r * 1.16, y: c.y - c.r * 1.12, w: c.r * 2.32, h: c.r * 2.02 }];
 
-/** The road from the tower's door out to the gate: the walls' times are read along it, so it is kept open. */
-export const roadOf = ({ x, y, ay, tower: t }, font) => {
-  const top = t.y + t.half * 0.5;
+/** The road from the heart outward: the ramparts' times are read along it, so it is kept open. */
+export const roadOf = ({ x, y, ay, heart: c }, font) => {
+  const top = c.y + c.r * 0.9;
   return { x: x - font * 3.6, y: top, w: font * 7.2, h: Math.max(0, y + ay * OUTER - top) };
 };
 
@@ -151,9 +173,9 @@ const STEP = 0.02; // how far apart the walls are searched
 
 // One pass: every quarter as far out as its time asks, or the nearest free ground to it; fresher never outside staler.
 function place(quarters, sizes, view, frame, scale, previous, gap, road) {
-  const taken = road ? [...towerBlocks(frame), road] : towerBlocks(frame);
+  const taken = road ? [...heartBlocks(frame), road] : heartBlocks(frame);
   const out = [];
-  const names = quarters.map((q) => q.key).sort(); // a project's side of the tower goes by its name, so it is found where it was
+  const names = quarters.map((q) => q.key).sort(); // a project's side of the heart goes by its name, so it is found where it was
   for (const q of quarters) {
     const size = sizes.get(q.key);
     const want = NOW_AT + (LONGEST_AT - NOW_AT) * scale(q.age);
@@ -192,8 +214,8 @@ function place(quarters, sizes, view, frame, scale, previous, gap, road) {
 }
 
 /**
- * The whole fortress for this view. Names are given up only when they cannot all stand: the largest quarters turn
- * to yards first. `focus` is the project he went to, which keeps its names.
+ * The whole fort for this view. Names are given up only when they cannot all stand: the largest projects turn
+ * to fields of lights first. `focus` is the project he went to, which keeps its names.
  */
 export function arrange(quarters, view, { previous = null, focus = null, font = 12.5, measure }) {
   const frame = frameOf(view);
@@ -255,7 +277,7 @@ export function wallsOf(places, frame, longest, scale) {
   return [...walls.map(({ age, words: w, rho }) => ({ age, words: w, rho })), { age: longest, words, rho: OUTER, outer: true }];
 }
 
-/** Which way a message runs, from the event that carries it: out of the tower to a chat, or back. */
+/** Which way a message runs, from the event that carries it: out of the heart to a chat, or back. */
 export function messageOf(ev, rows, heeded = () => true) {
   const named = (name) => {
     if (!name) return null;

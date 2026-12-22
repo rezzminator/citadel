@@ -283,6 +283,36 @@ def test_a_goal_closes_only_on_a_line_that_can_be_cited(engine, journal, store, 
     assert (goals, done) == (([], [("Split export", f"Split the export by month. {moved} on: {words or 'He: Drop the export.'}")]) if moved else (["Split export"], []))
 
 
+@pytest.mark.parametrize(
+    "meanwhile, goals, done",
+    [
+        (None, [], ["Split export"]),
+        (("edit", "goals", 1, "", "Split the export by year instead."), ["Split the export by year instead."], []),  # his newer edit wins
+        (("remove", "goals", 1, "", ""), [], []),  # what he removed is not brought back as done
+    ],
+)
+def test_a_goal_the_voice_changes_while_a_compaction_closes_it_ends_in_one_place(engine, journal, store, monkeypatch, meanwhile, goals, done):
+    clock = [100.0]
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    talk(journal, "c-1")
+    journal.append("user.typed", call="c-1", turn=4, text="It works now.")
+    store.change("main", "add", "goals", title="Split export", text="Split the export by month.")
+
+    async def model(key, system, user, schema, think=None):
+        if schema is not compaction.SCHEMA:
+            return {"write": []}
+        engine.adapter.texts.append((system, user, schema))
+        clock[0] = 110.0
+        if meanwhile:
+            store.change("main", *meanwhile)
+        return answered(wishes=[row(n=1, asked=0, shown=numbered(engine, "He: It works"), words="It works now.", says="done")])
+
+    engine.adapter.text = model
+    asyncio.run(compaction.run(engine, "main"))
+    held = store.view("main")
+    assert ([g["text"] for g in held["goals"]], [d["title"] for d in held["done"]]) == (goals, done)
+
+
 ORDER = "Always answer in English."
 
 

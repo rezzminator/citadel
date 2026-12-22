@@ -127,7 +127,8 @@ class Memory:
     def apply(self, lane: str, ops: dict[str, Any], seq: int, at: float | None = None) -> dict[str, int]:
         """The ops a compaction answered ({add, edit, remove: [...], next: str}) applied by "compaction", then
         the frontier trimmed to CAP from the oldest `done` items, then marked as compacted up to journal `seq`.
-        An op naming an item that is gone (the voice removed it meanwhile) or a bad section is skipped.
+        An op naming an item that is gone (the voice removed it meanwhile) or a bad section is skipped, and so is
+        an add that `closes` a goal gone or changed since: that goal stays in one place.
         `at` is when that compaction read the frontier: what was changed since is left as it is, and it is the
         time the frontier counts as compacted. Returns how many items were added, edited and removed."""
         counts = {"add": 0, "edit": 0, "remove": 0}
@@ -135,10 +136,14 @@ class Memory:
             held = self.view(lane)
             began = at if at is not None else float("inf")
             newer = {(section, item["n"]) for section in SECTIONS for item in held[section] if item["t"] > began}
+            goals = {item["n"] for item in held["goals"]}
             for op in ("remove", "edit", "add"):
                 for item in ops.get(op) or []:
                     try:
                         if op != "add" and (item.get("section"), item.get("n")) in newer:
+                            continue
+                        closes = item.get("closes")
+                        if closes is not None and (closes not in goals or ("goals", closes) in newer):
                             continue
                         self.change(lane, op, str(item.get("section", "")), int(item.get("n") or 0), str(item.get("title") or ""), str(item.get("text") or ""), "compaction")
                         counts[op] += 1

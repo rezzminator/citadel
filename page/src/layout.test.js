@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { arrange, heartBlocks, messageOf, onWall, OUTER, quartersOf, roadOf, rowsOf, STAR } from './layout.js';
 import { blank, fold } from './store.js';
-import { arrange, housesOf, messageOf, OUTER, quartersOf, roadOf, towerBlocks } from './layout.js';
 
 const NOW = 2_000_000_000;
 const HOUR = 3600;
@@ -33,7 +33,7 @@ function crowded(layout) {
   const found = [];
   boxes.forEach((a, i) => {
     boxes.slice(i + 1).forEach((b, j) => overlap(a, b) && found.push(`${layout.places[i].name} on ${layout.places[i + 1 + j].name}`));
-    towerBlocks(layout.frame).forEach((t) => overlap(a, t) && found.push(`${layout.places[i].name} on the tower`));
+    heartBlocks(layout.frame).forEach((t) => overlap(a, t) && found.push(`${layout.places[i].name} on the heart`));
   });
   return found;
 }
@@ -45,16 +45,16 @@ test('29 chats in 11 quarters: every name stands on its own row, nothing overlap
   for (const place of layout.places) {
     const b = box(place);
     expect([b.x >= VIEW.x, b.y >= VIEW.y, b.x + b.w <= VIEW.x + VIEW.w, b.y + b.h <= VIEW.y + VIEW.h]).toEqual([true, true, true, true]);
-    for (const house of housesOf(place, 12.8)) {
-      expect(house.named).toBe(true);
-      expect(house.nameX + measure(house.chat.name, 'chat')).toBeLessThanOrEqual(b.x + b.w);
-      expect(house.y).toBeGreaterThan(b.y);
-      expect(house.y).toBeLessThan(b.y + b.h);
+    for (const row of rowsOf(place, 12.8)) {
+      expect(row.named).toBe(true);
+      expect(row.nameX + measure(row.chat.name, 'chat')).toBeLessThanOrEqual(b.x + b.w);
+      expect(row.y).toBeGreaterThan(b.y);
+      expect(row.y).toBeLessThan(b.y + b.h);
     }
   }
 });
 
-test('a quarter stands by its freshest chat: clearly fresher is never farther from the tower', () => {
+test('a quarter stands by its freshest chat: clearly fresher is never farther from the heart', () => {
   const { places } = arrange(quartersOf(fleet(SIZES, AGES), NOW), VIEW, { font: 12.8, measure });
   const out = places.flatMap((a) => places.filter((b) => a.age < b.age * 0.8 - 90 && a.rho >= b.rho).map((b) => `${a.name} outside ${b.name}`));
   expect(out).toEqual([]);
@@ -81,7 +81,7 @@ test('a reloaded page, given the places it kept, stands every project where it w
 test.each([
   ['the same as when it was placed: it stays on that spot', 0, [0.8, 0.3]],
   ['just inside the step a wall is searched by: it stays', -0.019, [0.8, 0.3]],
-  ['moved on by more than a step: it is placed again, on the same side', -0.021, [0.9, 0.4]],
+  ['moved on by more than a step: it is placed again, on the same side', -0.021, [0.9, 0.3]],
 ])('a project whose time asks %s', (_, drift, [rho, theta]) => {
   const rows = fleet([2], [HOUR]);
   const [first] = arrange(quartersOf(rows, NOW), VIEW, { font: 12.8, measure }).places;
@@ -90,7 +90,7 @@ test.each([
   expect([Math.round(again.rho * 10) / 10, Math.round(again.theta * 10) / 10]).toEqual([rho, theta]);
 });
 
-test('the road from the tower to the gate is left open, so the walls read as one scale of time', () => {
+test('the road from the heart outward is left open, so the walls read as one scale of time', () => {
   const layout = arrange(quartersOf(fleet(SIZES, AGES), NOW), VIEW, { font: 12.8, measure });
   const road = roadOf(layout.frame, 12.8);
   expect(layout.places.filter((p) => overlap(box(p), road)).map((p) => p.name)).toEqual([]);
@@ -119,7 +119,7 @@ test.each([
   }
 });
 
-test('a message runs out of the tower to the chat it is sent to, and back from a chat that speaks', () => {
+test('a message runs out of the heart to the chat it is sent to, and back from a chat that speaks', () => {
   const rows = new Map([['m:1', { id: 'm:1', name: 'alpha' }]]);
   expect(messageOf({ kind: 'deed.start', tool: 'chat_send', args: { chat: 'alpha' } }, rows)).toEqual({ chat: 'm:1', out: true });
   expect(messageOf({ kind: 'deed.start', tool: 'chat_new', args: { name: 'alpha' } }, rows)).toEqual({ chat: 'm:1', out: true });
@@ -128,6 +128,20 @@ test('a message runs out of the tower to the chat it is sent to, and back from a
   expect(messageOf({ kind: 'chat.answered', chat: 'm:1' }, rows, () => false)).toBeNull();
   expect(messageOf({ kind: 'chat.told', sender: 'nobody here' }, rows)).toBeNull();
   expect(messageOf({ kind: 'deed.start', tool: 'chat_read', args: { chat: 'alpha' } }, rows)).toBeNull();
+});
+
+test('the ramparts are a star fort: a point at a given rho lies on the outline, so inside and outside stay true', () => {
+  const frame = { x: 100, y: 50, ax: 400, ay: 200 };
+  for (let i = 0; i < 360; i += 1) {
+    const p = onWall(frame, 0.5, (i / 360) * Math.PI * 2);
+    const q = onWall(frame, 1, (i / 360) * Math.PI * 2);
+    expect(q.x - 100).toBeCloseTo((p.x - 100) * 2, 6);
+    expect(Math.abs(q.x - 100)).toBeLessThanOrEqual(400.001);
+    expect(Math.abs(q.y - 50)).toBeLessThanOrEqual(200.001);
+  }
+  const reach = (deg) => Math.hypot((onWall(frame, 1, (deg * Math.PI) / 180).x - 100) / 400, (onWall(frame, 1, (deg * Math.PI) / 180).y - 50) / 200);
+  const salient = STAR.reduce((a, b) => (Math.hypot(a.x, a.y) > Math.hypot(b.x, b.y) ? a : b));
+  expect(Math.hypot(salient.x, salient.y)).toBeGreaterThan(reach(90) * 1.15);
 });
 
 test('the conversation takes at most 30 % of a 1512 window and up, and its speech stays 13 px or more', () => {

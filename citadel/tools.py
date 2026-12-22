@@ -112,16 +112,16 @@ def _safe(handler: Callable[..., Awaitable[Result]]) -> Callable[..., Awaitable[
     async def run(ctx: Ctx, **args: Any) -> Result:
         try:
             result = await handler(ctx, **args)
-            # The one cap of every answer: a tool that did not cut its own text is cut here.
-            return result if result.full is not None else _capped(result)
         except chat_door.NoSuchChat as error:
-            return _failed(str(error))
+            result = _failed(str(error))
         except chat_door.ChatError as error:
             text = f"The chat layer failed: {error}"
-            return _failed(text, plain=faults.log(handler.__name__, "The chat layer could not do that.", text))
+            result = _failed(text, plain=faults.log(handler.__name__, "The chat layer could not do that.", text))
         except Exception as error:  # a handler raises nothing: the voice hears what broke
             text = f"{handler.__name__} failed: {type(error).__name__}: {error}"
-            return _failed(text, plain=faults.log(handler.__name__, f"Something went wrong inside the {handler.__name__} tool.", text))
+            result = _failed(text, plain=faults.log(handler.__name__, f"Something went wrong inside the {handler.__name__} tool.", text))
+        # The one cap of every answer, a failed one's too: a tool that did not cut its own text is cut here.
+        return result if result.full is not None else _capped(result)
 
     return run
 

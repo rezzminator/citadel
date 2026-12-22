@@ -135,7 +135,8 @@ def changes(answer: dict[str, Any], frontier: dict[str, Any], sent: list[str], o
         if ordered:
             continue
         if done or dropped:
-            ops["add"].append({"section": "done", "title": title, "text": f"{text} {'Closed' if done else 'Dropped'} on: {words or proof[:PROOF_CAP] or sent[wish['asked'] - 1][:PROOF_CAP]}"})
+            closes = {"closes": goal["n"]} if goal else {}  # added only if that goal is still the one read
+            ops["add"].append({"section": "done", "title": title, "text": f"{text} {'Closed' if done else 'Dropped'} on: {words or proof[:PROOF_CAP] or sent[wish['asked'] - 1][:PROOF_CAP]}", **closes})
             continue
         if words and not proof.startswith("He:") and says != "nothing":
             heard = words
