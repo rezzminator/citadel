@@ -17,6 +17,7 @@
 - remember.py the memories the voice missed, written by a text model beside each compaction
 - tools.py    the tools the voice holds
 - lanes.py    the tabs: separate conversations, the focused one, mute, each lane's handle and waiting news
+- babble.py   transcript text a turn's audio cannot have said, cut from it
 - voice.py    one call: the voice pipeline, and its frames turned into events
 - ear.py      the wake word: what listens on this machine while Citadel is muted
 - server.py   the local HTTP server: the page, the audio connection, the events socket
