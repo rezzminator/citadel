@@ -27,6 +27,7 @@ from typing import Any
 from loguru import logger
 
 from citadel import chats as chat_door
+from citadel import faults
 from citadel import memory as memory_store
 from citadel.ledger import ago, history_on
 from citadel.news import LEVELS as NEWS_LEVELS
@@ -57,6 +58,7 @@ class Result:
     full: str | None = None  # the uncut text when `text` was cut
     chat: str | None = None  # the resolved chat id
     ok: bool = True
+    plain: str | None = None  # the page's sentence, where `text` carries a raw error
 
 
 @dataclass
@@ -98,11 +100,11 @@ def cut(text: str, chat: str | None = None) -> Result:
 
 def _capped(result: Result) -> Result:
     shown = cut(result.text, result.chat)
-    return Result(shown.text, shown.full, result.chat, result.ok)
+    return Result(shown.text, shown.full, result.chat, result.ok, result.plain)
 
 
-def _failed(text: str, chat: str | None = None) -> Result:
-    return Result(text, chat=chat, ok=False)
+def _failed(text: str, chat: str | None = None, plain: str | None = None) -> Result:
+    return Result(text, chat=chat, ok=False, plain=plain)
 
 
 def _safe(handler: Callable[..., Awaitable[Result]]) -> Callable[..., Awaitable[Result]]:
@@ -115,9 +117,11 @@ def _safe(handler: Callable[..., Awaitable[Result]]) -> Callable[..., Awaitable[
         except chat_door.NoSuchChat as error:
             return _failed(str(error))
         except chat_door.ChatError as error:
-            return _failed(f"The chat layer failed: {error}")
+            text = f"The chat layer failed: {error}"
+            return _failed(text, plain=faults.log(handler.__name__, "The chat layer could not do that.", text))
         except Exception as error:  # a handler raises nothing: the voice hears what broke
-            return _failed(f"{handler.__name__} failed: {type(error).__name__}: {error}")
+            text = f"{handler.__name__} failed: {type(error).__name__}: {error}"
+            return _failed(text, plain=faults.log(handler.__name__, f"Something went wrong inside the {handler.__name__} tool.", text))
 
     return run
 
@@ -275,12 +279,14 @@ async def chat_send(ctx: Ctx, chat: str = "", prompt: str = "", tell_me: bool = 
     except chat_door.Unconfirmed as error:
         if tell_me:
             ctx.journal.append("watch", chat=chat_id, on=True, by="voice")
-        return _failed(f"Sent to {_name(chat_id)}, but its arrival is unconfirmed: read the chat before sending again. ({error})", chat_id)
+        plain = f"Sent to {_name(chat_id)}, but its arrival is unconfirmed: read the chat before sending again."
+        return _failed(f"{plain} ({error})", chat_id, faults.log("chat_send", plain, str(error)))
     except chat_door.ChatError as error:
-        return _failed(f"NOT delivered to {_name(chat_id)}: {error}", chat_id)
+        plain = faults.log("chat_send", f"NOT delivered to {_name(chat_id)}.", str(error))
+        return _failed(f"NOT delivered to {_name(chat_id)}: {error}", chat_id, plain)
     if tell_me:
         ctx.journal.append("watch", chat=chat_id, on=True, by="voice")
-    return Result(f"Sent to {_name(chat_id)}.", chat=chat_id)
+    return Result(f"Sent to {_name(chat_id)}: delivered; nothing shows yet that the chat acted on it.", chat=chat_id)
 
 
 async def _folder(ctx: Ctx, folder: str) -> str | Result:
@@ -363,12 +369,23 @@ async def chat_rename(ctx: Ctx, chat: str = "", name: str = "") -> Result:
 @_safe
 async def chat_status(ctx: Ctx, chat: str = "") -> Result:
     chat_id = await resolve(ctx, chat)
-    status = await ctx.chats.status(chat_id)
     row = ctx.fleet.rows().get(chat_id) or {}
-    seconds = time.time() - row["since"] if "since" in row else status.get("idle_seconds") or 0
+    # a chat without a name has no handle to read its status by: the listing's row is what is known
+    status = {"state": row.get("state")} if chat_door.unnamed(chat_id) else await ctx.chats.status(chat_id)
+    state = status.get("state")
+    since = row.get("since")
+    if since is None:
+        if state == "working":
+            since = chat_door.turn_started(status.get("turn_started_at"))
+        elif isinstance(status.get("idle_seconds"), (int, float)):
+            since = time.time() - status["idle_seconds"]
+    if since is not None:
+        how_long = f"{state} for {ago(time.time() - since)}"
+    else:
+        how_long = state if state == "working" else f"{state}, since when unknown"
     prompt = (row.get("last_prompt") or "")[:120]
     return Result(
-        f"{_name(chat_id)} is {status.get('state')} for {ago(seconds)}. Model: {status.get('model')}. "
+        f"{_name(chat_id)} is {how_long}. Model: {status.get('model') or 'unknown'}. "
         f"Folder: {status.get('cwd') or row.get('dir')}. Last prompt: \"{prompt}\"",
         chat=chat_id,
     )

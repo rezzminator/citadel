@@ -105,7 +105,7 @@ async def _run(engine: Any, lane: str, since: int) -> None:
     memories = engine.memories
     try:
         seq = engine.journal.last_seq
-        lines = compaction.transcript(engine.journal, lane, since, compaction.lane_known(engine, lane))
+        lines = compaction.transcript(engine.journal, lane, since, compaction.lane_known(engine))
         if any(line.startswith(("He:", "Chat:", "News:")) for line in lines):
             sent = "\n".join(compaction.newest(lines, compaction.TRANSCRIPT_CAP))
             user, known = _asked(memories, sent)

@@ -22,14 +22,14 @@ from pathlib import Path
 from typing import Any
 
 from citadel import faults
-from citadel.chats import ChatError, Unanswered
+from citadel.chats import ChatError, Unanswered, turn_started, unnamed
 from citadel.watcher import Watcher
 
 log = logging.getLogger("citadel.fleet")
 
 SNAPSHOT_EVERY = 600
 HEAD = 600
-WATCHED = ("state", "dir", "project", "last_prompt")
+WATCHED = ("state", "name", "dir", "project", "last_prompt")
 DB_POLL = 0.2
 RESTED = ("idle", "waiting")
 AT_WORK = ("working", "blocked", "quiet")
@@ -37,6 +37,7 @@ ENDED = ("dead", "lost")
 SEEN_STATES = ("working", "blocked", "error", *RESTED)  # a listed chat in one of these is one the watcher sees
 ASK_AGAIN = 5  # seconds before a turn whose end is not written yet is read again
 ASKS = 12
+READ_AGAIN = 30  # seconds before a status that could not be read is tried again
 
 
 def crosschat_db() -> Path:
@@ -62,6 +63,8 @@ class Fleet:
         self._last: dict[str, str] = {}  # chat -> the end of its transcript as its status last showed it
         self._sessions: dict[str, str] = {}  # chat -> session id: a renamed chat keeps it
         self._filling: set[str] = set()
+        self._seen: dict[str, float] = {}  # chat -> when the engine saw its state change, for a turn's length, never shown as its age
+        self._unread: dict[str, float] = {}  # chat -> when its status could not be read
         self._renamed: set[str] = set()  # old names already journaled as renamed
         self.machine: str | None = None  # this machine while the watcher is listened to, and after
         self._listening = False
@@ -125,11 +128,11 @@ class Fleet:
             seen.add(chat["id"])
             row = self._rows.get(chat["id"])
             if row is None:
-                row = self._rows[chat["id"]] = {**chat, "engine": None, "model": None, "since": now, "work": None}
+                row = self._rows[chat["id"]] = {**chat, "engine": None, "model": None, "since": None, "work": None}
                 self._heard[chat["id"]] = chat["state"]
                 self._filling.add(chat["id"])
                 self._renamed.discard(chat["id"])  # the name is taken again
-                self._spawn(self._fill(chat["id"]))
+                self._refill(chat["id"])
                 added.append(chat["id"])
                 if first:
                     self._unseen.add(chat["id"])
@@ -150,20 +153,30 @@ class Fleet:
                     answered.append((chat["id"], now - prompted))
                 if "last_prompt" in changed and chat["last_prompt"]:
                     self._prompted[chat["id"]] = now
+            if now - self._unread.get(chat["id"], now) >= READ_AGAIN:
+                self._refill(chat["id"])
             if not changed:
                 continue
             since = row["since"]
+            began = since if since is not None else self._seen.get(chat["id"])
+            lasted = None if began is None else now - began
             row.update({field: now_row.get(field) for field in changed})
             if "state" in changed:
                 self._heard[chat["id"]] = state
-                row["since"] = now
-                moved.append((chat["id"], before, state, now - since, None))
+                # a working chat's time is its turn's, an ended one's its last answer's: both are pfm's to say
+                self._seen[chat["id"]] = now
+                row["since"] = None if state == "working" or state in ENDED else now
+                moved.append((chat["id"], before, state, lasted, None))
+                if state == "working" or state in ENDED:
+                    self._refill(chat["id"])
             events.append(("fleet.change", dict(chat=chat["id"], row=dict(row), changed=changed)))
         for chat, row in list(self._rows.items()):
             if chat not in seen and row["machine"] not in down:  # a machine that could not be listed has not lost its chats
                 del self._rows[chat]
                 self._prompted.pop(chat, None)
                 self._last.pop(chat, None)
+                self._unread.pop(chat, None)
+                self._seen.pop(chat, None)
                 self._watch.pop(chat, None)
                 self._unseen.discard(chat)
                 moved.append((chat, self._heard.pop(chat), "dead", 0.0, None))
@@ -185,7 +198,7 @@ class Fleet:
             for line in self._early.pop(chat, []):
                 self.heard(*line)
 
-    def _moved(self, chat: str, before: str | None, state: str, seconds: float, why: str | None) -> None:
+    def _moved(self, chat: str, before: str | None, state: str, seconds: float | None, why: str | None) -> None:
         """What a change of state means to him, once its event is journaled."""
         if state in RESTED and before in AT_WORK:
             self._spawn(self._answer(chat, seconds))
@@ -229,10 +242,23 @@ class Fleet:
         self._unseen.discard(chat)
         self._prompted.pop(chat, None)
         before, rested = self._heard[chat], word == "IDLE" and state == "idle"
+        started = turn_started(fields.get("turn_started_at"))
         if state == before and not rested:
+            if state == "working" and started is not None and row["since"] != started:
+                self._show(chat, state, started)
             return
-        since = self._clock() - float(fields.get("idle_seconds", 0))
-        seconds = max(0.0, since - row["since"])
+        idle = fields.get("idle_seconds")
+        if state == "working":
+            since = started
+        elif idle is not None:
+            since = self._clock() - float(idle)
+        else:  # a change it saw happen is its own time; a chat merely seen is not
+            since = None if word == "SEEN" or state in ENDED else self._clock()
+        ended = since if since is not None else self._clock()
+        began = row["since"] if row["since"] is not None else self._seen.get(chat)
+        seconds = None if began is None else max(0.0, ended - began)
+        if state != before:
+            self._seen[chat] = ended
         self._heard[chat] = state
         self._show(chat, state, since)
         if rested:  # the watcher says IDLE only of a turn that ended, however short
@@ -240,12 +266,12 @@ class Fleet:
         elif not standing:
             self._moved(chat, before, state, seconds, fields.get("error"))
 
-    def _show(self, chat: str, state: str, since: float) -> None:
+    def _show(self, chat: str, state: str, since: float | None) -> None:
         row = self._rows[chat]
-        row["since"] = since
-        if row["state"] != state:
-            row["state"] = state
-            self.journal.append("fleet.change", chat=chat, row=dict(row), changed=["state"])
+        changed = ["state"] if row["state"] != state else ["since"] if state == "working" and row["since"] != since else []
+        row.update(state=state, since=since)
+        if changed:
+            self.journal.append("fleet.change", chat=chat, row=dict(row), changed=changed)
 
     def unheard(self) -> None:
         """The watcher is gone: the listing holds every chat until it is back."""
@@ -259,7 +285,7 @@ class Fleet:
         now, found = time.monotonic(), {}
         for chat in listed if self._listening else ():
             said, state = self._watch.get(chat["id"]), chat["state"]
-            if chat["machine"] != self.machine or state not in SEEN_STATES or said == state or (said, state) == ("quiet", "working"):
+            if unnamed(chat["id"]) or chat["machine"] != self.machine or state not in SEEN_STATES or said == state or (said, state) == ("quiet", "working"):
                 continue
             dispute, since = self._disputes.get(chat["id"], (None, now))
             found[chat["id"]] = ((chat["id"], said, state), since if dispute == (chat["id"], said, state) else now)
@@ -279,6 +305,13 @@ class Fleet:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    def _refill(self, chat: str) -> None:
+        self._unread.pop(chat, None)
+        if unnamed(chat):  # pfm has no handle to read it by
+            return
+        self._filling.add(chat)
+        self._spawn(self._fill(chat))
+
     async def _status(self, chat: str) -> dict[str, Any]:
         """{} when it cannot be read.
         shortcut: such a chat keeps engine and model null; upgrade to an error event if that proves common"""
@@ -290,29 +323,43 @@ class Fleet:
                 return {}
 
     async def _fill(self, chat: str, status: dict[str, Any] | None = None) -> None:
-        """The chat's status on its row: engine, model, the size of its transcript, and, for a chat not working,
-        when it last did anything (`idle_seconds`), so `since` is the chat's own last activity, not when the engine first saw it."""
+        """The chat's status on its row: engine, model, the size of its transcript when it is on this machine, and
+        `since`: the start of a working chat's turn, else its last answer (`idle_seconds`); null when pfm says neither.
+        A status that could not be read is tried again after READ_AGAIN."""
         try:
             status = await self._status(chat) if status is None else status
         finally:
             self._filling.discard(chat)
         row = self._rows.get(chat)
-        if row is None or not status:
+        if row is None:
             return
+        if not status:
+            self._unread[chat] = self._clock()
+            return
+        self._unread.pop(chat, None)
         if isinstance(status.get("session_id"), str):
             self._sessions[chat] = status["session_id"]
         if isinstance(status.get("last"), str):
             self._last[chat] = status["last"]
-        fields = {"engine": status.get("engine"), "model": status.get("model"), "work": self.chats.work(status)}
+        try:
+            local = row["machine"] == await self.chats.here()
+        except ChatError as error:
+            log.warning("this machine's name could not be read, so no transcript size is taken: %s", error)
+            local = False
+        fields = {"engine": status.get("engine"), "model": status.get("model"), "work": self.chats.work(status) if local else None}
         idle = status.get("idle_seconds")
-        if isinstance(idle, (int, float)) and row["state"] != "working":
+        if row["state"] == "working":
+            started = turn_started(status.get("turn_started_at"))
+            if started is not None:
+                fields["since"] = started
+        elif row["state"] != "blocked" and isinstance(idle, (int, float)):
             fields["since"] = self._clock() - idle
         changed = [field for field, value in fields.items() if row[field] != value]
         if changed:
             row.update(fields)
             self.journal.append("fleet.change", chat=chat, row=dict(row), changed=changed)
 
-    async def _answer(self, chat: str, seconds: float, guessed: bool = False) -> None:
+    async def _answer(self, chat: str, seconds: float | None, guessed: bool = False) -> None:
         """A turn ended: its answer, or the question it left standing; nothing when he stopped it himself, nor when a
         turn `guessed` from its prompt left the transcript's end as it was."""
         for again in range(ASKS):
@@ -354,7 +401,7 @@ class Fleet:
                 chat=chat,
                 head=text[:HEAD],
                 chars=len(text),
-                seconds=round(seconds, 1),
+                seconds=None if seconds is None else round(seconds, 1),
                 watched=self.ledger.watched(chat),
             )
         await self._fill(chat, status)  # its work has grown
@@ -390,7 +437,7 @@ class Fleet:
             if now:
                 self.journal.append("chat.renamed", chat=chat, now=now)
                 return
-        if before in ("working", "quiet") and chat not in self._renamed:  # one that waited on him was closed under his eyes
+        if before in ("working", "quiet") and chat not in self._renamed and not unnamed(chat):  # one that waited on him was closed under his eyes
             self._halted(chat, "died", "")
 
     async def run(self) -> None:

@@ -40,6 +40,7 @@ class Memory:
         self.journal = journal
         self.directory = Path(directory)
         self._lock = threading.RLock()
+        self.folds: dict[str, Any] = {}  # lane -> its compaction under way (citadel.compaction.fold)
 
     def _path(self, lane: str) -> Path:
         if not lane or "/" in lane or lane.startswith("."):
@@ -123,27 +124,33 @@ class Memory:
 
     # -- a compaction's ops --------------------------------------------------------------------------
 
-    def apply(self, lane: str, ops: dict[str, Any], seq: int) -> dict[str, int]:
+    def apply(self, lane: str, ops: dict[str, Any], seq: int, at: float | None = None) -> dict[str, int]:
         """The ops a compaction answered ({add, edit, remove: [...], next: str}) applied by "compaction", then
         the frontier trimmed to CAP from the oldest `done` items, then marked as compacted up to journal `seq`.
         An op naming an item that is gone (the voice removed it meanwhile) or a bad section is skipped.
-        Returns how many items were added, edited and removed."""
+        `at` is when that compaction read the frontier: what was changed since is left as it is, and it is the
+        time the frontier counts as compacted. Returns how many items were added, edited and removed."""
         counts = {"add": 0, "edit": 0, "remove": 0}
         with self._lock:
+            held = self.view(lane)
+            began = at if at is not None else float("inf")
+            newer = {(section, item["n"]) for section in SECTIONS for item in held[section] if item["t"] > began}
             for op in ("remove", "edit", "add"):
                 for item in ops.get(op) or []:
                     try:
+                        if op != "add" and (item.get("section"), item.get("n")) in newer:
+                            continue
                         self.change(lane, op, str(item.get("section", "")), int(item.get("n") or 0), str(item.get("title") or ""), str(item.get("text") or ""), "compaction")
                         counts[op] += 1
                     except (ValueError, AttributeError, TypeError):
                         continue
-            if ops.get("next"):
+            if ops.get("next") and not (held["next"] and held["next"]["t"] > began):
                 self.change(lane, "next", text=str(ops["next"]), by="compaction")
             while self.chars(lane) > CAP and (oldest := next(iter(self.view(lane)[TRIMMED]), None)):
                 self.change(lane, "remove", TRIMMED, oldest["n"], by="compaction")
                 counts["remove"] += 1
             frontier = self.view(lane)
-            frontier.update(compacted_seq=seq, compacted_t=round(time.time(), 3))
+            frontier.update(compacted_seq=seq, compacted_t=at if at is not None else round(time.time(), 3))
             self._save(lane, frontier)
         return counts
 

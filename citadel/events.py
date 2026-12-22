@@ -34,6 +34,7 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "session.state": {"call": _S, "state": _S, "detail": _SN},
     "user.speaking": {"call": _S, "on": _B},
     "user.words": {"call": _S, "turn": _I, "text": _S, "add": _S, "final": _B},
+    "user.echo": {"call": _S, "turn": _I, "text": _S},  # a line heard as his that was the voice heard back: not kept
     "user.typed": {"call": _S, "turn": _I, "text": _S},
     "voice.speaking": {"call": _S, "turn": _I, "on": _B},
     "voice.words": {"call": _S, "turn": _I, "text": _S, "add": _S},
@@ -79,7 +80,7 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "fleet.fault": {"machine": _S, "error": _SN},
     # who messaged whom in the last day: links [{from, to, kind call|spawn, count, last, text}] between chats listed
     # now (`citadel` is Citadel), messages this hour by project, messages with an end no chat listed, why none could be read
-    "fleet.links": {"links": (list,), "hour": (dict,), "unplaced": _I, "fault": _SN},
+    "fleet.links": {"links": (list,), "hour": (dict,), "unplaced": _I, "gone": (list,), "fault": _SN},
     "chat.answered": {"chat": _S, "head": _S, "chars": _I, "seconds": _NN, "watched": _B},
     "chat.halted": {"chat": _S, "how": _S, "text": _S},  # a turn that ended, or stands, without an answer; text: its question or error
     "news": {"call": _S, "text": _S, "aloud": _B},  # changes given to the voice; aloud: to pass on
@@ -107,8 +108,8 @@ CHOICES: dict[tuple[str, str], set[str]] = {
     ("news.level", "level"): {"all", "needs", "none"},
 }
 
-# id is always machine:name; state is the chat layer's own word; since is when this state was first
-# seen; work is the transcript's size in bytes where it can be read.
+# id is always machine:name; state is the chat layer's own word; since is when a working chat's turn began, else when
+# the chat last answered or changed, null when unknown; work is the transcript's size in bytes where it can be read.
 ROW: dict[str, tuple[type, ...]] = {
     "id": _S,
     "machine": _S,
@@ -119,7 +120,7 @@ ROW: dict[str, tuple[type, ...]] = {
     "engine": _SN,
     "model": _SN,
     "last_prompt": _SN,
-    "since": _N,
+    "since": _NN,
     "work": _IN,
 }
 
@@ -154,6 +155,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
     "call.voice": {"call": "c-1", "voice": "Calm"},
     "session.state": {"call": "c-1", "state": "ready", "detail": None},
     "user.speaking": {"call": "c-1", "on": True},
+    "user.echo": {"call": "c-1", "turn": 2, "text": "the export is split by month"},
     "user.words": {"call": "c-1", "turn": 1, "text": "which chats", "add": " chats", "final": False},
     "user.typed": {"call": "c-1", "turn": 3, "text": "read alpha"},
     "voice.speaking": {"call": "c-1", "turn": 2, "on": True},
@@ -217,6 +219,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "links": [{"from": "citadel", "to": "machine-two:alpha", "kind": "call", "count": 3, "last": 1766338000, "text": "Split the export by month."}],
         "hour": {"x": 3},
         "unplaced": 1,
+        "gone": [],
         "fault": None,
     },
     "chat.answered": {

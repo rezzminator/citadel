@@ -136,7 +136,12 @@ class Tool:
         (
             lambda ctx, **args: _raise(),
             "The chat_read tool failed: pfm vanished",
-            {"ok": False, "result": "The chat_read tool failed: pfm vanished", "full": None, "error": "pfm vanished"},
+            {"ok": False, "result": "The chat_read tool failed: pfm vanished", "full": None, "error": "Something went wrong inside the chat_read tool."},
+        ),
+        (
+            lambda ctx, **args: _result(Result("The chat layer failed: exit 1: Traceback", ok=False, plain="The chat layer could not do that.")),
+            "The chat layer failed: exit 1: Traceback",
+            {"ok": False, "result": "The chat layer failed: exit 1: Traceback", "full": None, "error": "The chat layer could not do that."},
         ),
     ],
 )
@@ -273,7 +278,7 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
         return held, answered, [e["chat"] for e in journal.read() if e["kind"] == "deed.start"]
 
     assert asyncio.run(scene()) == (
-        [("main", "The chat_send call his interruption cut off ran to its end: Sent to newborn.")],
+        [("main", "The chat_send call his interruption cut off ran to its end: Sent to newborn: delivered; nothing shows yet that the chat acted on it.")],
         [],
         ["machine-one:newborn"],
     )
@@ -381,7 +386,7 @@ def test_a_call_offers_the_stop_the_mute_and_the_two_doors_or_every_tool_directl
     assert ("\n  - `watch(chat, on: true|false)`\n" in voice.instruction([])) == (search == "1")
 
 
-@pytest.mark.parametrize(("switched", "answered", "waiting"), [(False, ["Sent to newborn."], []), (True, [], [("main", "chat_send: Sent to newborn.")])])
+@pytest.mark.parametrize(("switched", "answered", "waiting"), [(False, ["Sent to newborn: delivered; nothing shows yet that the chat acted on it."], []), (True, [], [("main", "chat_send: Sent to newborn: delivered; nothing shows yet that the chat acted on it.")])])
 def test_a_deed_that_ends_after_he_left_its_lane_waits_in_that_lane(tmp_path, adapter_fake, switched, answered, waiting):
     from types import SimpleNamespace
 
@@ -497,3 +502,25 @@ def test_a_cut_is_journaled_and_the_session_starts_afresh_without_it(tmp_path, a
     ]
     assert seeded == ([] if waits else [[{"role": "user", "content": "He: Tell me more.\nYou: I will. update."}]])
     assert len(adapter_fake.resumes) == (0 if waits else 1)
+
+
+@pytest.mark.parametrize(
+    ("line", "kind"),
+    [
+        ("I am monitoring the active sessions.", "user.echo"),
+        ("monitoring the active sessions", "user.words"),  # four words: he may well say them himself
+        ("I am monitoring the other sessions", "user.words"),
+    ],
+)
+def test_the_voice_heard_back_is_not_kept_as_his_words(tmp_path, adapter_fake, line, kind):
+    journal = Journal(tmp_path)
+    tap = Tap(journal, CALL, "audio", adapter_fake)
+    for role, frame, direction in (
+        ("llm", TTSStartedFrame(), DOWN),
+        ("llm", said("I am monitoring the active sessions and awaiting your next directive."), DOWN),
+        ("out", BotStoppedSpeakingFrame(), DOWN),
+        ("llm", TranscriptionFrame(line, "", "t"), UP),
+        ("llm", TTSStartedFrame(), DOWN),
+    ):
+        tap.frame(role, frame, direction)
+    assert [e["kind"] for e in journal.read(since=0) if e["kind"] == "user.echo" or e.get("final")] == [kind]

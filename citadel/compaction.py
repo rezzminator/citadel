@@ -2,6 +2,8 @@
 
 - run: `await run(engine, lane)` updates the lane's frontier from what was said since its last compaction
   and returns the new wake text; the caller reconnects the session fresh (no handle) with it.
+- fold: the lane's compaction as a task, one under way per lane; it outlives the call that asked for it.
+- stop: cancels what fold started (a lane reset, the engine going down): the memory stays as it was.
 - caught_up: the wake of a compacted lane, what was said meanwhile included.
 - wake: the wake text of a lane without a compaction (a fresh call: standing orders, frontier, fleet, last turns).
 - CompactionFailed: what run raises after journaling why; the session simply goes on uncompacted.
@@ -11,9 +13,13 @@ Caps: the transcript sent is the newest TRANSCRIPT_CAP characters; the frontier 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import time
 from typing import Any
+
+from loguru import logger
 
 from citadel import faults, key, memory, remember
 from citadel.ledger import TOLD, history_on
@@ -215,8 +221,33 @@ def newest(lines: list[str], cap: int) -> list[str]:
     return kept[::-1]
 
 
-def lane_known(engine: Any, lane: str) -> dict[str, str]:
-    return {engine.call.id: lane} if engine.call else {}
+def lane_known(engine: Any) -> dict[str, str]:
+    """Every call's lane: a compaction outlives its call, whose start may lie before what it reads."""
+    return {call["call"]: call["lane"] for call in engine.journal.calls()}
+
+
+def _settled(task: asyncio.Task) -> None:
+    """A compaction whose caller left has nobody to tell: CompactionFailed is journaled already, the rest is logged."""
+    if not task.cancelled() and (error := task.exception()) and not isinstance(error, CompactionFailed):
+        logger.opt(exception=error).error("a compaction failed")
+
+
+def fold(engine: Any, lane: str) -> asyncio.Task:
+    """The lane's compaction under way, else a new one. Await it shielded: only `stop` cancels it."""
+    task = engine.memory.folds.get(lane)
+    if task is None or task.done():
+        task = engine.memory.folds[lane] = asyncio.ensure_future(run(engine, lane))
+        task.add_done_callback(_settled)
+    return task
+
+
+async def stop(engine: Any, lane: str | None = None) -> None:
+    """Cancels the compaction of `lane`, or of every lane; one not yet applied leaves the memory as it was."""
+    folds = engine.memory.folds
+    tasks = [folds.pop(name) for name in list(folds) if lane in (None, name)]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def wake(engine: Any, lane: str = "main", closing: bool = False, turns: list[str] | None = None) -> str:
@@ -233,9 +264,11 @@ async def run(engine: Any, lane: str = "main") -> str:
     and returns the new wake text, which ends with the lane's last turns verbatim. Raises CompactionFailed."""
     store = engine.memory
     memories = remember.start(engine, lane)  # beside this call, and past it when this one fails
+    at = round(time.time(), 3)  # what is changed from here on is newer than the answer
+    call = engine.call.id if engine.call else None  # he may hang up or mute while the text call runs
     frontier = store.view(lane)
     seq = engine.journal.last_seq
-    lines = transcript(engine.journal, lane, frontier["compacted_seq"], lane_known(engine, lane), frontier)
+    lines = transcript(engine.journal, lane, frontier["compacted_seq"], lane_known(engine), frontier)
     window = engine.call.window if engine.call else None
     sent = newest(lines, TRANSCRIPT_CAP)
     orders = [order["text"] for order in engine.ledger.state["orders"]]
@@ -250,9 +283,9 @@ async def run(engine: Any, lane: str = "main") -> str:
         text = key.redact(f"compaction of lane {lane} failed: {type(error).__name__}: {error}")
         faults.say(engine.journal, "compaction", faults.notes(engine.adapter, text), text)
         raise CompactionFailed(text) from error
-    counts = store.apply(lane, changes(ops, frontier, sent, orders), seq)
+    counts = store.apply(lane, changes(ops, frontier, sent, orders), seq, at)
     engine.journal.append(
-        "memory.compact", lane=lane, call=engine.call.id if engine.call else None, window=window, chars=store.chars(lane), **counts
+        "memory.compact", lane=lane, call=call, window=window, chars=store.chars(lane), **counts
     )
     await remember.settle(memories)
     return caught_up(engine, lane, frontier["compacted_seq"])
@@ -261,6 +294,6 @@ async def run(engine: Any, lane: str = "main") -> str:
 def caught_up(engine: Any, lane: str, since: int) -> str:
     """The wake of a compacted lane: it ends with what was said after journal seq `since`, verbatim, read now, so
     what was said while the compaction ran is in it."""
-    lines = transcript(engine.journal, lane, since, lane_known(engine, lane))
+    lines = transcript(engine.journal, lane, since, lane_known(engine))
     spoken = [line for line in lines if line.startswith(("He:", "You:"))]
     return wake(engine, lane, closing=True, turns=newest(spoken, TURNS_CAP) if spoken else None)

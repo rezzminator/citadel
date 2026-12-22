@@ -530,11 +530,12 @@ def _due(engine, adapter_fake, monkeypatch, refusals):
     return asked, gate
 
 
-@pytest.mark.parametrize("hangs_up", [False, True])
-def test_a_call_on_a_due_lane_opens_at_once_and_is_reseeded_once_when_the_compaction_succeeds(engine, adapter_fake, monkeypatch, hangs_up):
+@pytest.mark.parametrize("meanwhile", ["stays", "hangs_up", "switches", "calls_again", "resets", "engine_stops"])
+def test_a_call_on_a_due_lane_opens_at_once_and_its_compaction_outlives_it(engine, adapter_fake, monkeypatch, meanwhile):
     headers = {"X-Citadel-Key": TOKEN}
     asked, gate = _due(engine, adapter_fake, monkeypatch, refusals=1)
     monkeypatch.setattr(engine.ledger, "wake", lambda rows, budget, history=True, closing=False, frontier=(), turns=None: "\n".join([*frontier, *(turns or [])]))
+    held = ""
     with TestClient(app_make(engine)) as client:
         client.post("/api/ask", json={"text": "first call"}, headers=headers)
         client.post("/api/hangup", headers=headers)
@@ -544,23 +545,37 @@ def test_a_call_on_a_due_lane_opens_at_once_and_is_reseeded_once_when_the_compac
         answer = client.post("/api/ask", json={"text": "said meanwhile"}, headers=headers)  # the text call is still held
         assert (answer.status_code, answer.json()["spoken"], adapter_fake.resumes) == (200, "Heard: said meanwhile", [])
         poll(lambda: asked.count(compaction.SYSTEM) == 2, "the refused text call being asked again", 10)
-        if hangs_up:
+        if meanwhile == "hangs_up":
             client.post("/api/hangup", headers=headers)
-            gate.set()
-            time.sleep(0.3)
-        else:
-            gate.set()
-            poll(lambda: adapter_fake.resumes, "the fresh session after compaction", 10)
-            time.sleep(0.3)
-            held = engine.call.messages.get_messages()[0]["content"]
+        elif meanwhile == "switches":
+            client.post("/api/lanes", json={"name": "Builds"}, headers=headers)
+        elif meanwhile == "calls_again":
             client.post("/api/hangup", headers=headers)
+            engine.lanes.handle_drop("main")
+            client.post("/api/ask", json={"text": "called again"}, headers=headers)
+        elif meanwhile == "resets":
+            client.post("/api/lanes/main/reset", headers=headers)
+        if meanwhile != "engine_stops":
+            gate.set()
+            if meanwhile in ("stays", "calls_again"):
+                poll(lambda: adapter_fake.resumes, "the fresh session after compaction", 10)
+                held = engine.call.messages.get_messages()[0]["content"]
+            elif meanwhile != "resets":
+                poll(lambda: engine.memory.view("main")["compacted_seq"], "the compaction being stored", 10)
+            time.sleep(0.3)
+            client.post("/api/hangup", headers=headers)
+    gate.set()
     events = list(engine.journal.read())
     assert [e["text"] for e in events if e["kind"] == "error"] == []
     compacted = [e for e in events if e["kind"] == "memory.compact"]
-    if hangs_up:
-        assert (compacted, adapter_fake.resumes, engine.memory.view("main")["compacted_seq"]) == ([], [], 0)
+    stored = [item["text"].split(" Last heard")[0] for item in engine.memory.view("main")["goals"]]
+    assert asked.count(compaction.SYSTEM) == 2  # the refusal and its retry: no second compaction over the same stretch
+    fresh = [handle for _, handle in adapter_fake.resumes]
+    if meanwhile in ("resets", "engine_stops"):
+        assert (compacted, stored, fresh) == ([], [], [None] if meanwhile == "resets" else [])  # the reset's new, empty session
     else:
-        assert (len(compacted), [handle for _, handle in adapter_fake.resumes]) == (1, [None])
+        assert (len(compacted), stored, fresh) == (1, ["tabs of conversations"], [] if meanwhile == "hangs_up" else [None])  # switches: the new lane's session
+    if held:
         assert "Ship lanes: tabs of conversations" in held and "He: said meanwhile" in held
 
 

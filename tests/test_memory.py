@@ -82,6 +82,30 @@ def test_a_reset_empties_the_lane_sets_its_items_aside_and_marks_where_the_new_c
     assert list(store.all()) == ["main", "other"]  # what was set aside is no lane
 
 
+def test_an_older_compaction_result_leaves_what_was_changed_after_it_began(store, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    store.change("main", "add", "goals", title="g", text="old")
+    clock[0] = 110.0
+    store.change("main", "add", "goals", title="h", text="changed as it began")
+    clock[0] = 120.0
+    store.change("main", "edit", "goals", 1, text="said since")
+    store.change("main", "next", text="his next")
+    edit = lambda n: {"section": "goals", "n": n, "title": "t", "text": "older result"}
+    counts = store.apply("main", {"edit": [edit(1), edit(2)], "remove": [{"section": "goals", "n": 1}], "next": "older next"}, seq=7, at=110.0)
+    held = store.view("main")
+    assert ([g["text"] for g in held["goals"]], held["next"]["text"], held["compacted_t"]) == (["said since", "older result"], "his next", 110.0)
+    assert counts == {"add": 0, "edit": 1, "remove": 0}
+
+
+def test_a_compaction_after_the_call_ended_still_reads_the_lines_of_its_lane(engine, journal, store):
+    talk(journal, "c-2", lane="builds")
+    store.apply("builds", {}, seq=1)  # compacted while that call was open: its start is behind the mark
+    engine.call = None
+    asyncio.run(compaction.run(engine, "builds"))
+    assert "He: Split the export by month." in asked(engine)[0][1]
+
+
 def test_apply_runs_the_ops_marks_the_seq_and_skips_what_is_gone(store, journal):
     store.change("main", "add", "goals", title="g", text="goal")
     store.change("main", "add", "findings", title="f", text="fact")

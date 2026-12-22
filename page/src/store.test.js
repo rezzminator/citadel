@@ -25,7 +25,7 @@ test('the invented call folds to its chronicle, fleet and memory', () => {
   expect([...state.gists.keys()]).toEqual(['here:beta', 'here:zeta']);
   expect([...state.sent.keys()]).toEqual(['here:beta']);
   expect(state.call).toMatchObject({ id: 'c-20261221-173000', voice: 'Ember', adapter: 'some-adapter', context: 131072, trigger: 104857, end: 1766338332.646, reason: 'hangup' });
-  expect(state.usage.window).toBe(8800);
+  expect(state.usage.window).toBe(7100); // the lowest of the last readings
   expect(state.running.size).toBe(0);
 });
 
@@ -329,4 +329,14 @@ test('a raw error of an older journal shows cut to its first sentence; a plain o
   expect(plain("compaction of lane main failed: ClientError: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429}}")).toBe('compaction of lane main failed: ClientError: 429 RESOURCE_EXHAUSTED.');
   const state = fold(blank(), { seq: 1, t: 1, kind: 'error', where: 'fleet', text: 'Failed: x. {"a":1}' });
   expect(state.lines.at(-1).text).toBe('Failed: x.');
+});
+
+test('the memory gauge holds the lowest of the last three readings, so one spike after a tool read is not drawn', () => {
+  const state = blank();
+  let seq = 0;
+  const read = (window) => {
+    fold(state, { kind: 'usage', seq: ++seq, t: 100 + seq, call: 'c', prompt: 1, completion: 1, window });
+    return state.usage.window;
+  };
+  expect([24327, 90948, 28924, 30000, 31000, 32000].map(read)).toEqual([24327, 24327, 24327, 28924, 28924, 30000]);
 });

@@ -30,7 +30,7 @@ from loguru import logger
 
 import citadel
 from citadel import adapter as adapters, faults
-from citadel import ear, key, voice, window
+from citadel import compaction, ear, key, voice, window
 from citadel.app import head as build_commit
 from citadel.hearing import Hearing
 from citadel.journal import Journal
@@ -122,6 +122,7 @@ class Engine:
         for call in (self.call, self.asleep):
             if call:
                 await call.close("engine stop")
+        await compaction.stop(self)
         await self.teller.stop()
         for task in (self._fleet_task, self._links_task):
             if task:
@@ -204,6 +205,7 @@ class Engine:
                 self.call.forget(lane)
                 if self.call.lane == lane:
                     self.call.end("reset")
+            await compaction.stop(self, lane)  # what was said before the reset must not come back
             self.memory.reset(lane)
             self.lanes.handle_drop(lane)
             self.carry_on = False

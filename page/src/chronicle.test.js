@@ -1,6 +1,6 @@
 // The chronicle's pure parts: which system lines fold together, and when a line shows its time.
 import { expect, test } from 'bun:test';
-import { groupLines, quiet, stamp } from './chronicle.js';
+import { groupLines, quiet, stamp, wentWrong } from './chronicle.js';
 
 const L = (id, kind, more = {}) => ({ id, kind, ...more });
 
@@ -37,4 +37,11 @@ test.each([
   [1000, 1120, true],
 ])('a time last shown at %p, a line at %p shows its own: %p', (last, t, want) => {
   expect(stamp(last, t)).toBe(want);
+});
+
+test.each([
+  ['the plain sentence the engine wrote', { error: 'NOT delivered to alpha.', result: 'NOT delivered to alpha: Traceback {"code": 1}' }, 'NOT delivered to alpha.'],
+  ['a raw error of an older journal', { error: "The chat layer failed: exit 1. {'code': 429}", result: 'x' }, 'The chat layer failed: exit 1.'],
+])('a failed tool\'s card shows %s', (_, it, want) => {
+  expect(wentWrong(it)).toBe(want);
 });

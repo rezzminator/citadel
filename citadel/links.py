@@ -104,7 +104,7 @@ def join(
         machine, _, name = (target or "").partition(":")
         return target if target in rows else chat(name) if machine == here else None
 
-    messages: list[tuple[str | None, str | None, str, float, str]] = []
+    messages: list[tuple[str | None, str | None, str, float, str, str, str]] = []  # … and each end's word in the ledger
     own = [{**send, "to": sent_to(send["to"])} for send in sends if send["t"] >= now - WINDOW]
     for row in ledger:
         t, text = row["at_ns"] / 1e9, row["message"]
@@ -113,21 +113,28 @@ def join(
         if twins:  # one message, whatever sender the row states: the journal's words, the ledger's time
             twin = min(twins, key=lambda s: abs(s["t"] - t))
             twin["paired"] = True
-            messages.append((CITADEL, to, row["kind"], t, twin["text"]))
+            messages.append((CITADEL, to, row["kind"], t, twin["text"], "", row["target"]))
             continue
         if row["sender_session"] == SENDER and row["sender_label"] in ("", REPLY):  # its own call, with no send on record
-            messages.append((CITADEL, to, row["kind"], t, text))
+            messages.append((CITADEL, to, row["kind"], t, text, "", row["target"]))
             continue
         stated = [row[field] for field in ("sender_label", "sender_session", "sender_uuid") if row[field]]
         sender = next(filter(None, map(chat, stated)), None)
-        messages.append((sender, to, row["kind"], t, text))
-    messages += [(CITADEL, s["to"], s["kind"], s["t"], s["text"]) for s in own if not s.get("paired")]
+        messages.append((sender, to, row["kind"], t, text, stated[0] if stated else "", row["target"]))
+    messages += [(CITADEL, s["to"], s["kind"], s["t"], s["text"], "", "") for s in own if not s.get("paired")]
     links: dict[tuple[str, str, str], dict[str, Any]] = {}
     hour: dict[str, int] = {}
     unplaced = 0
-    for sender, to, kind, t, text in sorted(messages, key=lambda m: m[3]):
+    gone: dict[tuple, dict[str, Any]] = {}  # one end no longer listed: counted and named, never drawn
+    for sender, to, kind, t, text, sender_word, to_word in sorted(messages, key=lambda m: m[3]):
         if sender is None or to is None:
             unplaced += 1
+            from_name, to_name = sender_word if sender is None else "", to_word if to is None else ""
+            if (sender or to) and (from_name or to_name):
+                key = (sender, to, from_name, to_name, kind)
+                entry = gone.setdefault(key, {"from": sender, "to": to, "from_name": from_name, "to_name": to_name, "kind": kind, "count": 0, "last": 0, "text": ""})
+                entry["count"] += 1
+                entry["last"], entry["text"] = int(t), text.strip()[:TEXT]
             continue
         link = links.setdefault((sender, to, kind), {"from": sender, "to": to, "kind": kind, "count": 0, "last": 0, "text": ""})
         link["count"] += 1
@@ -136,7 +143,7 @@ def join(
             for project in {(rows.get(sender) or {}).get("project"), rows[to].get("project")} - {None}:
                 hour[project] = hour.get(project, 0) + 1
     ordered = sorted(links.values(), key=lambda link: (-link["last"], link["from"], link["to"], link["kind"]))
-    return {"links": ordered, "hour": dict(sorted(hour.items())), "unplaced": unplaced, "fault": fault}
+    return {"links": ordered, "hour": dict(sorted(hour.items())), "unplaced": unplaced, "gone": sorted(gone.values(), key=lambda g: -g["last"]), "fault": fault}
 
 
 class Links:

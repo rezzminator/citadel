@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { blank, fold } from './store.js';
 import { arrange, housesOf, messageOf, OUTER, quartersOf, roadOf, towerBlocks } from './layout.js';
 
 const NOW = 2_000_000_000;
@@ -144,4 +145,22 @@ test('the conversation takes at most 30 % of a 1512 window and up, and its speec
   expect(value('--read')).toBe('var(--u)');
   for (const width of [1512, 1920, 2560, 5120]) expect(at(value('--col'), width) / width).toBeLessThanOrEqual(0.3);
   for (const width of [390, 1080, 1512, 5120]) expect(at(value('--u'), width)).toBeGreaterThanOrEqual(13);
+});
+
+test.each([
+  ['beside a known one', 'idle', NOW - HOUR, HOUR, 'longest idle: 60 minutes'],
+  ['alone', 'idle', null, Infinity, 'idle since when unknown'],
+])('a chat idle since nobody knows when is never drawn as fresh: %s', (_, state, known, age, words) => {
+  const rows = new Map([['m:1', { id: 'm:1', name: 'unseen', project: 'atlas', state, since: null }]]);
+  if (known) rows.set('m:2', { id: 'm:2', name: 'seen', project: 'atlas', state: 'idle', since: known });
+  const quarters = quartersOf(rows, NOW);
+  expect([quarters[0].age, arrange(quarters, VIEW, { font: 12.8, measure }).walls.at(-1).words]).toEqual([age, words]);
+  expect(quarters[0].chats.find((c) => c.id === 'm:1').age).toBe(Infinity);
+});
+
+test('a chat that ended leaves the picture', () => {
+  const row = (id) => ({ id, name: id, project: 'atlas', state: 'working', since: NOW });
+  const state = fold(blank(), { seq: 1, t: NOW, kind: 'fleet.snapshot', chats: [row('m:1'), row('m:2')], failures: [] });
+  fold(state, { seq: 2, t: NOW, kind: 'fleet.change', chat: 'm:1', row: null });
+  expect(quartersOf(state.rows, NOW).flatMap((q) => q.chats.map((c) => c.id))).toEqual(['m:2']);
 });

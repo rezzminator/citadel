@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import stat
+import time
 
 import pytest
 
@@ -84,9 +85,9 @@ RESOLVED = [
 
 REFUSED = [
     ("ui flow", "More than one chat fits “ui flow”: machine-one:UI_FLOW, machine-two:UI_FLOW. Name the machine or point at one."),
-    ("al", "No chat is called “al”. Closest: machine-one:alpha, machine-one:alpha_drafts."),
-    ("b", "No chat is called “b”. Closest: machine-one:beta, machine-one:beta drafts."),
-    ("payroll", "No chat is called “payroll”."),
+    ("al", "No chat is called “al”. Closest: machine-one:alpha, machine-one:beta, machine-one:alpha_drafts."),
+    ("b", "No chat is called “b”. Closest: machine-one:beta, machine-one:beta drafts, machine-one:UI_FLOW."),
+    ("payroll", "No chat is called “payroll”. Closest: machine-one:kappa notes files, machine-one:alpha, machine-one:gamma:rr."),
     ("this", "No chat is pointed at: say which chat you mean."),
     ("", "No chat is pointed at: say which chat you mean."),
 ]
@@ -119,7 +120,7 @@ def test_resolve_lets_the_pointed_chat_settle_a_name_on_two_machines():
 def test_resolve_names_the_closest_chats_when_none_fits():
     with pytest.raises(chats.NoSuchChat) as refused:
         chats.resolve("gama", [row("machine-one", "delta"), row("machine-one", "gamma:rr")], None)
-    assert str(refused.value) == "No chat is called “gama”. Closest: machine-one:gamma:rr."
+    assert str(refused.value) == "No chat is called “gama”. Closest: machine-one:gamma:rr, machine-one:delta."
 
 
 LISTING = {
@@ -134,7 +135,7 @@ LISTING = {
             "lastPrompt": "p" * 250,
         },
         {"machine": "machine-two", "name": "beta", "session": "beta", "state": "idle", "presence": "native", "dir": None},
-        # a pane with no chat in it: nothing to read or send to, so the fleet leaves it out
+        # a live chat without a name: shown by its project
         {"machine": "machine-one", "name": "", "session": "/run/herdr.sock", "state": "idle", "presence": "native", "dir": "~/projects/x"},
     ],
     "failures": [],
@@ -147,6 +148,7 @@ def test_list_reads_every_chat_of_every_machine(pfm):
     assert rows == [
         {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "working", "dir": "~/projects/x", "project": "x", "last_prompt": "p" * 200},
         {"id": "machine-two:beta", "machine": "machine-two", "name": "beta", "state": "idle", "dir": None, "project": None, "last_prompt": None},
+        {"id": "machine-one:(unnamed x)", "machine": "machine-one", "name": "unnamed chat in x", "state": "idle", "dir": "~/projects/x", "project": "x", "last_prompt": None},
     ]
     assert failures == []
     assert pfm.calls() == [["chat", "ls", "--all", "--json"]]
@@ -360,3 +362,43 @@ def test_a_watcher_line_nobody_knows_is_an_error(line):
     with pytest.raises(chats.ChatError) as unknown:
         chats.parse_watch(line)
     assert str(unknown.value) == f"pfm chat watch printed an unknown line: {line!r}"
+
+
+def test_a_live_chat_without_a_name_is_listed_and_spoken_of_and_an_entry_with_no_chat_is_not(monkeypatch):
+    listed = [
+        {"machine": "machine-two", "name": "", "state": "idle", "dir": "~/projects/leetcode", "lastPrompt": "fix the crawler that starves"},
+        {"machine": "machine-two", "name": "", "state": "idle", "dir": "~/projects/leetcode"},
+        {"machine": "machine-two", "name": "(no prompt)", "state": "unknown"},
+    ]
+
+    async def answer(*args, **kwargs):
+        return {"chats": listed}
+
+    monkeypatch.setattr(chats, "_json", answer)
+    rows, _ = asyncio.run(chats.list())
+    assert [(r["id"], r["name"]) for r in rows] == [
+        ("machine-two:(unnamed leetcode)", "unnamed chat in leetcode: fix the crawler that starves"),
+        ("machine-two:(unnamed leetcode 2)", "unnamed chat 2 in leetcode"),
+    ]
+    for spoken in ("unnamed chat in leetcode", "the crawler that starves"):
+        assert chats.resolve(spoken, rows, None) == "machine-two:(unnamed leetcode)"
+    with pytest.raises(chats.ChatError, match="no name yet"):
+        asyncio.run(chats.status(rows[0]["id"]))
+
+
+def test_a_name_nothing_carries_is_answered_with_the_three_closest():
+    rows = [{"id": f"m:{n}", "machine": "m", "name": n} for n in ("IRONMAN", "BLOG", "trading", "RELEASE")]
+    with pytest.raises(chats.NotListed) as said:
+        chats.resolve("zzz ironing", rows, None)
+    assert str(said.value).split("Closest: ")[1].rstrip(".").split(", ")[0] == "m:IRONMAN"
+    assert len(str(said.value).split("Closest: ")[1].split(", ")) == 3
+
+
+def test_the_transcripts_size_is_its_newest_copys(tmp_path, monkeypatch):
+    for age, folder, size in ((1000, "old", 6), (10, "new", 65)):
+        path = tmp_path / folder / "p" / "s1.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("x" * size)
+        os.utime(path, (time.time() - age, time.time() - age))
+    monkeypatch.setenv("CITADEL_TRANSCRIPTS", f"{tmp_path / 'old'}:{tmp_path / 'new'}")
+    assert chats.work({"session_id": "s1"}) == 65

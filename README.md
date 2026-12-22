@@ -142,7 +142,9 @@ One fortress holds the whole fleet; `?` on the page says what each part is.
   its own, on a port of its own, and breaks its microphone in every way above.
   Each run prints heard, answered, the median time to the answer and its tokens;
   the first failed run is the last. It needs a built page and spends about
-  85,000 tokens and 13 minutes a run; part names run only those.
+  85,000 tokens and 13 minutes a run; part names run only those. While your own
+  engine runs, pass `--respect {its state folder}/journal`: no run starts while a
+  call is open there.
 
 ## The window and the app
 
@@ -209,6 +211,8 @@ minute, requests a day) from the usage the model reports, and shows what is
 used, what is left, and when it comes back. `citadel status` prints the same
 line, and the voice answers "how much is left" with its `limit` tool. When the
 provider refuses for a limit, the meter learns the real line from the refusal.
+"Left" counts from the published figure; a minute that passed above it is shown
+as that, never as a limit.
 
 ## Memory
 
@@ -224,8 +228,9 @@ and the next step. The voice writes it as you speak, and when a call's context
 reaches 70% of the model's window (`CITADEL_COMPACT_AT` overrides, in tokens) a
 cheap text model updates it from the conversation and the session starts afresh
 from it at the next quiet moment. A tab whose session cannot be resumed starts at
-once and the same update runs beside the talk; hanging up or a failure leaves the
-memory as it was for the next call. A 429, 500 or 503 is waited out for up to 5
+once and the same update runs beside the talk. An update under way runs on and is
+stored when you hang up, mute or switch tabs; a failure, a reset of the tab or
+the engine stopping leaves the memory as it was. A 429, 500 or 503 is waited out for up to 5
 minutes, and the page shows any error as one plain sentence, the raw one in the
 engine log. It is kept in `{state}/memory/`, and a tab's next fresh call starts
 with it.

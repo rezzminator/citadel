@@ -173,7 +173,7 @@ class Ledger:
         elif kind == "fleet.snapshot":
             self._faults = {f["machine"]: f["error"] for f in event["failures"]}
         elif kind == "fleet.links":
-            self._links = {k: event[k] for k in ("links", "hour", "unplaced", "fault")}
+            self._links = {k: event.get(k, []) if k == "gone" else event[k] for k in ("links", "hour", "unplaced", "gone", "fault")}
 
     def _item(self, items: list[dict[str, Any]], event: dict[str, Any]) -> None:
         n, op = event["n"], event["op"]
@@ -260,20 +260,24 @@ class Ledger:
         def liveliness(project: str | None) -> tuple:
             chats = by_project[project]
             working = sum(row["state"] == "working" for row in chats)
-            alive = [row["since"] for row in chats if row["state"] != "dead"]
+            alive = [row["since"] for row in chats if row["state"] != "dead" and row["since"] is not None]
             return (-hour.get(project or "", 0), -working, -max(alive, default=0.0), project is None, project or "")
 
         machines = {row["machine"] for row in rows} | set(faults)
-        lines = [f"The fleet map now ({len(rows)} chats in {len(by_project)} projects on {len(machines)} machines; liveliest project first; a chat is name · machine · state since when):"]
+        lines = [f"The fleet map now ({len(rows)} chats in {len(set(by_project) - {None})} projects on {len(machines)} machines; liveliest project first; a chat is name · machine · state since when):"]
         lines += [f"{machine} could not be listed: {error}" for machine, error in sorted(faults.items())]
         for project in sorted(by_project, key=liveliness):
             busy = hour.get(project or "", 0)
             lines.append((project or "(no folder)") + (f" ({busy} messages this hour)" if busy else ""))
             chats = by_project[project]
-            for row in sorted((r for r in chats if r["state"] != "dead"), key=lambda r: (-r["since"], r["name"])):
+            for row in sorted((r for r in chats if r["state"] != "dead"), key=lambda r: (-(r["since"] or 0), r["name"])):
                 gist = (storylines.get(row["id"]) or {}).get("gist")
                 said = f'You last said: "{_short(gist["text"], FLEET_GIST)}"' if gist else "not read yet"
-                lines.append(f"  {row['name']} · {row['machine']} · {row['state']} since {_when(row['since'], now)}" + (f" · {said}" if history else ""))
+                if row["since"] is not None:
+                    state = f"{row['state']} since {_when(row['since'], now)}"
+                else:
+                    state = row["state"] if row["state"] == "working" else f"{row['state']}, since when unknown"
+                lines.append(f"  {row['name']} · {row['machine']} · {state}" + (f" · {said}" if history else ""))
             dead = sorted(row["name"] for row in chats if row["state"] == "dead")
             if dead:
                 lines.append(f"  {len(dead)} dead: {', '.join(dead)}")
@@ -356,13 +360,16 @@ def _link_lines(links: dict[str, Any] | None, names: dict[str, str], now: float,
         return []
     if links["fault"]:
         return [f"Messages between chats unknown: {links['fault']}"]
-    shown = [link for link in links["links"] if link["last"] >= now - LINKS_SHOWN]
+    shown = [link for link in [*links["links"], *links.get("gone", ())] if link["last"] >= now - LINKS_SHOWN]
     if not shown:
         return []
     head = "Messages between chats, last hour (counts over a day):"
     lines = []
     for link in sorted(shown, key=lambda link: -link["last"]):
-        sender, receiver = (names.get(link[end], "Citadel" if link[end] == "citadel" else link[end]) for end in ("from", "to"))
+        sender, receiver = (
+            f"{link[end + '_name']} (no longer listed)" if link[end] is None else names.get(link[end], "Citadel" if link[end] == "citadel" else link[end])
+            for end in ("from", "to")
+        )
         did = f"started {receiver}" if link["kind"] == "spawn" else f"sent {receiver} {link['count']} message{'s' * (link['count'] != 1)}"
         lines.append(f'  {sender} {did}, last {_clock(link["last"])}: {quoted(_short(" ".join(link["text"].split()), LINK_TEXT))}')
     while lines and len(head) + sum(len(line) + 1 for line in lines) + 1 > room:

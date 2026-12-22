@@ -1,7 +1,7 @@
 """The hearing's exam: spoken sentences go the owner's whole way (a browser's microphone, the page, WebRTC, the engine,
 the real voice model), and each must be heard and answered.
 
-    uv run python tests/hearing_exam.py [PART …] [--port 4811] [--runs 1]
+    uv run python tests/hearing_exam.py [PART …] [--port 4811] [--runs 1] [--respect FOLDER]
 
 Every part, or only those named (see PARTS), `--runs` times over, each run on a fresh engine and browser; it stops at the
 first run that fails. It opens real sessions on the owner's key (about 85,000 tokens and 13 minutes for all parts), so pytest does not collect
@@ -17,6 +17,9 @@ context; CITADEL_WINDOW_TOKENS sets another.
 
 CITADEL_EXAM_BROWSER names a Chromium browser (default: Brave, then Chrome); CITADEL_EXAM_KEEP a new folder that keeps
 each run's journal and engine log; CITADEL_EXAM_WHOLE=1 gives the voice its own instruction and tools.
+
+The exam shares the key's quota with the owner's own engine and can break his call. `--respect FOLDER` names that
+engine's journal folder: no run starts, and no further sentence is said, while the last call there has not ended.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ import time
 import urllib.request
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import websockets
@@ -174,6 +178,27 @@ def matches(said: str, heard: str) -> bool:
     return sum(word in got for word in wanted) * 2 >= len(wanted)
 
 
+def journalled(folder: Path) -> list[dict]:
+    """The events of the journal in `folder`, oldest first."""
+    found = []
+    for file in sorted(folder.glob("*.jsonl")):
+        for line in file.read_text(encoding="utf-8").splitlines():
+            with contextlib.suppress(ValueError):  # the line being written now
+                found.append(json.loads(line))
+    return found
+
+
+def respect(journal: Path | None) -> None:
+    """Ends the exam while a call is open in `journal`, the folder of the owner's engine; None: nothing to respect."""
+    if journal is None:
+        return
+    if not any(journal.glob("*.jsonl")):
+        raise SystemExit(f"no journal in {journal}: whether a call is open cannot be told, so no live run")
+    calls = [e["kind"] for e in journalled(journal) if e.get("kind") in ("call.start", "call.end")]
+    if calls[-1:] == ["call.start"]:
+        raise SystemExit(f"a call is open in {journal}: no live run while the owner is on it")
+
+
 # -- the engine, in its own process so that it can be restarted -------------------------------------------------------
 
 
@@ -181,7 +206,7 @@ def engine_run(state: str, token: str, port: int) -> None:
     import uvicorn
     from exam import Chats
 
-    from citadel import tools, voice
+    from citadel import news, tools, voice
     from citadel.server import Engine, app_make, log_setup
 
     async def nothing_new(*_: object, **__: object) -> dict:
@@ -190,6 +215,7 @@ def engine_run(state: str, token: str, port: int) -> None:
     if not os.environ.get("CITADEL_EXAM_WHOLE"):  # set: his own instruction and tools, at ten times the tokens
         voice.instruction = lambda orders: INSTRUCTION
         tools.offered = lambda: []
+    news.keyboard = SimpleNamespace(chat_at=lambda: None)  # as the tests: no look at which chat he types in
     log_setup(Path(state) / "engine.log")
     engine = Engine(Path(state), port, token=token, chats=Chats())
     engine.adapter.text = nothing_new  # no compaction: the voice model alone is asked
@@ -264,8 +290,8 @@ class Browser:
 
 
 class Exam:
-    def __init__(self, folder: Path, browser: Browser, port: int) -> None:
-        self.folder, self.browser, self.port = folder, browser, port
+    def __init__(self, folder: Path, browser: Browser, port: int, respected: Path | None) -> None:
+        self.folder, self.browser, self.port, self.respected = folder, browser, port, respected
         self.window = os.environ.get("CITADEL_WINDOW_TOKENS") or ("" if os.environ.get("CITADEL_EXAM_WHOLE") else str(WINDOW))  # empty: his own calls' window
         self.state, self.token = folder / "state", f"exam-{os.getpid()}"
         self.state.mkdir()
@@ -278,7 +304,7 @@ class Exam:
     async def engine_start(self) -> None:
         if await self._serving():
             raise SystemExit(f"port {self.port} is taken: another exam or engine runs there")
-        env = {**os.environ, "CITADEL_WAKE_WORD": "0", "CITADEL_LOG_DIR": str(self.state), "CITADEL_WINDOW_TOKENS": self.window}
+        env = {**os.environ, "CITADEL_WAKE_WORD": "0", "CITADEL_LOG_DIR": str(self.state), "CITADEL_PFM_DB": str(self.state / "no-pfm.db"), "CITADEL_WINDOW_TOKENS": self.window}
         self.engine = subprocess.Popen([sys.executable, __file__, "--engine", str(self.state), self.token, str(self.port)], env=env)
         await until(self._serving, "the engine starting", 90)
 
@@ -294,12 +320,7 @@ class Exam:
             self.engine = None
 
     def events(self) -> list[dict]:
-        found = []
-        for file in sorted((self.state / "journal").glob("*.jsonl")):
-            for line in file.read_text(encoding="utf-8").splitlines():
-                with contextlib.suppress(ValueError):  # the line being written now
-                    found.append(json.loads(line))
-        return found
+        return journalled(self.state / "journal")
 
     def seq(self) -> int:
         return max((e["seq"] for e in self.events()), default=0)
@@ -359,6 +380,7 @@ class Exam:
             self.missed(f"the microphone is well again, the page still says {await self.warning()!r}")
 
     async def say(self, text: str, level: float = VOICE) -> None:
+        respect(self.respected)
         sound = spoken(self.folder, text, SPEAKERS[len(self.rows) % len(SPEAKERS)])
         before = self.seq()
         await self.browser.run(f"exam.say({json.dumps(at(sound, level))})")
@@ -527,13 +549,13 @@ class Exam:
 PARTS = {name: getattr(Exam, name) for name in ("sentences", "reload", "restart", "quiet", "noisy", "roar", "dead", "stuck", "unplugged", "tabs", "mute", "busy", "silence")}
 
 
-async def sit(parts: list[str], port: int, run: int) -> bool:
+async def sit(parts: list[str], port: int, run: int, respected: Path | None) -> bool:
     """One run; whether all of it passed."""
     with tempfile.TemporaryDirectory(prefix="citadel-hearing-", ignore_cleanup_errors=True) as made:
         folder = Path(os.environ.get("CITADEL_EXAM_KEEP") or made) / f"run-{run}"
         folder.mkdir(parents=True)
         async with Browser(folder, port + 1000) as browser:
-            exam = Exam(folder, browser, port)
+            exam = Exam(folder, browser, port, respected)
             try:
                 await exam.engine_start()
                 await exam.open()
@@ -551,12 +573,14 @@ def main() -> int:
     parser.add_argument("part", nargs="*", help=f"of {', '.join(PARTS)}; none: all")
     parser.add_argument("--port", type=int, default=4811, help="the engine's port; the browser's is 1000 above it")
     parser.add_argument("--runs", type=int, default=1, help="how many times over; the first failed run is the last")
+    parser.add_argument("--respect", type=Path, help="the journal folder of the owner's engine: no live run while a call is open there")
     asked = parser.parse_args()
     if unknown := [name for name in asked.part if name not in PARTS]:
         parser.error(f"no part {unknown[0]!r}; the parts are {', '.join(PARTS)}")
     for run in range(1, asked.runs + 1):
+        respect(asked.respect)
         print(f"== run {run} of {asked.runs}", flush=True)
-        if not asyncio.run(sit(asked.part, asked.port, run)):
+        if not asyncio.run(sit(asked.part, asked.port, run, asked.respect)):
             print(f"stopped: run {run} of {asked.runs} failed")
             return 1
     return 0

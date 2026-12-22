@@ -4,7 +4,8 @@
 - resolve: a spoken chat name and the fleet's rows -> one chat id, or NoSuchChat naming the closest.
 - way_back: how a chat of a machine reaches this one's `citadel` command.
 - project, project_root: the project a chat's folder belongs to, and that project's folder.
-- work: the transcript size of a chat on this machine.
+- work: the transcript size of a chat on this machine, of its newest copy.
+- turn_started: pfm's `turn_started_at` as epoch seconds. unnamed: whether an id is of a chat pfm lists without a name.
 - watching: pfm's watcher over every chat of this machine, line by line; parse_watch reads a line.
 - asks: whether a chat at rest finished, waits on him, or was stopped, from its status.
 - dialog: the question on a chat's screen, which its transcript holds only once it is answered.
@@ -24,6 +25,7 @@ import re
 import signal
 from collections.abc import AsyncIterator
 import time
+from datetime import datetime
 from typing import Any
 
 from loguru import logger
@@ -49,13 +51,31 @@ _UNKNOWN = ("unconfirmed", "could not confirm", "do not retry blindly", "submit 
 # pfm left alone outlives its reader.
 _TETHER = '"$@" </dev/null & exec >&-; cat >/dev/null; kill -9 0'
 _WATCH_STATES = {"WORKING": "working", "IDLE": "idle", "BLOCKED": "blocked", "QUIET": "quiet", "EXIT": "dead", "DEAD": "dead"}
-_WATCH_FIELD = re.compile(r' (idle_seconds|quiet_seconds|error|lost_note|state_source)=("(?:[^"\\]|\\.)*"|\S+)$')
+_WATCH_FIELD = re.compile(r' (idle_seconds|turn_started_at|quiet_seconds|error|lost_note|state_source)=("(?:[^"\\]|\\.)*"|\S+)$')
 _CHOICE = re.compile(r"^\s*❯\s*\d+\.\s")
 _CHOICE_FOOT = re.compile(r"(enter to select|esc to cancel)", re.IGNORECASE)
 _RULE = re.compile(r"^\s*[─━╌]{10,}")
 _QUESTION = re.compile(r'"question":\s*"((?:[^"\\]|\\.)*)')
 _WORKTREES = ("/.claude/worktrees/", "/.worktrees/")
 HOME_PROJECT = "home"
+_UNNAMED = "(unnamed"  # how the id of a chat without a name begins: pfm gives no handle to reach it by
+_NO_CHAT = "(no prompt)"  # pfm's name for an entry with no transcript
+_FIRST_WORDS = 8
+
+
+def unnamed(chat_id: str) -> bool:
+    return chat_id.partition(":")[2].startswith(_UNNAMED)
+
+
+def turn_started(value: Any) -> float | None:
+    """An RFC 3339 stamp as epoch seconds; None when absent or unreadable."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        logger.warning(f"pfm's turn_started_at is no RFC 3339 time: {value!r}")
+        return None
 
 
 def project_root(folder: str | None) -> str | None:
@@ -154,21 +174,32 @@ async def list() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:  # noqa: 
     data = await _json("ls", "--all", "--json", timeout=LIST_TIMEOUT)
     if not isinstance(data, dict) or not isinstance(data.get("chats"), _list):
         raise ChatError(f"the chat listing has an unknown shape: {json.dumps(data)[:200]}")
-    rows = []
+    rows: _list[dict[str, Any]] = []
+    nameless: dict[tuple[str, str], int] = {}  # (machine, project) -> how many without a name so far
     for chat in data["chats"]:
         if not isinstance(chat, dict) or not all(isinstance(chat.get(field), str) for field in ("machine", "name", "state")):
             raise ChatError(f"the chat listing holds a row without machine, name or state: {json.dumps(chat)[:200]}")
-        if not chat["name"]:  # a pane with no chat in it: no name to read it by or send it to
+        if chat["name"] == _NO_CHAT and chat["state"] == "unknown":  # no pane and no transcript
             continue
-        prompt = chat.get("lastPrompt")
+        prompt, name = chat.get("lastPrompt"), chat["name"]
+        of = project(chat.get("dir"))
+        ident = name
+        if not name:
+            if chat["state"] in ("dead", "lost") or not of:  # nothing live to speak of
+                continue
+            n = nameless[(chat["machine"], of)] = nameless.get((chat["machine"], of), 0) + 1
+            number = f" {n}" if n > 1 else ""
+            ident = f"{_UNNAMED} {of}{number})"  # stays while its words change
+            words = " ".join(prompt.split()[:_FIRST_WORDS]) if isinstance(prompt, str) else ""
+            name = f"unnamed chat{number} in {of}" + (f": {words}" if words else "")
         rows.append(
             {
-                "id": f"{chat['machine']}:{chat['name']}",
+                "id": f"{chat['machine']}:{ident}",
                 "machine": chat["machine"],
-                "name": chat["name"],
+                "name": name,
                 "state": chat["state"],
                 "dir": chat.get("dir"),
-                "project": project(chat.get("dir")),
+                "project": of,
                 "last_prompt": prompt[:ROW_PROMPT] if isinstance(prompt, str) else None,
             }
         )
@@ -186,6 +217,8 @@ async def here() -> str:
 
 
 async def address(chat_id: str) -> str:
+    if unnamed(chat_id):
+        raise ChatError("this chat has no name yet, and pfm gives no other handle to read it or send to it")
     machine, _, name = chat_id.partition(":")
     return name if machine == await here() else chat_id
 
@@ -342,10 +375,10 @@ def work(status_object: dict[str, Any]) -> int | None:
     if not isinstance(session, str) or not session or "/" in session:
         return None
     roots = os.environ.get("CITADEL_TRANSCRIPTS", "~/.claude/projects:~/.cc/*/projects").split(":")
+    found: _list[str] = []
     for root in roots:
-        for path in glob.glob(os.path.join(os.path.expanduser(root), "*", f"{session}.jsonl")):
-            return os.path.getsize(path)
-    return None
+        found += glob.glob(os.path.join(os.path.expanduser(root), "*", f"{session}.jsonl"))
+    return os.path.getsize(max(found, key=os.path.getmtime)) if found else None
 
 
 def _said(text: str) -> str:
@@ -377,6 +410,8 @@ def resolve(spoken: str, rows: Any, pointed: str | None) -> str:
         or [row for row in pool if _said(row["name"]) == low]
         or [row for row in pool if _said(row["name"]).startswith(low) or low.startswith(_said(row["name"]))]
     )
+    if not hits and len(low) >= 8:  # a chat without a name is also spoken of by its words alone
+        hits = [row for row in pool if unnamed(row["id"]) and low in _said(row["name"])]
     if len({row["id"] for row in hits}) != 1:
         close = difflib.get_close_matches(low, sorted({_said(row["name"]) for row in pool}), n=2, cutoff=0.8)
         hits = [row for row in pool if _said(row["name"]) in close] if len(close) == 1 else []
@@ -387,10 +422,10 @@ def resolve(spoken: str, rows: Any, pointed: str | None) -> str:
         return pointed
     if ids:
         raise NoSuchChat(f"More than one chat fits “{spoken}”: {', '.join(ids)}. Name the machine or point at one.")
-    names = sorted({row["id"] for row in pool})
-    near = difflib.get_close_matches(spoken.strip().lower(), names, n=3, cutoff=0.4) or [
-        row["id"] for row in pool if low and low[0] == _said(row["name"])[:1]
-    ][:3]
+    by_name: dict[str, _list[str]] = {}
+    for row in pool:
+        by_name.setdefault(_said(row["name"]), []).append(row["id"])
+    near = [i for name in difflib.get_close_matches(low, sorted(by_name), n=3, cutoff=0.0) for i in sorted(by_name[name])][:3]
     tail_text = f" Closest: {', '.join(near)}." if near else ""
     raise NotListed(f"No chat is called “{spoken}”.{tail_text}")
 

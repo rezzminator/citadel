@@ -13,7 +13,7 @@ import pytest
 from microphone import RATE, Microphone, at_level, hiss, samples_of
 from test_server import TOKEN, FakeFleet, FakeLedger, FakeLinks
 
-from citadel import hearing, voice
+from citadel import compaction, hearing, voice
 from citadel.server import Engine, app_make
 from citadel.told import handed_words
 
@@ -278,3 +278,34 @@ def test_a_mute_before_the_session_reacted_opens_no_session_and_says_nothing_aga
             return muted, heard(engine)
 
     assert asyncio.run(scene()) == ((None, True, 0, True), [("main", "his words", "Heard: his words")])
+
+
+def test_a_compaction_running_when_he_mutes_runs_to_its_end_and_is_stored_once(tmp_path, monkeypatch, adapter_fake):
+    monkeypatch.setenv("CITADEL_ADAPTER", "fake")
+    monkeypatch.setenv("CITADEL_COMPACT_AT", "1200")  # every answer of the fake costs 1200
+    asked = []
+
+    async def scene():
+        gate = asyncio.Event()
+
+        async def text(self, key, system, user, schema, think=None):
+            if system != compaction.SYSTEM:
+                return {"write": []}
+            asked.append(user)
+            await gate.wait()
+            wish = {"n": 0, "title": "Ship lanes", "text": "tabs of conversations", "asked": 1, "shown": 0, "words": "", "says": "nothing"}
+            return {"wishes": [wish], "next": ""}
+
+        monkeypatch.setattr(type(adapter_fake), "text", text)
+        async with served(tmp_path) as (engine, http, _), Microphone(http) as microphone:
+            await until(lambda: engine.call, "the call opening", engine)
+            for said in range(1, 4):
+                await microphone.say(SPEECH)
+                await until(lambda: len(heard(engine)) == said and not engine.call.voice_on, "an answer to his speech", engine)
+            await until(lambda: asked, "the compaction starting", engine)
+            await http.post("/api/mute", json={"muted": True})
+            gate.set()
+            await until(lambda: engine.memory.view("main")["compacted_seq"], "the compaction being stored", engine, 5.0)
+            return [item["title"] for item in engine.memory.view("main")["goals"]], len(asked)
+
+    assert asyncio.run(scene()) == (["Ship lanes"], 1)

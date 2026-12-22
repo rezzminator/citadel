@@ -1,6 +1,7 @@
 """What reaches the page when something fails: one plain sentence; the raw error goes to the engine log alone.
 
 - cause: why a call to the provider failed, in words a non-programmer reads.
+- log: the raw error to the engine log; hands back the sentence, for a place that shows it itself.
 - say: journals the sentence as an `error` event and logs the raw error. The same sentence is journaled once
   a minute, so two failures of one cause at one moment show once.
 """
@@ -34,8 +35,13 @@ def cause(adapter: Any, raw: str) -> str:
     return "something went wrong"
 
 
-def say(journal: Any, where: str, sentence: str, raw: str, **fields: Any) -> None:
+def log(where: str, sentence: str, raw: str) -> str:
     logger.warning(key.redact(f"{where}: {raw}"))
+    return sentence
+
+
+def say(journal: Any, where: str, sentence: str, raw: str, **fields: Any) -> None:
+    log(where, sentence, raw)
     said, now = _said.setdefault(journal, {}), time.monotonic()
     if now - said.get(sentence, float("-inf")) >= ONCE:
         said[sentence] = now

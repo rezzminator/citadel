@@ -2,6 +2,7 @@
 // text it carried, every answer that came in. One element per line of the store, kept in step.
 
 import { h, clock, span, count, parts } from './dom.js';
+import { plain } from './store.js';
 
 const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', chat_rename: '✐', memory_write: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅', mute: '⊘' };
 
@@ -21,6 +22,9 @@ export function groupLines(lines) {
 }
 
 // A time is shown when two minutes or more passed since the last one shown (every line carries its time on hover).
+/** What a failed tool's card says: one plain sentence; an older journal's raw error is cut to its first. */
+export const wentWrong = (it) => plain(it.error ?? it.result ?? '');
+
 export const STAMP_S = 120;
 export const stamp = (last, t) => last == null || t - last >= STAMP_S;
 
@@ -270,12 +274,12 @@ export class Chronicle {
       who.onclick = (e) => (e.stopPropagation(), this.onChat(it.chat));
     }
     el.querySelector('.meta').textContent = [machine, it.running ? 'running' : span(it.seconds), it.running || it.ok ? null : 'failed'].filter(Boolean).join(' · ');
-    const carry = it.tool === 'chat_send' ? it.args.prompt : it.tool === 'order' ? it.args.text : it.running ? '' : it.ok ? it.result : it.error ?? it.result;
+    const carry = it.tool === 'chat_send' ? it.args.prompt : it.tool === 'order' ? it.args.text : it.running ? '' : it.ok ? it.result : wentWrong(it);
     el.querySelector('.carry').textContent = carry ?? '';
     const more = el.querySelector('.more');
     more.replaceChildren(block('what the voice asked for', JSON.stringify(it.args ?? {}, null, 2)));
-    if (!it.running) more.append(block(it.ok ? 'what the voice received' : 'what went wrong', (it.ok ? it.result : it.error ?? it.result) ?? ''));
-    if (it.full) more.append(block(`the whole text, uncut (${count(it.full.length)} characters; the voice received ${count(it.result.length)})`, it.full));
+    if (!it.running) more.append(block(it.ok ? 'what the voice received' : 'what went wrong', (it.ok ? it.result : wentWrong(it)) ?? ''));
+    if (it.full && it.ok) more.append(block(`the whole text, uncut (${count(it.full.length)} characters; the voice received ${count(it.result.length)})`, it.full));
     if (it.lag != null) more.append(h('p', { class: 'note' }, `started ${it.lag.toFixed(1)} s after you finished speaking · ${clock(it.t)}`));
   }
 }

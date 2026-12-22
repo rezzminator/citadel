@@ -10,7 +10,7 @@ export const kindOf = (state) =>
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 /** Seconds since this chat last did anything; a working chat is doing it now. */
-export const idleFor = (row, now) => (row.state === 'working' ? 0 : Math.max(0, now - (row.since ?? now)));
+export const idleFor = (row, now) => (row.state === 'working' ? 0 : row.since == null ? Infinity : Math.max(0, now - row.since)); // Infinity: nobody knows since when
 
 /** The round times a wall may stand for. */
 export const ROUND = [
@@ -51,13 +51,13 @@ export function quartersOf(rows, now) {
 /** The longest any live chat has been idle: what the outermost wall stands for. */
 export function longestIdle(quarters) {
   let max = 0;
-  for (const q of quarters) for (const c of q.chats) if (c.kind !== 3 && c.age > max) max = c.age;
+  for (const q of quarters) for (const c of q.chats) if (c.kind !== 3 && c.age > max && c.age < Infinity) max = c.age;
   return max;
 }
 
 /** 0 at now, 1 at `max` seconds, logarithmic in between, so minutes and weeks are both readable. */
 export function timeScale(max) {
-  if (!(max > 0)) return () => 0;
+  if (!(max > 0)) return (age) => (age === Infinity ? 1 : 0);
   const tau = clamp(max / 400, 120, 21600);
   const whole = Math.log1p(max / tau);
   return (age) => clamp(Math.log1p(Math.max(0, age) / tau) / whole, 0, 1);
@@ -250,7 +250,8 @@ export function wallsOf(places, frame, longest, scale) {
     if (free[0] && Math.abs(free[0].rho - at) < 0.14) walls.push(free[0]);
   }
   walls.sort((a, b) => a.rho - b.rho);
-  const words = !places.length ? 'no chats yet' : longest < 1 ? 'all at work now' : `longest idle: ${ageWords(longest)}`;
+  const unknown = places.some((p) => p.chats.some((c) => c.kind !== 3 && c.age === Infinity));
+  const words = !places.length ? 'no chats yet' : longest >= 1 ? `longest idle: ${ageWords(longest)}` : unknown ? 'idle since when unknown' : 'all at work now';
   return [...walls.map(({ age, words: w, rho }) => ({ age, words: w, rho })), { age: longest, words, rho: OUTER, outer: true }];
 }
 
