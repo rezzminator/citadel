@@ -59,6 +59,36 @@ test('a quarter stands by its freshest chat: clearly fresher is never farther fr
   expect(out).toEqual([]);
 });
 
+test('the same fleet in another order stands in the same places', () => {
+  const rows = fleet(SIZES, AGES);
+  const places = (given) => arrange(quartersOf(given, NOW), VIEW, { font: 12.8, measure }).places;
+  expect(places(new Map([...rows].reverse()))).toEqual(places(rows));
+});
+
+test('a reloaded page, given the places it kept, stands every project where it was', () => {
+  const rows = fleet(SIZES, AGES);
+  const options = { font: 12.8, measure };
+  // places with a past: a project that stood here before has since gone
+  const before = arrange(quartersOf(fleet([...SIZES, 4], [...AGES, 30]), NOW), VIEW, options);
+  const running = arrange(quartersOf(rows, NOW), VIEW, { ...options, previous: new Map(before.places.map((p) => [p.key, p])) });
+  const kept = JSON.parse(JSON.stringify(running.places.map((p) => [p.key, { theta: p.theta, rho: p.rho, want: p.want }])));
+  const reloaded = arrange(quartersOf(new Map([...rows].reverse()), NOW + 5), VIEW, { ...options, previous: new Map(kept) });
+  const stands = (layout) => layout.places.map((p) => [p.key, p.x, p.y]);
+  expect(stands(reloaded)).toEqual(stands(running));
+});
+
+test.each([
+  ['the same as when it was placed: it stays on that spot', 0, [0.8, 0.3]],
+  ['just inside the step a wall is searched by: it stays', -0.019, [0.8, 0.3]],
+  ['moved on by more than a step: it is placed again, on the same side', -0.021, [0.9, 0.4]],
+])('a project whose time asks %s', (_, drift, [rho, theta]) => {
+  const rows = fleet([2], [HOUR]);
+  const [first] = arrange(quartersOf(rows, NOW), VIEW, { font: 12.8, measure }).places;
+  const kept = new Map([[first.key, { theta: 0.3, rho: 0.8, want: first.want + drift }]]);
+  const [again] = arrange(quartersOf(rows, NOW), VIEW, { font: 12.8, measure, previous: kept }).places;
+  expect([Math.round(again.rho * 10) / 10, Math.round(again.theta * 10) / 10]).toEqual([rho, theta]);
+});
+
 test('the road from the tower to the gate is left open, so the walls read as one scale of time', () => {
   const layout = arrange(quartersOf(fleet(SIZES, AGES), NOW), VIEW, { font: 12.8, measure });
   const road = roadOf(layout.frame, 12.8);

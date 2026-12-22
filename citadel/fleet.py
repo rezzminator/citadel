@@ -21,7 +21,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from citadel.chats import ChatError
+from citadel import faults
+from citadel.chats import ChatError, Unanswered
 from citadel.watcher import Watcher
 
 log = logging.getLogger("citadel.fleet")
@@ -104,7 +105,7 @@ class Fleet:
                 listed, failures = await self.chats.list()
             except ChatError as error:
                 if str(error) != self._listing_error:  # once, not every few seconds
-                    self.journal.append("error", where="fleet", text=f"The chat list could not be read: {error}")
+                    faults.say(self.journal, "fleet", "I cannot read the list of your chats right now. I keep trying.", f"The chat list could not be read: {error}")
                 self._listing_error = str(error)
                 raise
             self._listing_error = None
@@ -321,27 +322,33 @@ class Fleet:
                     return  # it went on: the end of that turn is told
             status = await self._status(chat)
             how, text = self.chats.asks(status)
+            if guessed and status and status.get("last") == self._last.get(chat):
+                return
+            if how == "finished":
+                try:
+                    async with self._reads:
+                        text = await self.chats.last(chat)
+                except Unanswered:  # nothing failed: its transcript may lag
+                    how = "unread"
+                    continue
+                except ChatError as error:
+                    faults.say(self.journal, "fleet", f"I could not read what {chat.split(':', 1)[-1]} answered. Ask me to read it again.", f"The answer of {chat} could not be read: {error}")
+                    self._halted(chat, "unread", "")
+                    return
             if how not in ("open", "unwritten"):
                 break
             asked = await self._dialog(chat)
             if asked is not None:
                 how, text = "waits", asked or text
                 break
-        if guessed and status and status.get("last") == self._last.get(chat):
-            return
-        if how in ("waits", "open"):
+        if how == "unread":
+            self._halted(chat, "unread", "")
+        elif how in ("waits", "open"):
             if self._heard.get(chat) in RESTED:
                 # shortcut: a dialog he dismisses leaves the row blocked until the chat's next turn; upgrade when pfm reports dialogs
                 self._show(chat, "blocked", self._clock())
                 self._halted(chat, "waits", text)
         elif how == "finished":
-            try:
-                async with self._reads:
-                    text = await self.chats.last(chat)
-            except ChatError as error:
-                self.journal.append("error", where="fleet", text=f"The answer of {chat} could not be read: {error}")
-                self._halted(chat, "unread", "")
-                return
             self.journal.append(
                 "chat.answered",
                 chat=chat,
@@ -398,7 +405,7 @@ class Fleet:
                     pass  # journaled once by refresh
                 except Exception as error:  # the watcher outlives any one listing's surprise
                     log.exception("fleet listing failed")
-                    self.journal.append("error", where="fleet", text=f"The fleet watcher failed: {error}")
+                    faults.say(self.journal, "fleet", "Watching your chats hit a problem. I keep trying.", f"The fleet watcher failed: {error}")
                 try:
                     await asyncio.wait_for(self._poke.wait(), seconds)
                 except asyncio.TimeoutError:
@@ -423,4 +430,4 @@ class Fleet:
                     version = now
                     self._poke.set()
         except sqlite3.Error as error:
-            self.journal.append("error", where="fleet", text=f"crosschat's database could not be watched: {error}")
+            faults.say(self.journal, "fleet", "I may notice changes in your chats a little later than usual.", f"crosschat's database could not be watched: {error}")

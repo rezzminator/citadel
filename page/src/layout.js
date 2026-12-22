@@ -147,6 +147,7 @@ const overlaps = (a, b, gap) => a.x < b.x + b.w + gap && a.x + a.w + gap > b.x &
 const box = (x, y, w, h) => ({ x: x - w / 2, y: y - h / 2, w, h });
 const turn = (a, b) => Math.abs(((a - b + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
 const GOLDEN = Math.PI * (3 - Math.sqrt(5));
+const STEP = 0.02; // how far apart the walls are searched
 
 // One pass: every quarter as far out as its time asks, or the nearest free ground to it; fresher never outside staler.
 function place(quarters, sizes, view, frame, scale, previous, gap, road) {
@@ -160,24 +161,32 @@ function place(quarters, sizes, view, frame, scale, previous, gap, road) {
     const floor = fresher.length ? Math.max(...fresher.map((p) => p.rho)) + 0.012 : 0.2;
     const before = previous?.get(q.key);
     const prefer = before?.theta ?? (Math.PI * 0.92 + names.indexOf(q.key) * GOLDEN) % (Math.PI * 2);
+    const free = (rho, theta) => {
+      const at = onWall(frame, rho, theta);
+      const b = box(at.x, at.y, size.w, size.h);
+      if (b.x < view.x + 4 || b.y < view.y + 2 || b.x + b.w > view.x + view.w - 4 || b.y + b.h > view.y + view.h - 20) return null;
+      return taken.some((o) => overlaps(b, o, gap)) ? null : b;
+    };
+    // While its time asks what it asked when it was placed, a project keeps that very spot.
     let best = null;
-    for (let rho = Math.max(0.2, floor); rho <= 1.3; rho += 0.02) {
+    if (before && Math.abs(before.want - want) <= STEP && before.rho >= floor) {
+      const b = free(before.rho, before.theta);
+      if (b) best = { cost: -Infinity, want: before.want, rho: before.rho, theta: before.theta, box: b };
+    }
+    for (let rho = Math.max(0.2, floor); rho <= 1.3 && best?.cost !== -Infinity; rho += STEP) {
       const off = Math.abs(rho - want) * 9;
       if (best && rho > want && off >= best.cost) break;
       for (let k = 0; k < 120; k += 1) {
         const theta = (k / 120) * Math.PI * 2;
         const cost = off + turn(theta, prefer) * (before ? 1.1 : 0.3);
         if (best && cost >= best.cost) continue;
-        const at = onWall(frame, rho, theta);
-        const b = box(at.x, at.y, size.w, size.h);
-        if (b.x < view.x + 4 || b.y < view.y + 2 || b.x + b.w > view.x + view.w - 4 || b.y + b.h > view.y + view.h - 20) continue;
-        if (taken.some((o) => overlaps(b, o, gap))) continue;
-        best = { cost, rho, theta, box: b };
+        const b = free(rho, theta);
+        if (b) best = { cost, want, rho, theta, box: b };
       }
     }
     if (!best) return null;
     taken.push(best.box);
-    out.push({ key: q.key, name: q.name, chats: q.chats, age: q.age, rho: best.rho, theta: best.theta, x: best.box.x + size.w / 2, y: best.box.y + size.h / 2, ...size });
+    out.push({ key: q.key, name: q.name, chats: q.chats, age: q.age, want: best.want, rho: best.rho, theta: best.theta, x: best.box.x + size.w / 2, y: best.box.y + size.h / 2, ...size });
   }
   return out;
 }

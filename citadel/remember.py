@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from citadel import key
+from citadel import faults, key
 from citadel.memories import LINE_CAP, TEXT_CAP, Memories, slug
 
 SETTLE = 8.0  # seconds a compaction that is done waits for the memories
@@ -112,7 +112,8 @@ async def _run(engine: Any, lane: str, since: int) -> None:
             apply(memories, await engine.adapter.text(engine.key, SYSTEM, user, SCHEMA), sent, known)
         memories.heard_set(lane, seq)
     except Exception as error:
-        engine.journal.append("error", where="memories", text=key.redact(f"the memories of lane {lane} were not looked over: {type(error).__name__}: {error}"))
+        raw = key.redact(f"the memories of lane {lane} were not looked over: {type(error).__name__}: {error}")
+        faults.say(engine.journal, "memories", faults.notes(engine.adapter, raw), raw)
 
 
 def start(engine: Any, lane: str) -> asyncio.Task:

@@ -70,6 +70,8 @@ KINDS: dict[str, dict[str, tuple[type, ...]]] = {
     "memory.compact": {"lane": _S, "call": _SN, "add": _I, "edit": _I, "remove": _I, "window": _IN, "chars": _I},
     "lanes": {"lanes": (list,), "focused": _S, "muted": _B},
     "memory.reset": {"lane": _S, "items": _I},  # he started the lane over: its frontier emptied, `items` set aside
+    "hearing": {"call": _S, "state": _S, "microphone": _SN, "level": _NN, "text": _S},  # what the engine receives from his microphone changed; its level is in dB
+    "hearing.minute": {"call": _S, "microphone": _SN, "quietest": _N, "loudest": _N},  # the levels (dB) of a minute's sound, or of what came before the call or the microphone changed
     "watch": {"chat": _S, "on": _B, "by": _S},
     "point": {"chat": _SN},
     "fleet.snapshot": {"chats": (list,), "failures": (list,)},
@@ -99,6 +101,7 @@ CHOICES: dict[tuple[str, str], set[str]] = {
     ("memory.frontier", "op"): _OPS | {"next"},
     ("memory.frontier", "section"): {"goals", "decisions", "findings", "done", "waiting", "next"},
     ("memory.frontier", "by"): {"voice", "compaction"},
+    ("hearing", "state"): {"well", "silent", "roaring", "quiet", "deaf"},
     ("watch", "by"): {"voice", "page", "engine"},
     ("chat.halted", "how"): {"waits", "quiet", "error", "died", "unread"},
     ("news.level", "level"): {"all", "needs", "none"},
@@ -200,6 +203,8 @@ EXAMPLES: dict[str, dict[str, Any]] = {
     "memory.compact": {"lane": "main", "call": "c-1", "add": 3, "edit": 2, "remove": 1, "window": 92400, "chars": 9800},
     "lanes": {"lanes": [{"id": "main", "name": "Citadel", "waiting": 0, "memory": 3}], "focused": "main", "muted": False},
     "memory.reset": {"lane": "main", "items": 7},
+    "hearing": {"call": "c-1", "state": "silent", "microphone": "Desk Microphone", "level": -120.0, "text": "Desk Microphone gives no sound at all."},
+    "hearing.minute": {"call": "c-1", "microphone": "Desk Microphone", "quietest": -66.2, "loudest": -31.0},
     "watch": {"chat": "mac:alpha", "on": True, "by": "voice"},
     "point": {"chat": None},
     "fleet.snapshot": {
@@ -251,6 +256,10 @@ EXAMPLES: dict[str, dict[str, Any]] = {
 }
 
 
+# Fields an event may leave out. `refusal`: {"limit", "retry"} of a provider's refusal, for the limit meter.
+OPTIONAL: dict[str, dict[str, tuple[type, ...]]] = {"error": {"refusal": (dict,)}}
+
+
 def _fits(value: Any, types: tuple[type, ...]) -> bool:
     if isinstance(value, bool):  # a bool is an int to Python, never to the contract
         return bool in types
@@ -284,6 +293,8 @@ def make(kind: str, **fields: Any) -> dict[str, Any]:
     spec = KINDS.get(kind)
     if spec is None:
         raise ContractError(f"unknown event kind {kind!r}")
+    optional = {name: types for name, types in OPTIONAL.get(kind, {}).items() if name in fields}
+    spec = {**spec, **optional}
     _check(kind, spec, fields)
     if kind == "fleet.snapshot":
         for row in fields["chats"]:

@@ -44,6 +44,7 @@ export function blank() {
     point: null,
     anchors: 0,
     heard: 0, // when the owner last finished speaking or typing: the start of every lag
+    replied: false, // the voice has spoken since then, or had news to pass on instead
   };
 }
 
@@ -147,7 +148,7 @@ export function fold(state, ev) {
       break;
     case 'user.speaking':
       state.speaking.user = ev.on;
-      if (!ev.on) state.heard = ev.t;
+      if (!ev.on) Object.assign(state, { heard: ev.t, replied: false });
       break;
     case 'user.words':
     case 'user.typed': {
@@ -156,7 +157,8 @@ export function fold(state, ev) {
       const it = state.byId.get(id) ?? line(state, id, { kind: 'user', t: ev.t, typed });
       it.text = ev.text;
       it.final = typed || ev.final;
-      if (it.final) state.heard = ev.t;
+      // his transcript arrives with the answer: only what he typed starts a lag here, speech did at user.speaking
+      if (typed) Object.assign(state, { heard: ev.t, replied: false });
       break;
     }
     case 'voice.speaking':
@@ -166,7 +168,8 @@ export function fold(state, ev) {
       const id = `v:${c}:${ev.turn}`;
       let it = state.byId.get(id);
       if (!it) {
-        const lag = state.heard && ev.t - state.heard < 60 ? ev.t - state.heard : null;
+        const lag = !state.replied && state.heard && ev.t - state.heard < 60 ? ev.t - state.heard : null;
+        state.replied = true; // whatever it says after this answer, nobody asked for
         it = line(state, id, { kind: 'voice', t: ev.t, lag, cut: false, gists: [] });
       }
       it.text = ev.text;
@@ -185,6 +188,7 @@ export function fold(state, ev) {
       const id = `d:${c}:${ev.deed}`;
       const lag = state.heard && ev.t - state.heard < 60 ? ev.t - state.heard : null;
       if (ev.chat && TOUCH.has(ev.tool)) state.touched.add(ev.chat);
+      if (ev.tool === 'stop_talking') state.heard = 0; // silence was the whole answer
       const it = line(state, id, { kind: 'deed', t: ev.t, tool: ev.tool, args: ev.args, chat: ev.chat, running: true, lag });
       state.running.set(id, it);
       break;
@@ -287,15 +291,26 @@ export function fold(state, ev) {
     case 'quota':
       state.quota = { adapter: ev.adapter, provider: ev.provider, model: ev.model, meters: ev.meters };
       break;
+    case 'news':
+      if (ev.aloud) state.heard = 0; // what it says next is its own
+      break;
     case 'chat.told':
       line(state, `o:${ev.seq}`, { kind: 'told', t: ev.t, sender: ev.sender, text: ev.text });
       break;
     case 'error':
-      line(state, `x:${ev.seq}`, { kind: 'error', t: ev.t, where: ev.where, text: ev.text });
+      line(state, `x:${ev.seq}`, { kind: 'error', t: ev.t, where: ev.where, text: plain(ev.text) });
       break;
     default: // a kind this page does not know is kept in the list and changes nothing
   }
   return state;
+}
+
+// Older journals hold a provider's raw error as the text: it shows cut to its first sentence.
+const RAW = /[{}\n]|https?:|\b\w*(Error|Exception)\b|_[A-Z]{3,}/;
+export function plain(text) {
+  if (text.length <= 160 && !RAW.test(text)) return text;
+  const first = text.split(/(?<=[.!?])\s|\n|\{/)[0].trim();
+  return first.length > 120 ? `${first.slice(0, 119)}…` : first;
 }
 
 // The engine's current fleet and memory laid over the state; the chronicle is left as it is.

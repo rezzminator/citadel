@@ -5,7 +5,7 @@
 //   returns { stop, reload }, reload() showing the focused lane's conversation afresh.
 // - Outage: what the page says while the engine is gone: calm while it heals itself, red once it needs its owner.
 // - Player: plays a recorded list of events on its own clock, with seek and speed.
-// - lineHeard(word, page): what a change of the audio line asks of the page.
+// - lineHeard(word, down): what a change of the audio line does to the page's banner.
 // - leftOver(ev, met, now): whether the call a fresh page found open was only the last page's, now hung up.
 // - lines(text): a body of JSON lines as a list of events.
 
@@ -97,20 +97,16 @@ export class Outage {
   }
 }
 
-// What a Line's `word` asks of a page: {asleep, banner, again}. `asleep` in: the line has been open while muted;
-// `down`: the engine is known to be gone. `banner`: undefined leaves it, null clears it, 'detail' shows why.
-export function lineHeard(word, { asleep, muted, down, live }) {
-  // a line that fails to open is not tried again; with the engine gone the outage's own banner stands
-  if (word === 'failed') return { asleep: false, banner: down ? undefined : 'detail', again: false };
-  if (word === 'open') return { asleep: muted, banner: null, again: false };
-  // closed by the engine while it slept (a voice or model change): the ear needs a line, so a new one opens, once
-  if (word === 'closed') return { asleep: false, banner: undefined, again: asleep && live };
-  return { asleep, banner: undefined, again: false };
+// What a Line's `word` does to the banner: undefined leaves it, null clears it, 'detail' shows why. `down`: the engine is
+// known to be gone, and the outage's own banner stands. A line that closed asks nothing: main.js's keepLine opens one
+// when the engine hears no page, so two tabs never take it from each other.
+export function lineHeard(word, down) {
+  if (word === 'open') return null;
+  return word === 'failed' && !down ? 'detail' : undefined;
 }
 
-// A page opened over an open call leaves it be. Reloaded, the open call it meets is its own old one, which the engine
-// hangs up a moment later (half a minute, when the old page went without a goodbye): `ev` is that end, and the page
-// opens its call after all. `met`: {call, at} or null, ms.
+// The call a page finds open as it comes up may be its own from before a reload, which the engine hangs up a moment
+// later (half a minute, when the old page went without a goodbye): `ev` is that end, and the page opens its call again. `met`: {call, at} or null, ms.
 export function leftOver(ev, met, now) {
   return met !== null && ev.kind === 'call.end' && ev.reason === 'disconnected' && ev.call === met.call && now - met.at < 60000;
 }
@@ -118,7 +114,8 @@ export function leftOver(ev, met, now) {
 // Fills the store from the engine and keeps it filled. `status(word, detail)` is told
 // 'connecting', 'live', 'down' (engine unreachable; it keeps trying; `detail` is the cause when the keeper gave one, else null) or 'refused' (no valid token).
 // `renewed()` is called once another engine answers than the first one met: the page's own code may be older than it.
-export async function live(store, api, status, renewed = () => {}) {
+// `heard(view)` is told what the engine hears of his microphone, five times a second while a line is open.
+export async function live(store, api, status, renewed = () => {}, heard = () => {}) {
   let wait = 500;
   let pid = null;
   let stopped = false;
@@ -155,6 +152,7 @@ export async function live(store, api, status, renewed = () => {}) {
               wait = 500;
               return;
             }
+            if (data.hearing) return heard(data.hearing);
             if (data.seq <= last) return;
             last = data.seq;
             store.push(data);

@@ -6,6 +6,7 @@
 
 import { PipecatClient } from '@pipecat-ai/client-js';
 import { SmallWebRTCTransport } from '@pipecat-ai/small-webrtc-transport';
+import { Microphone } from './microphone.js';
 
 export const BANDS = 64; // the bands of each voice's spectrum
 
@@ -101,6 +102,8 @@ export class Line {
     this.ctx = ctx;
     this.onState = onState;
     this.client = null;
+    this.denied = false; // the browser refused the microphone: only he can change that
+    this.microphone = null;
     this.speaker = new Audio();
     this.speaker.autoplay = true;
   }
@@ -112,21 +115,21 @@ export class Line {
   async start() {
     if (this.client) return;
     this.onState('opening');
-    const transport = new SmallWebRTCTransport({ webrtcRequestParams: { endpoint: `${this.api.origin}/api/offer`, headers: this.api.headers() } });
+    const microphone = (this.microphone = new Microphone((name, track) => {
+      this.signal.attach(this.ctx, track, 'user');
+      this.api.post('/api/microphone', { name }).catch((err) => console.warn('the engine was not told the microphone:', err));
+    }));
+    const transport = new SmallWebRTCTransport({ mediaManager: microphone, webrtcRequestParams: { endpoint: `${this.api.origin}/api/offer`, headers: this.api.headers() } });
     const client = new PipecatClient({
       transport,
       enableMic: true,
       enableCam: false,
       callbacks: {
         onTrackStarted: (track, participant) => {
-          if (track.kind !== 'audio') return;
-          if (participant?.local) {
-            this.signal.attach(this.ctx, track, 'user');
-          } else {
-            this.speaker.srcObject = new MediaStream([track]);
-            this.speaker.play().catch(() => {});
-            this.signal.attach(this.ctx, track, 'voice');
-          }
+          if (track.kind !== 'audio' || participant?.local) return;
+          this.speaker.srcObject = new MediaStream([track]);
+          this.speaker.play().catch(() => {});
+          this.signal.attach(this.ctx, track, 'voice');
         },
         onDisconnected: () => {
           if (this.client === client) this.ended('closed');
@@ -142,7 +145,7 @@ export class Line {
       if (this.client === client) this.onState('open');
     } catch (err) {
       if (this.client !== client) return;
-      const denied = err?.name === 'NotAllowedError' || /permission|denied/i.test(String(err?.message));
+      const denied = (this.denied = err?.name === 'NotAllowedError' || /permission|denied/i.test(String(err?.message)));
       this.ended('failed', denied ? 'The browser refused the microphone. Allow it for this page (the icon left of the address), then reload the page.' : `The call could not be opened: ${err?.message ?? err}`);
     }
   }

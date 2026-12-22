@@ -5,6 +5,7 @@
 - events.py   the event contract: every kind of event and its fields
 - journal.py  the append-only record of everything that happens; replay and recall read it
 - key.py      the API key: loaded once, redacted everywhere
+- faults.py   a failure as the page shows it: one plain sentence, the raw error in the log
 - chats.py    the chat door: the only code that runs the chat layer
 - fleet.py    the fleet: pfm's watcher and the listing become fleet events, a finished answer becomes chat.answered
 - watcher.py  pfm's chat watcher kept alive, its lines handed to the fleet
@@ -17,7 +18,10 @@
 - remember.py the memories the voice missed, written by a text model beside each compaction
 - tools.py    the tools the voice holds
 - lanes.py    the tabs: separate conversations, the focused one, mute, each lane's handle and waiting news
+- babble.py   transcript text a turn's audio cannot have said, cut from it
 - voice.py    one call: the voice pipeline, and its frames turned into events
+- hearing.py  whether he is heard: his microphone's level and state, and the turns his voice makes
+- pace.py     the voice's sound on the line, whole and in time after a standstill
 - ear.py      the wake word: what listens on this machine while Citadel is muted
 - server.py   the local HTTP server: the page, the audio connection, the events socket
 - told.py     what the voice says by itself: chats' messages kept on disk, and the one queue that hands it everything, one thing at a time

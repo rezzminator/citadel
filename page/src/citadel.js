@@ -16,6 +16,19 @@ const el = (tag, className, text) => {
   return node;
 };
 
+const KEPT_KEY = 'citadel.places';
+const KEPT_SIZES = 6; // view sizes whose places are remembered
+const FACES = ["600 13px Cinzel", "500 13px 'IBM Plex Sans Variable'"];
+
+function readKept() {
+  try {
+    return new Map(JSON.parse(localStorage.getItem(KEPT_KEY) ?? '[]').map(([at, places]) => [at, new Map(places)]));
+  } catch (err) {
+    console.warn('the kept places could not be read:', err);
+    return new Map();
+  }
+}
+
 export class Citadel {
   constructor(canvas, tags, { calm = false, onPick, onFault = () => {} } = {}) {
     Object.assign(this, { canvas, tags, calm, onPick, onFault });
@@ -57,7 +70,14 @@ export class Citadel {
     this.gauge = el('div', 'gauge');
     tags.replaceChildren(this.plan, this.walls, this.quarters, this.gauge);
     this.hand();
-    document.fonts?.ready.then(() => (this.dirty = true));
+    this.kept = readKept();
+    // the names are measured in the page's own faces: nothing is placed until they are in
+    Promise.all(FACES.map((face) => document.fonts.load(face)))
+      .catch((err) => console.warn('the faces did not load; names are measured in the system font:', err))
+      .finally(() => {
+        this.lettered = true;
+        this.dirty = true;
+      });
   }
 
   fallback(said) {
@@ -139,7 +159,7 @@ export class Citadel {
     const t = performance.now();
     if (!this.dirty && t - this.looked < 500) return;
     this.looked = t;
-    if (!this.state || this.free.w < 80 || this.free.h < 80) return;
+    if (!this.lettered || !this.state || this.free.w < 80 || this.free.h < 80) return;
     const quarters = quartersOf(this.state.rows, now);
     this.font = Math.max(12.5, Math.min(17, this.free.h / 68));
     const signature = JSON.stringify([
@@ -152,9 +172,28 @@ export class Citadel {
     this.dirty = false;
     this.signature = signature;
     this.built = t;
-    const previous = this.layout && !this.resized ? new Map(this.layout.places.map((p) => [p.key, p])) : null;
+    // where each project stood in a view of this size, across reloads; in a new size, where it stands now
+    const size = JSON.stringify([this.free, this.font]);
+    const kept = this.kept.get(size);
+    const previous = kept ?? (this.layout ? new Map(this.layout.places.map((p) => [p.key, p])) : [...this.kept.values()].at(-1));
     this.layout = arrange(quarters, this.free, { previous, focus: this.focus, font: this.font, measure: this.measure });
+    if (this.focus === null && this.layout.places.length) this.keep(size, kept);
     this.draw_();
+  }
+
+  keep(size, was) {
+    const places = new Map(was);
+    for (const { key, theta, rho, want } of this.layout.places) places.set(key, { theta, rho, want });
+    const changed = JSON.stringify([...places]) !== JSON.stringify([...(was ?? [])]);
+    if (!changed) return;
+    this.kept.delete(size);
+    this.kept.set(size, places);
+    for (const old of [...this.kept.keys()].slice(0, -KEPT_SIZES)) this.kept.delete(old);
+    try {
+      localStorage.setItem(KEPT_KEY, JSON.stringify([...this.kept].map(([at, m]) => [at, [...m]])));
+    } catch (err) {
+      console.warn('the places could not be kept; a reload may move the projects:', err);
+    }
   }
 
   draw_() {

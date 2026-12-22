@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from citadel import faults
 from citadel.chats import REPLY, SENDER, ChatError
 from citadel.state import pfm_db
 
@@ -228,7 +229,7 @@ class Links:
                     await self.refresh()
                 except Exception as error:  # the watcher outlives any one read's surprise
                     log.exception("links read failed")
-                    self.journal.append("error", where="fleet", text=f"The links of the fleet could not be built: {error}")
+                    faults.say(self.journal, "fleet", "I cannot show who is writing to whom right now. I keep trying.", f"The links of the fleet could not be built: {error}")
                 try:
                     await asyncio.wait_for(self._poke.wait(), RECHECK)
                 except asyncio.TimeoutError:

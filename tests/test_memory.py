@@ -130,7 +130,7 @@ class Engine:
 @pytest.fixture
 def engine(journal, store, adapter_fake, tmp_path):
     adapter_fake.texts.clear()
-    adapter_fake.answer = {"add": [], "edit": [], "remove": [], "next": ""}
+    adapter_fake.answer = {"wishes": [], "rulings": [], "facts": [], "waiting": [], "remove": [], "next": ""}
     return Engine(journal, store, adapter_fake, tmp_path, SimpleNamespace(id="c-1", window=92400))
 
 
@@ -170,18 +170,23 @@ def test_the_transcript_sent_to_the_model_keeps_the_newest_lines_within_the_cap(
     assert (len(kept), kept[-1][:8], kept[0][:8]) == (3, "line 009", "line 007")
 
 
+def row(**changed):
+    return {"n": 0, "title": "Split export", "text": "Split the export by month.", "asked": 1, "shown": 0, "words": "", "says": "nothing", **changed}
+
+
+def answered(**changed):
+    return {"wishes": [], "rulings": [], "facts": [], "waiting": [], "remove": [], "next": "", **changed}
+
+
 def test_run_asks_the_text_model_once_applies_its_ops_and_returns_the_wake(engine, journal, store):
     talk(journal, "c-1")
-    engine.adapter.answer = {
-        "add": [{"section": "goals", "title": "Split export", "text": "Split the export by month."}],
-        "edit": [],
-        "remove": [],
-        "next": "Read alpha.",
-    }
+    engine.adapter.thinks.clear()
+    engine.adapter.answer = answered(wishes=[row()], next="Read alpha.")
     wake = asyncio.run(compaction.run(engine, "main"))
     [(system, user, _)] = asked(engine)
     assert system == compaction.SYSTEM
-    assert user.startswith('Current frontier (JSON):\n{"goals": [], ') and user.endswith("News: the Professor told the voice: Citadel restarts in 15 seconds.")
+    assert compaction.THINK in engine.adapter.thinks
+    assert user.startswith('Standing orders:\n[]\n\nCurrent frontier (JSON):\n{"goals": [], ') and user.endswith("News: the Professor told the voice: Citadel restarts in 15 seconds.")
     compacted = next(e for e in journal.read() if e["kind"] == "memory.compact")
     assert {k: v for k, v in compacted.items() if k not in ("seq", "t")} == {
         "kind": "memory.compact", "lane": "main", "call": "c-1", "add": 1, "edit": 0, "remove": 0, "window": 92400, "chars": store.chars("main"),
@@ -196,50 +201,83 @@ def test_a_second_compaction_sends_only_what_came_after_the_first(engine, journa
     asyncio.run(compaction.run(engine, "main"))
     journal.append("user.typed", call="c-1", turn=4, text="And by year.")
     asyncio.run(compaction.run(engine, "main"))
-    assert asked(engine)[1][1].endswith("Transcript since it was last updated:\nHe: And by year.")
+    assert asked(engine)[1][1].endswith("Transcript since it was last updated:\n1 He: And by year.")
 
 
 def test_a_failed_text_call_is_journaled_and_raises_and_leaves_the_frontier_alone(engine, journal, store):
-    async def refuse(key, system, user, schema):
+    async def refuse(key, system, user, schema, think=None):
         raise RuntimeError("429 quota")
 
     engine.adapter.text = refuse
     with pytest.raises(CompactionFailed, match="compaction of lane main failed: RuntimeError: 429 quota"):
         asyncio.run(compaction.run(engine, "main"))
     errors = [e for e in journal.read() if e["kind"] == "error"]
-    assert [(e["where"], e["text"]) for e in errors] == [("compaction", "compaction of lane main failed: RuntimeError: 429 quota")]
+    assert [(e["where"], e["text"]) for e in errors] == [("compaction", "My notes of this talk are not updated yet: something went wrong. I try again by myself.")]
     assert store.view("main")["compacted_seq"] == 0 and not [e for e in journal.read() if e["kind"] == "memory.compact"]
 
 
+def numbered(engine, start):
+    """The number the text call gave the transcript line that opens with `start`."""
+    lines = asked(engine)[-1][1].split("Transcript since it was last updated:\n")[1].split("\n")
+    return next(int(line.split()[0]) for line in lines if line.split(" ", 1)[1].startswith(start))
+
+
 @pytest.mark.parametrize(
-    "proof, shows, moved",
+    "says, words, line, moved",
     [
-        ("Chat: alpha answered: The export is split by month: done.", True, 1),
-        ("The export is split by month: done.", True, 1),
-        ("The export is split by month: done.", False, 0),  # the model's own check says it is no finish
-        ("split by week and month", True, 0),  # words the transcript never held
-        ("Two are idle.", True, 0),  # the voice's own line
-        ("Citadel restarts in 15 seconds.", True, 0),  # quoted, but announces: no finishing word
-        ("", True, 0),
-        ("short", True, 0),
-        ("He: Split the export by month.", True, 1),  # his own words close a goal without a finishing word
+        ("done", "The export is split by month: done.", "Chat:", "Closed"),
+        ("announced", "The export is split by month: done.", "Chat:", None),
+        ("done", "I will split the export by month.", "Chat:", None),  # a promise closes nothing
+        ("done", "Two are idle.", "You:", None),  # the voice's own line carries no number
+        ("done", "Can you split the export?", "He: Can", None),  # his question closes nothing
+        ("done", "", None, None),
+        ("done", "It works now.", "He: It works", "Closed"),
+        ("he drops it", "Drop the export.", "He: Drop", "Dropped"),
+        ("he drops it", "", "asked He: Drop", "Dropped"),  # no line quoted: the line that asked it is on record
     ],
 )
-def test_a_goal_closes_only_on_words_quoted_from_the_transcript_and_moves_to_done(engine, journal, store, proof, shows, moved):
+def test_a_goal_closes_only_on_a_line_that_can_be_cited(engine, journal, store, says, words, line, moved):
     talk(journal, "c-1")
+    for turn, text in enumerate(("Can you split the export?", "It works now.", "Drop the export."), 4):
+        journal.append("user.typed", call="c-1", turn=turn, text=text)
     store.change("main", "add", "goals", title="Split export", text="Split the export by month.")
-    check = [{"n": 1, "line": proof, "why": "w", "shows_finished": shows}, {"n": 9, "line": proof, "why": "w", "shows_finished": True}]
-    engine.adapter.answer = {"check": check, "add": [], "edit": [], "remove": [{"section": "goals", "n": 1}], "close": [{"n": 1, "proof": proof}, {"n": 9, "proof": proof}], "next": ""}
+    seq = journal.last_seq
+
+    async def model(key, system, user, schema, think=None):
+        engine.adapter.texts.append((system, user, schema))
+        asked_only = bool(line) and line.startswith("asked ")
+        shown = 0 if line is None or line == "You:" or asked_only else numbered(engine, line)
+        at = numbered(engine, line.removeprefix("asked ")) if asked_only else 0
+        return answered(wishes=[row(n=1, asked=at, shown=shown, words=words, says=says)]) if schema is compaction.SCHEMA else {"write": []}
+
+    engine.adapter.text = model
+    asyncio.run(compaction.run(engine, "main"))
+    assert seq < journal.last_seq
+    held = store.view("main")
+    goals = [g["title"] for g in held["goals"]]
+    done = [(d["title"], d["text"]) for d in held["done"]]
+    assert (goals, done) == (([], [("Split export", f"Split the export by month. {moved} on: {words or 'He: Drop the export.'}")]) if moved else (["Split export"], []))
+
+
+ORDER = "Always answer in English."
+
+
+def test_a_model_that_calls_every_goal_a_standing_order_loses_none_and_one_an_order_shares_a_word_with_leaves(engine, journal, store):
+    talk(journal, "c-1")
+    journal.append("memory.order", op="add", n=1, text=ORDER)
+    store.change("main", "add", "goals", title="Split export", text="Split the export by month.")
+    store.change("main", "add", "goals", title="English replies", text="Answer him in English.")
+    assert [o["text"] for o in engine.ledger.state["orders"]] == [ORDER]
+    every = [row(n=1, asked=0, text="", title="", says="a standing order"), row(n=2, asked=0, text="", title="", says="a standing order")]
+    engine.adapter.answer = answered(wishes=every)
     asyncio.run(compaction.run(engine, "main"))
     held = store.view("main")
-    kept = [] if moved else [("Split export", "Split the export by month.")]
-    done = [("Split export", f"Split the export by month. Closed on: {proof}")] if moved else []
-    assert ([(g["title"], g["text"]) for g in held["goals"]], [(d["title"], d["text"]) for d in held["done"]]) == (kept, done)
+    assert ([g["title"] for g in held["goals"]], held["done"]) == (["Split export"], [])
 
 
 def test_a_removal_outside_goals_needs_no_proof(engine, journal, store):
     talk(journal, "c-1")
     store.change("main", "add", "findings", title="Row count", text="412 rows.")
-    engine.adapter.answer = {"add": [], "edit": [], "remove": [{"section": "findings", "n": 1}], "next": ""}
+    engine.adapter.answer = answered(remove=[{"section": "findings", "n": 1}])
     asyncio.run(compaction.run(engine, "main"))
     assert store.view("main")["findings"] == []

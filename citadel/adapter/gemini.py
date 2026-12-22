@@ -16,12 +16,14 @@ import wave
 from collections.abc import Callable
 from typing import Any
 
-from google.genai.types import AudioTranscriptionConfig, EndSensitivity, StartSensitivity
+from google.genai.types import AudioTranscriptionConfig, Blob
 from loguru import logger
+from pipecat.frames.frames import TTSAudioRawFrame, TTSStartedFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.async_tool_llm_extension import AsyncToolLLMExtension
 from pipecat.services.google.gemini_live.llm import ContextWindowCompressionParams, GeminiLiveLLMService, GeminiVADParams
 
-from citadel import key
+from citadel import babble, key
 from citadel.adapter import Adapter, Limit, Model, Refusal, Voice
 
 SOURCE = "Google's rate-limit page, read 2026-12-21"
@@ -29,6 +31,9 @@ TOKENS = Limit("tokens-minute", "tokens a minute", "tokens", 65000, 60, SOURCE)
 CONTEXT = 131072
 TRIGGER = 104857  # Google's default: the window slides at 80% of the context
 TEXT_MODEL = "models/gemini-3.5-flash-lite"  # the cheapest model on the free tier that answers a JSON schema (client.models.list(), 2026-12-21); CITADEL_COMPACT_MODEL overrides
+TEXT_PASSING = (429, 500, 503)  # answers a wait cures
+TEXT_WAITS = (20.0, 40.0, 60.0)  # seconds, when the error names none
+TEXT_GIVE_UP = 300.0  # seconds of waiting in all
 
 # Google counts "requests"; one session opened is read as one request.
 # shortcut: Google does not say whether a request is a session or a turn; sessions is the lenient reading, switch to turns if a refusal shows it.
@@ -108,6 +113,8 @@ def wav_bytes(pcm: bytes, rate: int) -> bytes:
     return out.getvalue()
 
 
+PREROLL = 1.0  # seconds from before his voice was noticed that go with his turn: a quiet one is noticed late
+STILL_HERE = 30.0  # seconds between two signs of life: Google closes a session that is sent nothing for two minutes
 RESUME_WAIT = 3.0  # seconds Google keeps a dropped session bound before a resume is accepted
 
 
@@ -125,6 +132,23 @@ class Live(GeminiLiveLLMService):
         self._on_state, self._on_expired, self._refusal = on_state, on_expired, refusal
         self.resting = False  # no session is wanted: nothing connects until Gemini.resume
         self.seeded = asyncio.Event()
+        self.on_babble: Callable[[str, float], None] = lambda cut, seconds: None
+        self._scripts: set[str] = set()
+        self._spoken = babble.Turn(self._scripts)
+
+    async def push_frame(self, frame: Any, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
+        if isinstance(frame, TTSStartedFrame):
+            self._spoken = babble.Turn(self._scripts)
+        elif isinstance(frame, TTSAudioRawFrame):
+            self._spoken.seconds += len(frame.audio) / 2 / frame.sample_rate
+        await super().push_frame(frame, direction)
+
+    async def _push_output_transcription_text_frames(self, text: str):  # pipecat private: the one way the voice's words leave the service
+        kept, cut = self._spoken.words(text)
+        if cut:
+            self.on_babble(cut, self._spoken.seconds)
+        if kept:
+            await super()._push_output_transcription_text_frames(kept)
 
     async def _connect(self, session_resumption_handle: str | None = None):  # pipecat private
         if self.resting:
@@ -136,7 +160,22 @@ class Live(GeminiLiveLLMService):
     async def _connection_task_handler(self, config):  # pipecat private: it hardcodes AudioTranscriptionConfig() on connect
         if self._vocabulary:
             config.input_audio_transcription = AudioTranscriptionConfig(custom_vocabulary=self._vocabulary)
-        await super()._connection_task_handler(config)
+        awake = asyncio.create_task(self._stay())
+        try:
+            await super()._connection_task_handler(config)
+        finally:
+            awake.cancel()
+
+    async def _stay(self) -> None:
+        """Keeps the session open while nobody speaks: his sound is sent only within his turns, and pipecat gives up at the
+        third closing in a row, after some six minutes of silence. Google drops what comes between turns unheard."""
+        while True:
+            await asyncio.sleep(STILL_HERE)
+            if self._session and self._ready_for_realtime_input and not (self._user_is_speaking or self.resting):
+                try:
+                    await self._session.send_realtime_input(audio=Blob(data=bytes(640), mime_type="audio/pcm;rate=16000"))
+                except Exception as error:  # the connection's own loop sees the same closing and reconnects
+                    logger.warning(f"the session took no sign of life: {key.redact(str(error))}")
 
     async def _handle_session_ready(self, session):  # pipecat private
         await super()._handle_session_ready(session)
@@ -192,12 +231,7 @@ class Gemini(Adapter):
             model=model,
             voice=voice,
             context_window_compression=ContextWindowCompressionParams(enabled=True, trigger_tokens=trigger),
-            vad=GeminiVADParams(
-                start_sensitivity=StartSensitivity.START_SENSITIVITY_LOW,
-                end_sensitivity=EndSensitivity.END_SENSITIVITY_HIGH,
-                prefix_padding_ms=200,
-                silence_duration_ms=int(os.environ.get("CITADEL_SILENCE_MS", "").strip() or 600),
-            ),
+            vad=GeminiVADParams(disabled=True),  # the call's own detector starts and ends his turns (citadel/hearing.py)
         )
         thinking = os.environ.get("CITADEL_THINKING", "").strip()
         if thinking:
@@ -206,6 +240,7 @@ class Gemini(Adapter):
             api_key=key,
             system_instruction=instruction,
             settings=settings,
+            user_audio_preroll_secs=PREROLL,
             tools=tools,
             inference_on_context_initialization=False,
             on_state=on_state,
@@ -323,16 +358,32 @@ class Gemini(Adapter):
             raise RuntimeError(f"{self.label} sent no audio for voice {voice}")
         return wav_bytes(bytes(pcm), rate)
 
-    async def text(self, key: str, system: str, user: str, schema: dict[str, Any]) -> dict[str, Any]:
+    async def text(self, key: str, system: str, user: str, schema: dict[str, Any], think: str | None = None) -> dict[str, Any]:
         from google import genai
         from google.genai.types import GenerateContentConfig
 
         client = genai.Client(api_key=key)
         config = GenerateContentConfig(
-            system_instruction=system, response_mime_type="application/json", response_json_schema=schema, temperature=0.2
+            system_instruction=system, response_mime_type="application/json", response_json_schema=schema, temperature=0.2,
+            thinking_config={"thinking_level": think} if think else None,
         )
         model = os.environ.get("CITADEL_COMPACT_MODEL") or TEXT_MODEL
-        answer = await client.aio.models.generate_content(model=model, contents=user, config=config)
+        waited, tries = 0.0, 0
+        while True:
+            try:
+                answer = await client.aio.models.generate_content(model=model, contents=user, config=config)
+                break
+            except Exception as error:
+                if getattr(error, "code", None) not in TEXT_PASSING:
+                    raise
+                said = str(error)
+                named = next((float(found.group(1)) for pattern in _RETRY if (found := pattern.search(said))), None)
+                delay = TEXT_WAITS[min(tries, len(TEXT_WAITS) - 1)] if named is None else named
+                if waited + delay > TEXT_GIVE_UP:
+                    raise
+                logger.info(f"{model} answered {error.code}; asked again in {delay:g} s")
+                await asyncio.sleep(delay)
+                waited, tries = waited + delay, tries + 1
         try:
             found = json.loads(answer.text or "")
         except ValueError as error:

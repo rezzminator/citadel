@@ -206,9 +206,9 @@ export class Chronicle {
       case 'told':
         return h('div', { class: 'line told' }, h('header', {}, h('i', {}, '✉'), h('b', {}, it.sender), ' asks Power Agent to tell you', at), h('p', {}, it.text));
       case 'error':
-        return h('div', { class: 'line error' }, h('header', {}, h('i', {}, '!'), `failed: ${it.where}`, at), h('p', {}, it.text));
+        return h('div', { class: 'line error' }, h('header', {}, h('i', {}, '!'), 'a problem', at), h('p', {}, it.text));
       case 'fault':
-        return quietly(h('div', { class: `line small${it.error ? ' bad' : ''}` }, it.error ? `${it.machine} could not be listed: ${it.error}` : `${it.machine} answers again`, at), `${it.machine} answers again`);
+        return quietly(h('div', { class: `line small${it.error ? ' bad' : ''}` }, it.error ? `${it.machine} cannot be reached. I keep trying.` : `${it.machine} answers again`, at), `${it.machine} answers again`);
       case 'order': {
         const did = { add: 'standing order', edit: 'order changed', remove: 'order dropped' }[it.op];
         return h('div', { class: 'line memory' }, h('header', {}, h('i', {}, '§'), `${did} [${it.n}]`, at), it.text ? h('p', {}, it.text) : null);
@@ -222,7 +222,7 @@ export class Chronicle {
         return quietly(h('div', { class: 'line small anchor' }, `${why} · ${count(it.chars)} characters`, at), it.reason === 'start' ? 'memory given' : 'memory given again');
       }
       case 'session':
-        return quietly(h('div', { class: `line small${it.state === 'lost' ? ' bad' : ''}` }, `session ${it.state}${it.detail ? `: ${it.detail}` : ''}`, at), `session ${it.state}`);
+        return quietly(h('div', { class: `line small${it.state === 'lost' ? ' bad' : ''}` }, `session ${it.state}`, at), `session ${it.state}`);
       case 'call':
         return quietly(h('div', { class: 'line rule' }, it.on ? `call opened · ${it.mode} · ${String(it.model).replace('models/', '')} · ${it.voice}` : `call closed · ${it.reason}`, at), it.on ? 'call opened' : `call closed · ${it.reason}`);
       case 'reset':

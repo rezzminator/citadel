@@ -13,6 +13,7 @@ from typing import Any
 
 from loguru import logger
 
+from citadel import faults
 from citadel.chats import ChatError, parse_watch
 from citadel.state import quiet_seconds
 
@@ -38,7 +39,7 @@ class Watcher:
                 rest, told = REST, None
             logger.warning(f"pfm's chat watcher stopped: {why}; it starts again in {rest:g} s")
             if why != told:  # once, not at every try
-                self.journal.append("error", where="fleet", text=f"pfm's chat watcher stopped: {why}; it is started again")
+                faults.say(self.journal, "fleet", "I lost sight of your chats for a moment. I am starting to watch them again.", f"pfm's chat watcher stopped: {why}; it is started again")
             told = why
             await asyncio.sleep(rest)
             rest = min(rest * 2, REST_MAX)

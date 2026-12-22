@@ -3,6 +3,7 @@ import os
 import stat
 
 import pytest
+from loguru import logger
 
 from citadel import chats, watcher
 from citadel.journal import Journal
@@ -74,6 +75,9 @@ async def until(condition, what):
     raise AssertionError(f"{what} did not happen within 10 seconds")
 
 
+LOST_SAID = "I lost sight of your chats for a moment. I am starting to watch them again."
+
+
 def errors(journal):
     return [e["text"] for e in journal.read(0) if e["kind"] == "error"]
 
@@ -97,6 +101,8 @@ LOST = [  # (what goes wrong with the first watcher, the reason told)
 
 @pytest.mark.parametrize(("fault", "why"), LOST)
 def test_a_watcher_lost_is_told_with_its_reason_and_started_again_alone(pfm, tmp_path, fault, why):
+    logged: list[str] = []
+    sink = logger.add(lambda line: logged.append(line.record["message"]))
     fleet, journal = Fleet(), Journal(tmp_path / "journal")
     if fault == "dies":
         (pfm / "dies").touch()
@@ -113,7 +119,8 @@ def test_a_watcher_lost_is_told_with_its_reason_and_started_again_alone(pfm, tmp
         assert [alive(pid) for pid in pids] == [False] * (len(pids) - 1) + [True]
 
     asyncio.run(watched(pfm, fleet, journal, scene))
-    assert errors(journal) == [f"pfm's chat watcher stopped: {why}; it is started again"]
+    assert (errors(journal), [line for line in logged if why in line][:1] != []) == ([LOST_SAID], True)
+    logger.remove(sink)
     assert {args for _, args in runs(pfm)} == {"chat watch * --transitions --quiet-after 900"}
     assert fleet.lines[-1] == ("SEEN", "alpha", "working", {})
 
@@ -136,7 +143,7 @@ def test_the_waits_between_watchers_double_to_their_limit(monkeypatch, tmp_path)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(Watcher(Gone(), Fleet(), journal).run())
     assert rests == [1.0, 2.0, 4.0, 5.0, 5.0]
-    assert errors(journal) == ["pfm's chat watcher stopped: no pfm; it is started again"]
+    assert errors(journal) == [LOST_SAID]
 
 
 ORPHAN = """

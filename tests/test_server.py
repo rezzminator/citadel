@@ -1,13 +1,17 @@
 import asyncio
+import json
 import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import citadel
-from citadel import news, voice
+from citadel import compaction, news, voice
 from citadel.events import EXAMPLES
 from citadel.server import Engine, app_make
 
@@ -272,8 +276,8 @@ def test_a_voice_sample_is_made_once_and_kept(engine):
     ("failure", "status", "detail"),
     [
         (NotImplementedError("the fake adapter has no voice samples"), 501, "the fake adapter has no voice samples"),
-        (TimeoutError(), 502, "TimeoutError"),
-        (RuntimeError("over the fake tokens"), 502, "Fakery's free limit is used up: over the fake tokens"),
+        (TimeoutError(), 502, "The voice sample cannot be played: Fakery cannot be reached right now."),
+        (RuntimeError("over the fake tokens"), 502, "The voice sample cannot be played: Fakery's free limit is used up for now."),
     ],
 )
 def test_a_voice_sample_that_cannot_be_made_says_why(engine, failure, status, detail):
@@ -441,7 +445,7 @@ def test_a_voice_that_gives_no_answer_is_asked_again_once_and_one_that_answers_n
         poll(lambda: told, "the voice being asked again")
         client.post("/api/ask", json={"text": "and now?"}, headers=headers)  # its settle time outlasts the wait
     errors = [e["text"] for e in engine.journal.read() if e["kind"] == "error"]
-    assert (told, errors) == (["He spoke and you gave no answer. Answer his last words now, with a tool when they need one."], ["no answer came within 0.3 seconds; the voice was asked again"])
+    assert (told, errors) == (["He spoke and you gave no answer. Answer his last words now, with a tool when they need one."], [])
 
 
 @pytest.mark.parametrize(
@@ -482,7 +486,7 @@ def test_a_window_past_the_line_compacts_the_lane_and_starts_its_session_afresh(
     headers = {"X-Citadel-Key": TOKEN}
     monkeypatch.setenv("CITADEL_COMPACT_AT", "1200")  # every fake answer reports a window of 1200
     adapter_fake.resumes = []
-    monkeypatch.setattr(type(adapter_fake), "answer", {"add": [{"section": "goals", "title": "Ship lanes", "text": "tabs of conversations"}], "edit": [], "remove": [], "next": ""})
+    monkeypatch.setattr(type(adapter_fake), "answer", {"wishes": [{"n": 0, "title": "Ship lanes", "text": "tabs of conversations", "asked": 1, "shown": 0, "words": "", "says": "nothing"}], "remove": [], "next": ""})
     with TestClient(app_make(engine)) as client:
         for n in range(3):
             client.post("/api/ask", json={"text": f"turn {n}"}, headers=headers)
@@ -495,6 +499,69 @@ def test_a_window_past_the_line_compacts_the_lane_and_starts_its_session_afresh(
     assert [handle for _, handle in adapter_fake.resumes] == [None]
     assert (compacted["lane"], compacted["window"], engine.call_view()) == ("main", 1200, None)
     assert engine.memory.lines("main") != []
+
+
+class Refused(Exception):
+    code = 429
+
+
+def _due(engine, adapter_fake, monkeypatch, refusals):
+    """A lane whose last call ended after its last compaction, the text call going through the real adapter's
+    retry: `refusals` 429s, then the answer, held until the returned gate is set."""
+    from citadel.adapter.gemini import Gemini
+
+    asked, gate = [], threading.Event()
+
+    class Models:
+        async def generate_content(self, *, model, contents, config):
+            asked.append(config.system_instruction)
+            if config.system_instruction != compaction.SYSTEM:
+                return SimpleNamespace(text='{"write": []}')
+            if asked.count(compaction.SYSTEM) <= refusals:
+                raise Refused("429 RESOURCE_EXHAUSTED. Please retry in 0.05s.")
+            while not gate.is_set():
+                await asyncio.sleep(0.01)
+            wish = {"n": 0, "title": "Ship lanes", "text": "tabs of conversations", "asked": 1, "shown": 0, "words": "", "says": "nothing"}
+            return SimpleNamespace(text=json.dumps({"wishes": [wish], "next": ""}))
+
+    monkeypatch.setattr("google.genai.Client", lambda api_key: SimpleNamespace(aio=SimpleNamespace(models=Models())))
+    monkeypatch.setattr(type(adapter_fake), "text", lambda self, *args, **more: Gemini().text(*args, **more))
+    adapter_fake.resumes = []
+    return asked, gate
+
+
+@pytest.mark.parametrize("hangs_up", [False, True])
+def test_a_call_on_a_due_lane_opens_at_once_and_is_reseeded_once_when_the_compaction_succeeds(engine, adapter_fake, monkeypatch, hangs_up):
+    headers = {"X-Citadel-Key": TOKEN}
+    asked, gate = _due(engine, adapter_fake, monkeypatch, refusals=1)
+    monkeypatch.setattr(engine.ledger, "wake", lambda rows, budget, history=True, closing=False, frontier=(), turns=None: "\n".join([*frontier, *(turns or [])]))
+    with TestClient(app_make(engine)) as client:
+        client.post("/api/ask", json={"text": "first call"}, headers=headers)
+        client.post("/api/hangup", headers=headers)
+        client.post("/api/mute", json={"muted": False}, headers=headers)
+        engine.lanes.handle_drop("main")  # the provider's handle has run out: the lane starts from its wake
+        adapter_fake.resumes = []
+        answer = client.post("/api/ask", json={"text": "said meanwhile"}, headers=headers)  # the text call is still held
+        assert (answer.status_code, answer.json()["spoken"], adapter_fake.resumes) == (200, "Heard: said meanwhile", [])
+        poll(lambda: asked.count(compaction.SYSTEM) == 2, "the refused text call being asked again", 10)
+        if hangs_up:
+            client.post("/api/hangup", headers=headers)
+            gate.set()
+            time.sleep(0.3)
+        else:
+            gate.set()
+            poll(lambda: adapter_fake.resumes, "the fresh session after compaction", 10)
+            time.sleep(0.3)
+            held = engine.call.messages.get_messages()[0]["content"]
+            client.post("/api/hangup", headers=headers)
+    events = list(engine.journal.read())
+    assert [e["text"] for e in events if e["kind"] == "error"] == []
+    compacted = [e for e in events if e["kind"] == "memory.compact"]
+    if hangs_up:
+        assert (compacted, adapter_fake.resumes, engine.memory.view("main")["compacted_seq"]) == ([], [], 0)
+    else:
+        assert (len(compacted), [handle for _, handle in adapter_fake.resumes]) == (1, [None])
+        assert "Ship lanes: tabs of conversations" in held and "He: said meanwhile" in held
 
 
 def test_the_memories_are_listed_opened_and_forgotten_by_the_page_key_alone(engine):
@@ -541,3 +608,20 @@ def test_a_tab_come_back_to_is_given_the_memories_again_when_one_changed_meanwhi
         held = [m["content"] for m in call.messages.get_messages() if isinstance(m, dict) and "Your memories changed" in str(m.get("content"))]
     lines = "[citadel] Your memories changed while this conversation rested; these lines replace the ones you held.\nYour memories, one line each, newest use first; memory_open gives the whole text:\n- Demo day: The demo is on Monday."
     assert held == ([lines] if changed else [])
+
+
+def test_a_page_is_told_what_the_engine_hears_and_a_shell_is_not(engine):
+    headers = {"X-Citadel-Key": TOKEN}
+    with TestClient(app_make(engine)) as client:
+        with client.websocket_connect(f"/api/events?since=9&k={TOKEN}&page=1") as page, client.websocket_connect(f"/api/events?since=9&k={TOKEN}") as shell:
+            receive(page), receive(shell)  # each one's hello
+            first = receive(page)
+            assert client.post("/api/microphone", headers=headers, json={"name": 7}).status_code == 400
+            named = client.post("/api/microphone", headers=headers, json={"name": "Desk Microphone"}).json()
+            told = receive(page)
+            engine.journal.append("point", chat=None)
+            assert receive(shell)["kind"] == "point"
+        state = client.get("/api/state", headers=headers).json()["hearing"]
+    nothing = {"microphone": None, "level": None, "state": "well", "text": ""}
+    assert first == {"hearing": nothing}
+    assert (named, told, state) == ({**nothing, "microphone": "Desk Microphone"}, {"hearing": {**nothing, "microphone": "Desk Microphone"}}, {**nothing, "microphone": "Desk Microphone"})

@@ -18,6 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 from citadel import adapter as adapters
+from citadel.adapter import Refusal
 from citadel.ledger import _clock, ago
 
 Key = tuple[str, str]  # (adapter name, model id)
@@ -168,7 +169,8 @@ class Quota:
         elif kind == "error" and event["where"] == "voice" and self._open:
             key = self._calls[self._open[-1]]
             found = self._adapter(key[0])
-            refusal = found.refusal(event["text"]) if found else None
+            held = event.get("refusal")  # older journals hold the provider's words as the text instead
+            refusal = Refusal(held["limit"], held["retry"]) if held else found.refusal(event["text"]) if found else None
             meters = self._of(key)
             if refusal and meters:
                 meter = meters.get(refusal.limit or "") or max(

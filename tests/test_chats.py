@@ -310,6 +310,21 @@ def test_work_finds_the_transcript_of_a_session_and_its_size(tmp_path, monkeypat
     assert chats.work({"session_id": None}) is None
 
 
+@pytest.mark.parametrize(
+    ("said", "raised"),
+    [
+        ("alpha has not answered yet", chats.Unanswered),
+        ("alpha has not written a transcript yet", chats.Unanswered),
+        ("alpha could not be reached", chats.ChatError),
+    ],
+)
+def test_a_chat_without_an_answer_yet_is_told_from_a_read_that_failed(pfm, said, raised):
+    pfm(link_self={"out": "machine-one\n"}, last={"code": 1, "err": said})
+    with pytest.raises(chats.ChatError) as failed:
+        run(chats.last("machine-two:alpha"))
+    assert (type(failed.value), str(failed.value)) == (raised, said)
+
+
 RULE = "─" * 40
 ASKED = [  # (the chat's screen, the question open on it)
     (f"❯ Ask me\n  Thought for 4s\n{RULE}\n  Ask · Banner color\n\n  Red or blue for the banner?\n  Pick one.\n\n  ❯ 1. Red\n    2. Blue\n  ↑/↓ to navigate · enter to select · esc to cancel\n{RULE}\n", "Red or blue for the banner? Pick one."),

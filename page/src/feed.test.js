@@ -14,17 +14,9 @@ test('an engine that comes back alone is a calm banner, one that needs him is re
   expect(outage.down(93000)).toEqual(calm);
 });
 
-test('a line that fails or closes: the banner and the one reopening', () => {
-  const page = { asleep: true, muted: true, down: false, live: true };
-  const heard = (word, more) => lineHeard(word, { ...page, ...more });
-  expect(heard('failed')).toEqual({ asleep: false, banner: 'detail', again: false });
-  expect(heard('failed', { down: true })).toEqual({ asleep: false, banner: undefined, again: false });
-  expect(heard('open', { asleep: false })).toEqual({ asleep: true, banner: null, again: false });
-  expect(heard('open', { muted: false })).toEqual({ asleep: false, banner: null, again: false });
-  expect(heard('closed')).toEqual({ asleep: false, banner: undefined, again: true });
-  expect(heard('closed', { asleep: false })).toEqual({ asleep: false, banner: undefined, again: false });
-  expect(heard('closed', { live: false })).toEqual({ asleep: false, banner: undefined, again: false });
-  expect(heard('opening')).toEqual({ asleep: true, banner: undefined, again: false });
+test('a line that opens clears the banner, one that fails says why unless the engine is gone, one that closes leaves the reopening to the page the engine hears', () => {
+  expect(['open', 'failed', 'closed', 'opening'].map((word) => lineHeard(word, false))).toEqual([null, 'detail', undefined, undefined]);
+  expect(['open', 'failed', 'closed', 'opening'].map((word) => lineHeard(word, true))).toEqual([null, undefined, undefined, undefined]);
 });
 
 test('a reloaded page that meets its own old call opens a new one when the engine hangs that up', () => {

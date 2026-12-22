@@ -18,7 +18,7 @@ def engine(tmp_path):
     """An engine whose text model answers `answers["memories"]` to the look for memories; an exception is raised."""
     journal, asked, answers = Journal(tmp_path / "journal"), [], {"memories": {"write": []}, "frontier": NOTHING}
 
-    async def text(key, system, user, schema):
+    async def text(key, system, user, schema, think=None):
         which = "memories" if schema is remember.SCHEMA else "frontier"
         asked.append((which, user))
         if isinstance(answers[which], Exception):
@@ -96,7 +96,7 @@ def test_a_look_that_fails_is_journaled_never_stops_the_compaction_and_reads_the
     say(engine, SAID)
     engine.answers["memories"] = RuntimeError("429 quota")
     assert "CITADEL WAKE" in asyncio.run(compaction.run(engine, "main"))
-    assert errors(engine) == [("memories", "the memories of lane main were not looked over: RuntimeError: 429 quota")]
+    assert errors(engine) == [("memories", "My notes of this talk are not updated yet: something went wrong. I try again by myself.")]
     engine.answers["memories"] = {"write": []}
     say(engine, "And by year.")
     asyncio.run(compaction.run(engine, "main"))
@@ -112,10 +112,10 @@ def test_a_slow_look_does_not_hold_the_compaction(engine, monkeypatch):
     async def run():
         gate, quick = asyncio.Event(), engine.adapter.text
 
-        async def slow(key, system, user, schema):
+        async def slow(key, system, user, schema, think=None):
             if schema is remember.SCHEMA:
                 await gate.wait()
-            return await quick(key, system, user, schema)
+            return await quick(key, system, user, schema, think)
 
         engine.adapter.text = slow
         engine.answers["memories"] = {"write": [item()]}

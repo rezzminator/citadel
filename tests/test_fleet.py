@@ -6,7 +6,7 @@ import pytest
 
 from citadel import chats as chat_door
 from citadel import fleet as fleet_module
-from citadel.chats import ChatError
+from citadel.chats import ChatError, Unanswered
 from citadel.fleet import Fleet
 from citadel.journal import Journal
 from citadel.ledger import Ledger
@@ -265,7 +265,7 @@ def test_an_answer_that_cannot_be_read_is_an_error_and_not_an_answer(watcher, ch
     seen = journal.last_seq
     asyncio.run(step(watcher, ([chat("machine-one", "alpha", "idle")], [])))
     assert [e["kind"] for e in events(journal, seen)] == ["fleet.change", "error", "chat.halted"]
-    assert events(journal, seen)[1] == {"kind": "error", "where": "fleet", "text": "The answer of machine-one:alpha could not be read: timed out"}
+    assert events(journal, seen)[1] == {"kind": "error", "where": "fleet", "text": "I could not read what alpha answered. Ask me to read it again."}
     assert events(journal, seen)[2] == {"kind": "chat.halted", "chat": "machine-one:alpha", "how": "unread", "text": ""}
 
 
@@ -457,6 +457,27 @@ def test_a_renamed_chat_is_renamed_once_and_did_not_die(watcher, chats, journal,
     assert asyncio.run(scene()) == [("renamed", "machine-one:alpha", "machine-one:beta")]
 
 
+@pytest.mark.parametrize(
+    ("late", "told", "reads"),
+    [(2, ("chat.answered", "done"), 3), (fleet_module.ASKS - 1, ("chat.answered", "done"), fleet_module.ASKS), (fleet_module.ASKS, ("chat.halted", "unread"), fleet_module.ASKS)],
+)
+def test_an_answer_not_written_yet_is_no_error_and_is_read_again_until_it_is_or_he_is_told(watcher, chats, journal, quick, monkeypatch, late, told, reads):
+    chats.statuses = {"machine-one:alpha": status()}
+
+    async def last(chat):
+        chats.read.append(("last", chat))
+        if chats.read.count(("last", chat)) <= late:
+            raise Unanswered("alpha has not answered yet")
+        return "done"
+
+    monkeypatch.setattr(chats, "last", last)
+    asyncio.run(step(watcher, ([chat("machine-one", "alpha", "working")], [])))
+    seen = journal.last_seq
+    asyncio.run(step(watcher, ([chat("machine-one", "alpha", "idle")], [])))
+    assert [(e["kind"], e.get("head", e.get("how"))) for e in events(journal, seen)] == [("fleet.change", None), told]
+    assert chats.read.count(("last", "machine-one:alpha")) == reads
+
+
 def test_a_machine_that_cannot_be_listed_is_a_fault_that_keeps_its_chats_until_it_recovers(watcher, journal):
     alpha, beta = chat("machine-one", "alpha"), chat("machine-two", "beta")
     asyncio.run(step(watcher, ([alpha, beta], [])))
@@ -480,11 +501,7 @@ def test_a_listing_that_fails_is_one_error_until_it_changes_and_the_rows_stay(wa
         with pytest.raises(ChatError) as failed:
             asyncio.run(step(watcher, ChatError(words)))
         assert str(failed.value) == words
-    assert [e["text"] for e in events(journal, seen)] == [
-        "The chat list could not be read: timed out",
-        "The chat list could not be read: no fleet",
-        "The chat list could not be read: timed out",
-    ]
+    assert [e["text"] for e in events(journal, seen)] == ["I cannot read the list of your chats right now. I keep trying."]
     assert list(watcher.rows()) == ["machine-one:alpha"]
 
 

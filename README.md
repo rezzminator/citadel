@@ -66,6 +66,8 @@ In the page:
 - The text box types to the voice.
 - A click on a chat's name or window holds that chat ("this chat"); a click on
   a project goes to it, Escape comes back, drag moves and the wheel zooms.
+- A project keeps its side and place around the tower across a reload; the page
+  remembers them in the browser.
 - Space plays or pauses a replay.
 - Past calls replays any earlier call: words and deeds only, no audio is
   recorded.
@@ -112,6 +114,35 @@ One fortress holds the whole fleet; `?` on the page says what each part is.
   engine start into `{state}/models/` from the k2-fsa/sherpa-onnx releases on
   GitHub and checked against a pinned checksum. If it cannot be had, the journal
   says why and only the button unmutes.
+
+## Whether it hears you
+
+- The meter on the open conversation is drawn from what the engine receives, with
+  the microphone's name: when it moves with your voice, the whole way works.
+  `citadel status` prints the same.
+- A microphone that gives no sound, one that roars, a voice that arrives too
+  quietly and a voice model that does not react are each named under the meter
+  and in the journal (`hearing` events). Nothing is said while you are simply
+  not talking.
+- The journal keeps the quietest and the loudest level of every minute of a call
+  with the microphone's name (`hearing.minute`). Loudest near -60 dB while you
+  spoke means your voice never reached that microphone.
+- The page uses the input chosen in the Mac's Sound settings and follows a
+  change of it. A microphone that ends or falls silent is opened again without a
+  click; a session that does not react to you is replaced, and hears your last
+  words again. Only one page holds the line; when it goes, another open page
+  takes over.
+- The browser's automatic gain is off, because it moves the input volume of the
+  microphone itself; the engine raises a quiet voice instead.
+- Your turn is made on this machine: it starts with your voice, whatever its
+  volume, and ends `CITADEL_SILENCE_MS` after your last word, also over a steady
+  noise. Other people talking as loudly as you do are taken for you.
+- `uv run python tests/hearing_exam.py --port 4811 --runs 3` proves it: a
+  headless browser speaks sentences to the real voice model through a page of
+  its own, on a port of its own, and breaks its microphone in every way above.
+  Each run prints heard, answered, the median time to the answer and its tokens;
+  the first failed run is the last. It needs a built page and spends about
+  85,000 tokens and 13 minutes a run; part names run only those.
 
 ## The window and the app
 
@@ -192,8 +223,11 @@ Each tab also keeps its own memory: goals, decisions, findings, done, waiting
 and the next step. The voice writes it as you speak, and when a call's context
 reaches 70% of the model's window (`CITADEL_COMPACT_AT` overrides, in tokens) a
 cheap text model updates it from the conversation and the session starts afresh
-from it; the same update runs before a tab whose session cannot be resumed
-starts again. It is kept in `{state}/memory/`, and a tab's next fresh call starts
+from it at the next quiet moment. A tab whose session cannot be resumed starts at
+once and the same update runs beside the talk; hanging up or a failure leaves the
+memory as it was for the next call. A 429, 500 or 503 is waited out for up to 5
+minutes, and the page shows any error as one plain sentence, the raw one in the
+engine log. It is kept in `{state}/memory/`, and a tab's next fresh call starts
 with it.
 
 A storyline's gist is the voice's own words right after it read that chat. No

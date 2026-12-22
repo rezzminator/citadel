@@ -128,9 +128,10 @@ class Adapter:
         """WAV bytes (RIFF, PCM16 mono) of `voice` speaking `text`."""
         raise NotImplementedError(f"the {self.name} adapter has no voice samples")
 
-    async def text(self, key: str, system: str, user: str, schema: dict[str, Any]) -> dict[str, Any]:
+    async def text(self, key: str, system: str, user: str, schema: dict[str, Any], think: str | None = None) -> dict[str, Any]:
         """One structured text-model call on the provider's cheap text model: `system` and `user` in, the
-        answer parsed as JSON shaped by `schema` (a JSON schema) out. Raises what the provider answered."""
+        answer parsed as JSON shaped by `schema` (a JSON schema) out; `think`, the model's thinking level. A refusal or
+        fault that passes is waited out here. Raises what the provider answered."""
         raise NotImplementedError(f"the {self.name} adapter has no text model")
 
     # -- lookups every caller shares ---------------------------------------------------------------

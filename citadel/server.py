@@ -29,9 +29,10 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 import citadel
-from citadel import adapter as adapters
+from citadel import adapter as adapters, faults
 from citadel import ear, key, voice, window
 from citadel.app import head as build_commit
+from citadel.hearing import Hearing
 from citadel.journal import Journal
 from citadel.keeper import lock, port
 from citadel.lanes import LaneError, Lanes
@@ -96,6 +97,7 @@ class Engine:
         self.word = ear.word()
         self.spotter: ear.Spotter | None = None  # there once its model is
         self.word_fault: str | None = None  # why the wake word is not listened for
+        self.hearing = Hearing(self.journal, lambda: self.call.id if self.call and not self.call.closed else None)
         self._opening = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._fleet_task: asyncio.Task | None = None
@@ -142,9 +144,9 @@ class Engine:
         try:
             self.spotter = await asyncio.to_thread(lambda: ear.Spotter(ear.model_get(self.state), self.word))
         except Exception as error:  # muting still works: the button wakes the call
-            self.word_fault = str(error) or type(error).__name__
+            self.word_fault = "its listening model did not load"
             logger.exception("the wake word cannot be listened for")
-            self.journal.append("error", where="engine", text=f"Saying {self.word} cannot unmute, only the button: {self.word_fault}")
+            faults.say(self.journal, "engine", f"Saying {self.word} cannot unmute right now. Use the Unmute button.", str(error) or type(error).__name__)
 
     def _on_event(self, event: dict[str, Any]) -> None:
         kind = event["kind"]
@@ -418,20 +420,25 @@ def app_make(engine: Engine) -> FastAPI:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict] = asyncio.Queue()
         stop = engine.journal.subscribe(lambda event: loop.call_soon_threadsafe(queue.put_nowait, event))
+        levels = engine.hearing.subscribe(lambda view: queue.put_nowait({"hearing": view})) if page else None
         engine.pages += bool(page)
         try:
             now = engine.journal.last_seq
             await socket.send_json({"hello": {"seq": now, "version": citadel.__version__, "pid": os.getpid()}})
+            if page:
+                await socket.send_json({"hearing": engine.hearing.view()})
             for event in engine.journal.read(since=since, until=now):
                 await socket.send_json(event)
             while True:
                 event = await queue.get()
-                if event["seq"] > now:
+                if "hearing" in event or event["seq"] > now:
                     await socket.send_json(event)
         except WebSocketDisconnect:
             pass
         finally:
             stop()
+            if levels:
+                levels()
             engine.pages -= bool(page)
 
     def memories_view() -> dict[str, Any]:
@@ -461,6 +468,7 @@ def app_make(engine: Engine) -> FastAPI:
         return {
             "engine": {"version": citadel.__version__, "pid": os.getpid(), "port": engine.port, "pages": engine.pages},
             "call": engine.call_view(),
+            "hearing": engine.hearing.view(),
             "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures(), "links": engine.links.view()},
             "ledger": engine.ledger.state,
             "frontier": engine.memory.all(),
@@ -540,6 +548,14 @@ def app_make(engine: Engine) -> FastAPI:
         if chat_id is not None and not isinstance(chat_id, str):
             raise HTTPException(400, "chat must be a chat id or null")
         return {"seq": engine.journal.append("point", chat=chat_id)["seq"]}
+
+    @app.post("/api/microphone", dependencies=api)
+    async def microphone(request: Request) -> dict[str, Any]:
+        name = (await body(request)).get("name")
+        if name is not None and not isinstance(name, str):
+            raise HTTPException(400, "name must be the microphone's name or null")
+        engine.hearing.named(name)
+        return engine.hearing.view()
 
     @app.post("/api/watch", dependencies=api)
     async def watch(request: Request) -> dict[str, Any]:
@@ -645,7 +661,8 @@ def app_make(engine: Engine) -> FastAPI:
             raise HTTPException(501, str(error)) from None
         except Exception as error:
             said = key.redact(str(error) or type(error).__name__)  # a timeout carries no message
-            raise HTTPException(502, (voice.quota_said(adapter) if adapter.refusal(said) else "") + said) from None
+            logger.warning(f"the voice sample of {voice_name} failed: {said}")
+            raise HTTPException(502, f"The voice sample cannot be played: {faults.cause(adapter, said)}.") from None
         return FileResponse(path, media_type="audio/wav")
 
     @app.post("/api/hangup", dependencies=api)
