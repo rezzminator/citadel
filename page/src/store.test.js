@@ -4,7 +4,6 @@ import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { Store, blank, fold, context, frontierOf, gone, heeded, meter, seed, tightest, laneChain, byLane } from './store.js';
 import { memoriesOf } from './memories.js';
-import { arrange, radiusOf, staleOf, R_OUT } from './towers.js';
 
 const path = new URL('../fixtures/journal.jsonl', import.meta.url).pathname;
 const events = readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -80,36 +79,6 @@ test('returning to now lays the engine state at its own moment and folds the new
   expect([...state.watches]).toEqual([]);
   expect([...state.unheard]).toEqual([['here:beta', 2]]);
   expect(state.seq).toBe(312);
-});
-
-test('every chat gets a place inside its own machine’s stretch of the wall', () => {
-  const rows = [...loaded(events).state.rows.values()];
-  const { places, stretches } = arrange(rows, 1e6);
-  expect(stretches.map((s) => [s.name, s.rows.length])).toEqual([['here', 10], ['machine-two', 20]]);
-  expect(stretches[0].a1).toBeLessThan(stretches[1].a0);
-  expect(places.size).toBe(30);
-  for (const row of rows) {
-    const place = places.get(row.id);
-    const stretch = stretches.find((s) => s.name === row.machine);
-    expect(place.machine).toBe(row.machine);
-    expect(place.a).toBeGreaterThan(stretch.a0);
-    expect(place.a).toBeLessThan(stretch.a1);
-    if (gone(row.state)) expect(place.r).toBe(R_OUT);
-  }
-  const angles = rows.filter((r) => !gone(r.state)).map((r) => places.get(r.id).a);
-  expect(new Set(angles).size).toBe(angles.length);
-});
-
-test('one chat alone stands in the middle of its stretch', () => {
-  const row = { id: 'here:solo', machine: 'here', name: 'solo', state: 'idle', since: 1e6 - 3600, work: 1 };
-  const { places, stretches } = arrange([row], 1e6);
-  expect(places.get('here:solo')).toEqual({ a: (stretches[0].a0 + stretches[0].a1) / 2, r: 16, machine: 'here' });
-});
-
-test('a chat stands farther out the longer ago it last did anything, working nearest and gone on the outer wall', () => {
-  const at = (state, quiet) => Number(radiusOf({ state, since: 1e6 - quiet }, 1e6).toFixed(2));
-  expect([at('working', 90000), at('idle', 10), at('idle', 30), at('idle', 300), at('idle', 600), at('waiting', 1800), at('idle', 3600), at('idle', 86400), at('idle', 604800), at('idle', 6048000), at('dead', 10)])
-    .toEqual([4.2, 4.2, 4.2, 7.89, 9, 13.29, 16, 22, 25, 25, 27]);
 });
 
 // m: used and steps as the engine wrote them at t = 100; line 1000
@@ -238,12 +207,6 @@ test('the frontier folds per lane from its events, seeds from the engine and a c
   expect([[...frontierOf(seeded, 'main').goals], frontierOf(seeded, 'main').next]).toEqual([[[4, { title: 'T', text: 'x', by: 'compaction' }]], 'Go.']);
 });
 
-test('a chat fades with how long it sat quiet: none within ten minutes, all at a day, never while working or gone', () => {
-  const at = (state, quiet) => staleOf({ state, since: 1e6 - quiet }, 1e6);
-  expect([at('idle', 599), at('idle', 600), at('idle', 601) > 0, at('waiting', 86400), at('idle', 864000), at('working', 864000), at('dead', 864000)]).toEqual([0, 0, true, 1, 1, 0, 0]);
-  expect(at('idle', 600 * 12).toFixed(3)).toBe('0.500');
-});
-
 test('the tabs follow the engine: seeded from its state, then each lanes event, and a call knows its lane', () => {
   const state = blank();
   seed(state, { lanes: { lanes: [{ id: 'main', name: 'Citadel', waiting: 0, memory: 2 }], focused: 'main', muted: true } });
@@ -292,6 +255,31 @@ test('past calls group by tab in tab order, a closed tab’s calls last', () => 
     ['Citadel', ['c-6', 'c-4', 'c-2', 'c-1']],
     ['gone (closed)', ['c-0']],
   ]);
+});
+
+test('looking back at a moment of a call in which no message was told shows the messages the engine had', () => {
+  const told = { links: [{ from: 'here:a', to: 'here:b', kind: 'call', count: 2, last: 90, text: 'ship it' }], hour: {}, unplaced: 0, fault: null };
+  const store = new Store();
+  store.load([{ seq: 5, t: 100, kind: 'fleet.snapshot', chats: [{ id: 'here:a', name: 'a', state: 'idle' }], failures: [] }], { seq: 6, fleet: { rows: [], failures: [], links: told } });
+  store.push({ seq: 7, t: 110, kind: 'fleet.links', links: [], hour: {}, unplaced: 3, fault: null });
+  store.seek(5);
+  expect(store.state.links).toEqual(told);
+  expect(store.state.rows.size).toBe(1);
+  store.seek(7);
+  expect(store.state.links.unplaced).toBe(3);
+});
+
+test('the messages between chats: null until told, then as the last fleet.links or the engine gave them', () => {
+  const links = [{ from: 'here:a', to: 'here:b', kind: 'call', count: 2, last: 90, text: 'ship it' }];
+  const store = new Store();
+  expect(store.state.links).toBe(null);
+  store.push({ seq: 1, t: 100, kind: 'fleet.links', links, hour: { atlas: 2 }, unplaced: 1, fault: null });
+  expect(store.state.links).toEqual({ links, hour: { atlas: 2 }, unplaced: 1, fault: null });
+  store.push({ seq: 2, t: 101, kind: 'fleet.links', links: [], hour: {}, unplaced: 0, fault: 'the ledger is missing' });
+  expect(store.state.links.fault).toBe('the ledger is missing');
+  expect(seed(blank(), { fleet: { rows: [], failures: [], links: { links, hour: {}, unplaced: 0, fault: null } } }).links.links).toEqual(links);
+  expect(seed(blank(), { fleet: { rows: [], failures: [], links: null } }).links).toBe(null);
+  expect(seed(blank(), { fleet: { rows: [] } }).links).toBe(null); // an engine that does not send them yet
 });
 
 test('a store holds no real state until it is loaded: the deck draws no card before that', () => {

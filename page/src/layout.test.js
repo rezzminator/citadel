@@ -1,0 +1,117 @@
+import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { arrange, housesOf, messageOf, OUTER, quartersOf, roadOf, towerBlocks } from './layout.js';
+
+const NOW = 2_000_000_000;
+const HOUR = 3600;
+const measure = (text, kind) => text.length * (kind === 'quarter' ? 10 : 7) + 2;
+const VIEW = { x: 438, y: 45, w: 1074, h: 869 }; // what a 1512x982 window leaves the citadel
+
+// An invented fleet: `sizes` chats per project, each project as idle as `ages` says.
+function fleet(sizes, ages, states = () => 'idle') {
+  const projects = ['atlas', 'harbor', 'quill', 'ember', 'meadow', 'orchard', 'lantern', 'copper', 'juniper', 'saffron', 'willow'];
+  const rows = new Map();
+  let n = 0;
+  sizes.forEach((size, p) => {
+    for (let i = 0; i < size; i += 1) {
+      const id = `x:${n}`;
+      rows.set(id, { id, name: `chat ${n} about ${projects[(p + i) % projects.length]}`, project: projects[p % projects.length] + (p >= projects.length ? p : ''), state: states(n), since: NOW - ages[p % ages.length] - i * 60 });
+      n += 1;
+    }
+  });
+  return rows;
+}
+
+const SIZES = [7, 6, 5, 2, 2, 2, 1, 1, 1, 1, 1]; // 29 chats in 11 projects
+const AGES = [0, 90, 1.5 * HOUR, 3 * HOUR, 23 * HOUR, 84 * HOUR, 107 * HOUR, 249 * HOUR, 314 * HOUR, 370 * HOUR, 415 * HOUR];
+const box = (p) => ({ x: p.x - p.w / 2, y: p.y - p.h / 2, w: p.w, h: p.h });
+const overlap = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+function crowded(layout) {
+  const boxes = layout.places.map(box);
+  const found = [];
+  boxes.forEach((a, i) => {
+    boxes.slice(i + 1).forEach((b, j) => overlap(a, b) && found.push(`${layout.places[i].name} on ${layout.places[i + 1 + j].name}`));
+    towerBlocks(layout.frame).forEach((t) => overlap(a, t) && found.push(`${layout.places[i].name} on the tower`));
+  });
+  return found;
+}
+
+test('29 chats in 11 quarters: every name stands on its own row, nothing overlaps, nothing leaves the view', () => {
+  const layout = arrange(quartersOf(fleet(SIZES, AGES), NOW), VIEW, { font: 12.8, measure });
+  expect(layout.places.map((p) => p.mode)).toEqual(SIZES.map(() => 'full'));
+  expect(crowded(layout)).toEqual([]);
+  for (const place of layout.places) {
+    const b = box(place);
+    expect([b.x >= VIEW.x, b.y >= VIEW.y, b.x + b.w <= VIEW.x + VIEW.w, b.y + b.h <= VIEW.y + VIEW.h]).toEqual([true, true, true, true]);
+    for (const house of housesOf(place, 12.8)) {
+      expect(house.named).toBe(true);
+      expect(house.nameX + measure(house.chat.name, 'chat')).toBeLessThanOrEqual(b.x + b.w);
+      expect(house.y).toBeGreaterThan(b.y);
+      expect(house.y).toBeLessThan(b.y + b.h);
+    }
+  }
+});
+
+test('a quarter stands by its freshest chat: clearly fresher is never farther from the tower', () => {
+  const { places } = arrange(quartersOf(fleet(SIZES, AGES), NOW), VIEW, { font: 12.8, measure });
+  const out = places.flatMap((a) => places.filter((b) => a.age < b.age * 0.8 - 90 && a.rho >= b.rho).map((b) => `${a.name} outside ${b.name}`));
+  expect(out).toEqual([]);
+});
+
+test('the road from the tower to the gate is left open, so the walls read as one scale of time', () => {
+  const layout = arrange(quartersOf(fleet(SIZES, AGES), NOW), VIEW, { font: 12.8, measure });
+  const road = roadOf(layout.frame, 12.8);
+  expect(layout.places.filter((p) => overlap(box(p), road)).map((p) => p.name)).toEqual([]);
+});
+
+test('200 chats still stand without overlapping', () => {
+  const layout = arrange(quartersOf(fleet(Array(20).fill(10), AGES, (n) => (n % 17 === 5 ? 'waiting' : 'idle')), NOW), VIEW, { font: 12.8, measure });
+  expect(layout.places.reduce((n, p) => n + p.chats.length, 0)).toBe(200);
+  expect(crowded(layout)).toEqual([]);
+});
+
+test.each([
+  [3 * HOUR, 'longest idle: 3 hours'],
+  [35 * 86400, 'longest idle: 5 weeks'],
+])('the outermost wall is the longest-idle chat (%i s), and says so', (longest, words) => {
+  const rows = fleet([2, 1], [0, longest]);
+  rows.set('x:dead', { id: 'x:dead', name: 'gone long ago', project: 'atlas', state: 'killed', since: NOW - longest * 10 });
+  const { walls } = arrange(quartersOf(rows, NOW), VIEW, { font: 12.8, measure });
+  expect(walls.at(-1)).toEqual({ age: longest, words, rho: OUTER, outer: true });
+  const inner = walls.slice(0, -1);
+  expect(inner.length).toBeGreaterThan(0);
+  for (const [i, wall] of inner.entries()) {
+    expect(wall.age).toBeLessThan(longest);
+    expect(wall.rho).toBeLessThan(i + 1 < inner.length ? inner[i + 1].rho : OUTER);
+    if (i) expect(wall.age).toBeGreaterThan(inner[i - 1].age);
+  }
+});
+
+test('a message runs out of the tower to the chat it is sent to, and back from a chat that speaks', () => {
+  const rows = new Map([['m:1', { id: 'm:1', name: 'alpha' }]]);
+  expect(messageOf({ kind: 'deed.start', tool: 'chat_send', args: { chat: 'alpha' } }, rows)).toEqual({ chat: 'm:1', out: true });
+  expect(messageOf({ kind: 'deed.start', tool: 'chat_new', args: { name: 'alpha' } }, rows)).toEqual({ chat: 'm:1', out: true });
+  expect(messageOf({ kind: 'chat.told', sender: 'alpha', text: 'done' }, rows)).toEqual({ chat: 'm:1', out: false });
+  expect(messageOf({ kind: 'chat.answered', chat: 'm:1' }, rows)).toEqual({ chat: 'm:1', out: false });
+  expect(messageOf({ kind: 'chat.answered', chat: 'm:1' }, rows, () => false)).toBeNull();
+  expect(messageOf({ kind: 'chat.told', sender: 'nobody here' }, rows)).toBeNull();
+  expect(messageOf({ kind: 'deed.start', tool: 'chat_read', args: { chat: 'alpha' } }, rows)).toBeNull();
+});
+
+test('the conversation takes at most 30 % of a 1512 window and up, and its speech stays 13 px or more', () => {
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8');
+  const value = (name) => new RegExp(`\\n\\s*${name}:\\s*([^;]+);`).exec(css)[1];
+  // one clamp(low, middle, high) of px and vw, as these two are written
+  const at = (rule, width) => {
+    const [low, middle, high] = /^clamp\((.*)\)$/
+      .exec(rule)[1]
+      .split(',')
+      .map((part) => part.split('+').reduce((sum, term) => sum + (term.trim().endsWith('vw') ? (parseFloat(term) * width) / 100 : parseFloat(term)), 0));
+    return Math.min(high, Math.max(low, middle));
+  };
+  expect(css).toContain('#convo { flex: 1; min-height: 0; display: flex; flex-direction: column; font-size: var(--read);');
+  expect(value('--read')).toBe('var(--u)');
+  for (const width of [1512, 1920, 2560, 5120]) expect(at(value('--col'), width) / width).toBeLessThanOrEqual(0.3);
+  for (const width of [390, 1080, 1512, 5120]) expect(at(value('--u'), width)).toBeGreaterThanOrEqual(13);
+});

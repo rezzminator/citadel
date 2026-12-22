@@ -32,6 +32,7 @@ export function blank() {
     usages: [], // {t, window} per turn, for the memory trace
     rows: new Map(), // chat id -> fleet row
     failures: new Map(), // machine -> error text
+    links: null, // the last `fleet.links`: {links, hour, unplaced, fault}; null = not told
     frontier: new Map(), // lane -> {goals: Map(n -> item), decisions, findings, done, waiting, next: string | null}
     orders: new Map(), // n -> text
     memories: new Map(), // name -> {name, line, about, t}
@@ -102,7 +103,7 @@ export function tightest(quota, now) {
 }
 
 // Whether an answer reaches the conversation and the bells: its chat is watched, or the voice read,
-// checked or sent to it on this call. Any other answer shows on its tower only.
+// checked or sent to it on this call. Any other answer shows on its house only.
 export const heeded = (state, ev) => Boolean(ev.watched) || state.watches.has(ev.chat) || state.touched.has(ev.chat);
 
 export function fold(state, ev) {
@@ -275,6 +276,9 @@ export function fold(state, ev) {
       else state.failures.set(ev.machine, ev.error);
       line(state, `f:${ev.seq}`, { kind: 'fault', t: ev.t, machine: ev.machine, error: ev.error });
       break;
+    case 'fleet.links':
+      state.links = { links: ev.links, hour: ev.hour, unplaced: ev.unplaced, fault: ev.fault };
+      break;
     case 'chat.answered':
       state.answers.set(ev.chat, { t: ev.t, head: ev.head, chars: ev.chars, seconds: ev.seconds });
       if (!open(state)) state.unheard.set(ev.chat, (state.unheard.get(ev.chat) ?? 0) + 1);
@@ -301,6 +305,7 @@ export function seed(state, api) {
   if (api.fleet) {
     state.rows = new Map((api.fleet.rows ?? []).map((row) => [row.id, row]));
     state.failures = new Map((api.fleet.failures ?? []).map((f) => [f.machine, f.error]));
+    state.links = api.fleet.links ?? null;
   }
   const led = api.ledger;
   if (led) {
@@ -410,6 +415,8 @@ export class Store {
     if (!seeded) seed(state, this.base);
     // an earlier moment keeps its folded fleet; the settings always come, as a call written before `context` needs its model's
     if (this.at !== null && this.base) seed(state, { settings: this.base.settings, ...(state.rows.size === 0 ? { fleet: this.base.fleet } : {}) });
+    // the engine tells the messages only when they change: a call in which none did has them from before it
+    if (this.at !== null) state.links ??= this.base?.fleet?.links ?? null;
     this.state = state;
     this.emit({ kind: 'reset' }, false);
   }

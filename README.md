@@ -10,7 +10,7 @@ voice and the chats.
 
 A local engine journals everything it hears, says and does. A page in the
 browser shows the call word by word, every tool call with its full text, and the
-fleet as a living scene with sound.
+fleet as one citadel with sound (see The citadel).
 
 ## Requirements
 
@@ -64,7 +64,8 @@ In the page:
 - The page shows only the focused tab's open call; earlier calls are under
   Past calls, by tab.
 - The text box types to the voice.
-- A click on a tower holds that chat ("this chat").
+- A click on a chat's name or window holds that chat ("this chat"); a click on
+  a project goes to it, Escape comes back, drag moves and the wheel zooms.
 - Space plays or pauses a replay.
 - Past calls replays any earlier call: words and deeds only, no audio is
   recorded.
@@ -72,6 +73,24 @@ In the page:
   sample of it, made on first click and then kept on disk under
   `{state}/voices/{adapter}/`.
 - The Limit button opens the limit meter (see The limit meter).
+
+## The citadel
+
+One fortress holds the whole fleet; `?` on the page says what each part is.
+
+- The tower in the middle is the voice: its windows and the light it throws
+  across the courts move with the live sound of the call, teal for the voice and
+  amber for you; muted, it is dark. The slot up its front is the voice's memory
+  in use.
+- A project is one walled court, a chat is one house in it: teal window working,
+  gold window and flag waiting on you, dark idle, rubble dead.
+- The walls are times, read down the road from the tower's door to the gate. A
+  court stands by its freshest chat's last activity; the outermost wall is the
+  longest any chat has been idle and says it.
+- A message is a line of light from the tower to that chat's window, and back
+  when the chat speaks, for about eight seconds.
+- With no 3D graphics the same names stand on a drawn plan and every control
+  still works.
 
 ## Mute and the wake word
 

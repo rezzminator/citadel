@@ -6,6 +6,7 @@
 // - Outage: what the page says while the engine is gone: calm while it heals itself, red once it needs its owner.
 // - Player: plays a recorded list of events on its own clock, with seek and speed.
 // - lineHeard(word, page): what a change of the audio line asks of the page.
+// - leftOver(ev, met, now): whether the call a fresh page found open was only the last page's, now hung up.
 // - lines(text): a body of JSON lines as a list of events.
 
 import { laneChain } from './store.js';
@@ -105,6 +106,13 @@ export function lineHeard(word, { asleep, muted, down, live }) {
   // closed by the engine while it slept (a voice or model change): the ear needs a line, so a new one opens, once
   if (word === 'closed') return { asleep: false, banner: undefined, again: asleep && live };
   return { asleep, banner: undefined, again: false };
+}
+
+// A page opened over an open call leaves it be. Reloaded, the open call it meets is its own old one, which the engine
+// hangs up a moment later (half a minute, when the old page went without a goodbye): `ev` is that end, and the page
+// opens its call after all. `met`: {call, at} or null, ms.
+export function leftOver(ev, met, now) {
+  return met !== null && ev.kind === 'call.end' && ev.reason === 'disconnected' && ev.call === met.call && now - met.at < 60000;
 }
 
 // Fills the store from the engine and keeps it filled. `status(word, detail)` is told

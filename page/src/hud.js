@@ -4,24 +4,25 @@
 import { h, clock, day, span, timer, count, parts, fill } from './dom.js';
 import { context, meter, tightest, gone, frontierOf, SECTIONS, byLane } from './store.js';
 import { mutedWords } from './deck.js';
-import { kindOf } from './towers.js';
+import { kindOf } from './layout.js';
 import { memoriesOf, memoriesPanel } from './memories.js';
 
 const ROWS = [4, 18, 32]; // the timeline's rows (you, citadel, deeds), px from its top: one a 14 px label row
 const VOICE_QUIET_MS = 600; // a voice pick waits this long for the next click before the engine is asked
 
 const KEY = [
-  ['tower', 'a chat; its height is its transcript’s size (hatched: size not readable from here)'],
-  ['dot k1', 'working'],
-  ['dot k2', 'waits on you'],
-  ['dot k4', 'quiet: at work, without a word for a while'],
-  ['dot k0', 'idle'],
-  ['dot k3', 'dead, lost or killed: the outer wall'],
-  ['ring amber', 'dashed ring: you asked to hear its next answer'],
-  ['beam', 'a deed: light runs the way the words run, out for a send, in for a read'],
-  ['rings teal', 'rings leaving the Keep: how loud the voice was, last 8 s'],
-  ['rings amber', 'rings entering by the gate: how loud you were'],
-  ['arc', 'arc around the Keep: the voice’s memory in use; the notch is where the oldest turns start to drop'],
+  ['tower', 'the tower: Citadel’s voice. Its windows light with the live sound, teal the voice, amber you; muted, they go out'],
+  ['gauge', 'the slot up its front: how much of the voice’s memory is in use'],
+  ['bailey', 'a walled court with a name: a project. It stands by its freshest chat’s last activity, the freshest nearest the tower'],
+  ['ring', 'a wall: a round time. Everything inside it was active more recently than that'],
+  ['ring outer', 'the outermost wall: the longest any chat has been idle'],
+  ['house k1', 'a house is a chat. Teal window: working'],
+  ['house k2', 'gold window and flag: waits on you'],
+  ['house k4', 'pale window: at work, without a word for a while'],
+  ['house k0', 'dark window: idle'],
+  ['house k3', 'broken house: dead, lost or killed'],
+  ['line teal', 'a line of light from the tower: a message to that chat'],
+  ['line ivory', 'a line toward the tower: the chat speaking back'],
 ];
 
 export class Hud {
@@ -76,6 +77,8 @@ export class Hud {
   }
 
   banner(text, bad = true) {
+    // a fault that stays (the graphics) comes back once a passing notice is over
+    if (!text && this.standing) [text, bad] = [this.standing, true];
     this.el.banner.hidden = !text;
     this.el.banner.className = bad ? 'bad' : '';
     this.el.banner.textContent = text ?? '';
@@ -124,7 +127,7 @@ export class Hud {
     this.limit(state, now);
     const realU = signal.real('user');
     const realV = signal.real('voice');
-    e.signal.textContent = realU && realV ? 'the Keep moves to both voices’ real audio' : realV || realU ? `the Keep moves to ${realV ? 'the voice’s' : 'your'} real audio; the other side is drawn from its words` : 'no audio here: the Keep moves to the words as they arrive';
+    e.signal.textContent = realU && realV ? 'the tower lights with both voices’ real audio' : realV || realU ? `the tower lights with ${realV ? 'the voice’s' : 'your'} real audio; the other side is drawn from its words` : 'no audio here: the tower lights with the words as they arrive';
     this.timeline(state, now, player);
   }
 
@@ -341,7 +344,7 @@ export class Hud {
     const state = this.store.state;
     const name = (chat) => h('b', { class: 'chat', onclick: () => (this.pop(null), this.act.pick(chat)) }, parts(chat)[1]);
     if (which === 'key') {
-      fill(box, h('h3', {}, 'What the picture says'), h('ul', { class: 'key' }, KEY.map(([mark, text]) => h('li', {}, h('i', { class: mark }), text))), h('p', { class: 'note' }, 'Keys: / type to the voice · ← → the conversation before or after · Alt+1…9 a conversation · space play or pause a recording · M mute or unmute · S sound · Esc let go of a chat · ? this panel'));
+      fill(box, h('h3', {}, 'What the citadel shows'), h('ul', { class: 'key' }, KEY.map(([mark, text]) => h('li', {}, h('i', { class: mark }), text))), h('p', { class: 'note' }, 'Keys: / type to the voice · ← → the conversation before or after · Alt+1…9 a conversation · space play or pause a recording · M mute or unmute · S sound · drag to move · wheel to zoom · click a project to go to it · Esc back · ? this panel'));
     } else if (which === 'memory') {
       const u = state.usage;
       fill(box, 

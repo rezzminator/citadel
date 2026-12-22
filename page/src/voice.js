@@ -6,7 +6,8 @@
 
 import { PipecatClient } from '@pipecat-ai/client-js';
 import { SmallWebRTCTransport } from '@pipecat-ai/small-webrtc-transport';
-import { BANDS } from './keep.js';
+
+export const BANDS = 64; // the bands of each voice's spectrum
 
 const SHAPE = Float32Array.from({ length: BANDS }, (_, b) => {
   const bump = (at, wide) => Math.exp(-(((b - at) / wide) ** 2));

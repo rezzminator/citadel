@@ -27,7 +27,7 @@ from citadel.state import pfm_db
 log = logging.getLogger("citadel.links")
 
 CITADEL = "citadel"  # the id Citadel itself takes in a link
-WINDOW = 86400  # pfm's cosmos window: a day
+WINDOW = 86400  # pfm's link window: a day
 HOUR = 3600
 TEXT = 200
 PAIRED = 120  # seconds between Citadel's journal send and its ledger row that make them one message

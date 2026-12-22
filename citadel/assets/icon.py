@@ -1,4 +1,4 @@
-"""Draws citadel/assets/icon-1024.png: the page's own look (night ground, teal beams) as a keep with its voice rising.
+"""Draws citadel/assets/icon-1024.png: the page's look (night ground, teal light) as a keep with its voice rising.
 
 Run with a Python that has Pillow: `python3 citadel/assets/icon.py [out.png]`. The app build (citadel/app.py) turns the PNG into the .icns.
 """

@@ -6,8 +6,8 @@
 
 import './style.css';
 import { Store, seed } from './store.js';
-import { Api, live, lineHeard, Outage, Player, lines } from './feed.js';
-import { Scene } from './scene.js';
+import { Api, live, leftOver, lineHeard, Outage, Player, lines } from './feed.js';
+import { Citadel } from './citadel.js';
 import { Chronicle } from './chronicle.js';
 import { Deck } from './deck.js';
 import { Hud } from './hud.js';
@@ -33,6 +33,7 @@ let line = null;
 let scene = null;
 let held = null; // the chat whose readout is open
 let called = false; // the page has started its own call once
+let met = null; // the call that was open as the page came up: {call, at}
 const outage = new Outage(); // the engine gone, and what the banner says of it
 let feed = null; // the live feed: { stop, reload }
 let shown = null; // the lane whose conversation the view shows
@@ -116,6 +117,7 @@ const act = {
   pick(chat) {
     held = chat;
     hud.select(chat, now());
+    scene?.select(chat);
     layout();
     if (mode === 'live') send('/api/point', { chat });
     else store.push({ kind: 'point', chat, seq: store.state.seq, t: store.state.t });
@@ -179,9 +181,13 @@ function remember(lane, said) {
   if (mode === 'live') localStorage.setItem(SAID_KEY, JSON.stringify(Object.fromEntries(deck.said)));
 }
 try {
-  scene = new Scene($('stage'), $('tags'), { calm, onHover: () => {}, onPick: (chat) => act.pick(chat) });
+  scene = new Citadel($('stage'), $('tags'), { calm, onPick: (chat) => act.pick(chat), onFault: (words) => {
+    hud.standing = words;
+    hud.banner(words);
+  } });
 } catch (err) {
-  hud.banner(`The 3D view could not start in this browser (${err.message}). The words and controls below still work.`);
+  console.warn('the view could not start:', err);
+  hud.banner(`The view could not start in this browser (${err.message}). The words and controls still work.`);
 }
 
 // The view's clock: the wall clock when live, the recording's own time otherwise.
@@ -189,6 +195,10 @@ const now = () => (player ? player.now : store.at !== null ? store.state.t : Dat
 
 store.on((ev, state, isLive) => {
   signal.note(ev);
+  if (isLive && leftOver(ev, met, Date.now())) {
+    met = null;
+    act.call();
+  }
   // Another lane's conversation: shown afresh, from the call the switch opened (or none, when no call runs).
   const arrived = ev.kind === 'call.start' ? ev.lane : ev.kind === 'lanes' && !(state.call && state.call.end === null) ? ev.focused : null;
   if (isLive && arrived && shown !== null && arrived !== shown) feed?.reload();
@@ -228,10 +238,14 @@ function layout() {
   const chron = $('deck').getBoundingClientRect();
   const foot = $('foot').getBoundingClientRect();
   const read = $('readout').hidden ? 0 : $('readout').getBoundingClientRect().width;
-  const free = tall ? { x: 0, y: top, w, h: chron.top - top } : { x: chron.right, y: top, w: w - chron.right - read, h: foot.top - top };
-  scene?.resize(w, h, free);
+  // the readout lies over the citadel rather than squeezing it: nothing is placed again when a chat is opened
+  const free = tall ? { x: 0, y: top, w, h: chron.top - top } : { x: chron.right, y: top, w: w - chron.right, h: foot.top - top };
+  scene?.resize(w, h, free, tall ? 0 : read);
 }
 addEventListener('resize', layout);
+// on a tall screen the header takes a second row once its buttons have their words
+const edges = new ResizeObserver(layout);
+for (const id of ['top', 'foot']) edges.observe($(id));
 
 addEventListener('keydown', (ev) => {
   sound.wake();
@@ -239,7 +253,10 @@ addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') {
     if (typing) ev.target.blur();
     else if (hud.popped) hud.pop(null);
-    else if (held) act.pick(null);
+    else {
+      if (held) act.pick(null);
+      scene?.home();
+    }
     return;
   }
   // Alt+1…9 focuses a tab; on a Mac, Option turns the key into another character, so the physical key is read.
@@ -292,7 +309,9 @@ async function start() {
         // line is the wake word's ear on this Mac, and nothing goes to Google.
         if (!called) {
           called = true;
-          if (!(store.state.call && store.state.call.end === null)) act.call();
+          const { call } = store.state;
+          if (call?.end === null) met = { call: call.id, at: Date.now() };
+          else act.call();
         }
       }
     }, () => location.reload());
