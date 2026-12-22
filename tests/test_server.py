@@ -31,6 +31,9 @@ class FakeFleet:
     async def run(self):
         await asyncio.Event().wait()
 
+    def current(self, chat):
+        return chat
+
     def rows(self):
         return {}
 
@@ -577,6 +580,12 @@ def test_a_call_on_a_due_lane_opens_at_once_and_its_compaction_outlives_it(engin
         assert (len(compacted), stored, fresh) == (1, ["tabs of conversations"], [] if meanwhile == "hangs_up" else [None])  # switches: the new lane's session
     if held:
         assert "Ship lanes: tabs of conversations" in held and "He: said meanwhile" in held
+
+
+def test_the_memories_about_a_chat_follow_it_however_it_got_its_name(engine):
+    engine.memories.write("Demo day", "The demo is on Friday.", about="unnamed chat")
+    engine.journal.append("chat.renamed", chat="mac:019f0000-0000-7000-8000-00000000000a", now="mac:shop")
+    assert engine.memories.get("Demo day").about == "shop"
 
 
 def test_the_memories_are_listed_opened_and_forgotten_by_the_page_key_alone(engine):

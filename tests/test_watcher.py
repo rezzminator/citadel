@@ -92,15 +92,17 @@ async def watched(pfm, fleet, journal, scene):
     await until(lambda: not any(alive(pid) for pid, _ in runs(pfm)), "every watcher's end")
 
 
-LOST = [  # (what goes wrong with the first watcher, the reason told)
-    ("dies", "pfm chat watch ended: the socket is gone"),
-    ("prints", "pfm chat watch printed an unknown line: 'MOVED alpha'"),
-    ("hangs", "it hangs: machine-one:alpha is working, the watcher holds it idle"),
+NAMED = ("SEEN alpha working", ("SEEN", "alpha", "working", {}))
+NAMELESS = ("SEEN (unnamed) working id=seat:cc-1", ("SEEN", "(unnamed)", "working", {"id": "seat:cc-1"}))
+LOST = [  # (what goes wrong with the first watcher, the reason told, the next one's line and what the fleet hears)
+    ("dies", "pfm chat watch ended: the socket is gone", NAMELESS),
+    ("prints", "pfm chat watch printed an unknown line: 'MOVED alpha'", NAMED),
+    ("hangs", "it hangs: machine-one:alpha is working, the watcher holds it idle", NAMED),
 ]
 
 
-@pytest.mark.parametrize(("fault", "why"), LOST)
-def test_a_watcher_lost_is_told_with_its_reason_and_started_again_alone(pfm, tmp_path, fault, why):
+@pytest.mark.parametrize(("fault", "why", "after"), LOST)
+def test_a_watcher_lost_is_told_with_its_reason_and_started_again_alone(pfm, tmp_path, fault, why, after):
     logged: list[str] = []
     sink = logger.add(lambda line: logged.append(line.record["message"]))
     fleet, journal = Fleet(), Journal(tmp_path / "journal")
@@ -113,7 +115,7 @@ def test_a_watcher_lost_is_told_with_its_reason_and_started_again_alone(pfm, tmp
 
     async def scene():
         await until(lambda: fleet.lost >= 1, "the loss")
-        (pfm / "lines").write_text("SEEN alpha working\n")
+        (pfm / "lines").write_text(f"{after[0]}\n")
         await until(lambda: any(line[2] == "working" for line in fleet.lines), "the next watcher's line")
         pids = [pid for pid, _ in runs(pfm)]
         assert [alive(pid) for pid in pids] == [False] * (len(pids) - 1) + [True]
@@ -122,7 +124,7 @@ def test_a_watcher_lost_is_told_with_its_reason_and_started_again_alone(pfm, tmp
     assert (errors(journal), [line for line in logged if why in line][:1] != []) == ([LOST_SAID], True)
     logger.remove(sink)
     assert {args for _, args in runs(pfm)} == {"chat watch * --transitions --quiet-after 900"}
-    assert fleet.lines[-1] == ("SEEN", "alpha", "working", {})
+    assert fleet.lines[-1] == after[1]
 
 
 def test_the_waits_between_watchers_double_to_their_limit(monkeypatch, tmp_path):

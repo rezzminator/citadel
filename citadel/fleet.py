@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from citadel import faults
-from citadel.chats import ChatError, Unanswered, turn_started, unnamed
+from citadel.chats import ChatError, Unanswered, called, turn_started, unnamed
 from citadel.watcher import Watcher
 
 log = logging.getLogger("citadel.fleet")
@@ -34,6 +35,7 @@ DB_POLL = 0.2
 RESTED = ("idle", "waiting")
 AT_WORK = ("working", "blocked", "quiet")
 ENDED = ("dead", "lost")
+_ID_ENDING = re.compile(r" id=(\S+)$")  # how a chat's own name may end, read off a line as pfm's id
 SEEN_STATES = ("working", "blocked", "error", *RESTED)  # a listed chat in one of these is one the watcher sees
 ASK_AGAIN = 5  # seconds before a turn whose end is not written yet is read again
 ASKS = 12
@@ -66,6 +68,8 @@ class Fleet:
         self._seen: dict[str, float] = {}  # chat -> when the engine saw its state change, for a turn's length, never shown as its age
         self._unread: dict[str, float] = {}  # chat -> when its status could not be read
         self._renamed: set[str] = set()  # old names already journaled as renamed
+        self._new_id: dict[str, str] = {}  # old id -> the one it was renamed to
+        self._held_as: dict[str, str] = {}  # chat -> the name the watcher's last line about it gave it
         self.machine: str | None = None  # this machine while the watcher is listened to, and after
         self._listening = False
         self._watch: dict[str, str] = {}  # chat -> state, of the chats the watcher holds
@@ -123,6 +127,7 @@ class Fleet:
             events += [("fleet.fault", dict(machine=m, error=None)) for m in self._faults if m not in down]
         self._faults = down
         answered, moved, added = [], [], []
+        renamed = self._moved_on(listed)
         seen = set()
         for chat in listed:
             seen.add(chat["id"])
@@ -131,6 +136,7 @@ class Fleet:
                 row = self._rows[chat["id"]] = {**chat, "engine": None, "model": None, "since": None, "work": None}
                 self._heard[chat["id"]] = chat["state"]
                 self._renamed.discard(chat["id"])  # the name is taken again
+                self._new_id.pop(chat["id"], None)
                 self._refill(chat["id"])
                 added.append(chat["id"])
                 if first:
@@ -139,6 +145,7 @@ class Fleet:
                     moved.append((chat["id"], None, "blocked", 0.0, None))
                 events.append(("fleet.change", dict(chat=chat["id"], row=dict(row), changed=["new"])))
                 continue
+            row.update({field: chat[field] for field in ("key", "session") if field in chat})
             before = self._heard[chat["id"]]
             owned = chat["id"] in self._watch or self._said.get(chat["id"], begun) > begun  # a listing begun before the watcher spoke is older
             state = before if owned or (before, chat["state"]) == ("quiet", "working") else chat["state"]  # only the watcher tells quiet from working
@@ -155,7 +162,9 @@ class Fleet:
             if now - self._unread.get(chat["id"], now) >= READ_AGAIN:
                 self._refill(chat["id"])
             if not changed:
-                continue
+                if chat["id"] not in renamed:
+                    continue
+                changed = ["name"]  # its row comes again under the new id
             since = row["since"]
             began = since if since is not None else self._seen.get(chat["id"])
             lasted = None if began is None else now - began
@@ -177,6 +186,7 @@ class Fleet:
                 self._unread.pop(chat, None)
                 self._seen.pop(chat, None)
                 self._watch.pop(chat, None)
+                self._held_as.pop(chat, None)
                 self._unseen.discard(chat)
                 moved.append((chat, self._heard.pop(chat), "dead", 0.0, None))
                 events.append(("fleet.change", dict(chat=chat, row=None, changed=[])))
@@ -193,9 +203,68 @@ class Fleet:
         for move in moved:
             self._moved(*move)
         self._compare(listed)
-        for chat in added:
-            for line in self._early.pop(chat, []):
+        for chat in renamed:
+            self._refill(chat)
+        for chat in (*added, *renamed):
+            key = self._rows[chat].get("key")  # lines by its handle came before any by its name
+            ending = _ID_ENDING.search(chat)
+            as_id = f"{self.machine}:{ending[1]}" if ending else None
+            for line in (*self._early.pop(key, []), *self._early.pop(chat, []), *self._early.pop(as_id, [])):
                 self.heard(*line)
+
+    def _moved_on(self, listed: list[dict[str, Any]]) -> list[str]:
+        """A chat pfm lists under the same id and another name, one of the two without a name, or under a new id in the
+        same terminal (`_reseated`): all that is held of it goes to the new id, and it is journaled as renamed, never as
+        one chat gone and one new."""
+        keys = {row["key"]: chat for chat, row in self._rows.items() if row.get("key")}
+        present = {chat["id"] for chat in listed}
+        reseated = self._reseated(listed)
+        renamed = []
+        for chat in listed:
+            old, now = keys.get(chat.get("key")) or reseated.get(chat["id"]), chat["id"]
+            if not old or old == now or old in present or now in self._rows or not (self._rows[old].get("nameless") or chat.get("nameless")):
+                continue
+            for held in (self._rows, self._heard, self._sessions, self._seen, self._unread, self._prompted, self._last, self._watch, self._said, self._held_as):
+                if old in held:
+                    held[now] = held.pop(old)
+            if old in self._unseen:
+                self._unseen.discard(old)
+                self._unseen.add(now)
+            row = self._rows[now]
+            row["id"] = now
+            row.pop("nameless", None)
+            if chat.get("nameless"):
+                row["nameless"] = True
+            self._renamed.discard(now)
+            if old not in self._renamed:
+                self.journal.append("chat.renamed", chat=old, now=now)
+            renamed.append(now)
+        return renamed
+
+    def _reseated(self, listed: list[dict[str, Any]]) -> dict[str, str]:
+        """new id -> old id of a chat without a name whose handle was its terminal's (a seat, else the session itself)
+        until its conversation got an id: in one listing the handle leaves and one new chat stands on that machine and
+        session. Two of either on one session cannot be told apart, so none of them is matched."""
+
+        def terminal(row: dict[str, Any]) -> bool:
+            handle = row["key"].partition(":")[2]
+            return handle.startswith("seat:") or handle == row["session"]
+
+        held = {row.get("key") for row in self._rows.values()}
+        listed_keys, listed_ids = {chat.get("key") for chat in listed}, {chat["id"] for chat in listed}
+        gone: dict[tuple[str, str], list[str]] = {}
+        for old, row in self._rows.items():
+            if row.get("nameless") and row.get("session") and old not in listed_ids and row["key"] not in listed_keys and terminal(row):
+                gone.setdefault((row["machine"], row["session"]), []).append(old)
+        new: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for chat in listed:
+            if chat.get("key") and chat.get("session") and chat["id"] not in self._rows and chat["key"] not in held:
+                new.setdefault((chat["machine"], chat["session"]), []).append(chat)
+        return {
+            chats[0]["id"]: gone[at][0]
+            for at, chats in new.items()
+            if len(chats) == 1 and len(gone.get(at, ())) == 1 and not chats[0]["key"].partition(":")[2].startswith("seat:")
+        }
 
     def _moved(self, chat: str, before: str | None, state: str, seconds: float | None, why: str | None) -> None:
         """What a change of state means to him, once its event is journaled."""
@@ -217,14 +286,31 @@ class Fleet:
         self.machine, self._listening = machine, True
 
     def heard(self, word: str, name: str, state: str | None, fields: dict[str, str]) -> None:
-        """One line of the watcher: its chat is the watcher's from here on."""
+        """One line of the watcher: its chat is the watcher's from here on. The end of a chat printed by its id ends
+        nothing: pfm prints a new name, or a new stand-in, as one chat dead and one seen, so the next listing decides."""
         if word == "ERROR":  # the watcher cannot read this chat: the listing holds it
             log.warning("pfm's chat watcher: %s", name)
             chat = max((chat for chat in self._watch if name.startswith(chat.partition(":")[2])), key=len, default=None)
             self._watch.pop(chat, None)
             return
-        chat = f"{self.machine}:{name}"
+        chat, by_id = f"{self.machine}:{name}", "id" in fields
+        if by_id:  # a chat without a name, printed under a stand-in: its handle says which
+            handle = f"{self.machine}:{fields['id']}"
+            held = next((held for held, row in self._rows.items() if row.get("key") == handle), None)
+            own = f"{chat} id={fields['id']}"
+            if held is None and own in self._rows:  # no row carries that id: the words are the end of its name
+                chat, by_id = own, False
+            else:
+                chat = held or handle
         row = self._rows.get(chat)
+        if by_id and state in ENDED:
+            self._poke.set()
+            if row is None:  # its lines under that name are over; one under another stands
+                self._early[chat] = [line for line in self._early.pop(chat, []) if line[1] != name]
+            elif self._held_as.get(chat, name) == name:  # held under another name since: this line is outdated
+                self._watch.pop(chat, None)
+                self._said[chat] = time.monotonic()  # a listing begun before this line is older
+            return
         if row is None:
             if state in ENDED:  # the listing told its end first
                 self._early.pop(chat, None)
@@ -237,6 +323,7 @@ class Fleet:
             self._watch.pop(chat, None)
         else:
             self._watch[chat] = state
+        self._held_as[chat] = name
         standing = chat in self._unseen and state in ("quiet", "error", "blocked")
         self._unseen.discard(chat)
         self._prompted.pop(chat, None)
@@ -276,6 +363,7 @@ class Fleet:
         """The watcher is gone: the listing holds every chat until it is back."""
         self._listening = False
         self._watch.clear()
+        self._held_as.clear()
         self._early.clear()
         self._disputes.clear()
         self._poke.set()
@@ -284,7 +372,8 @@ class Fleet:
         now, found = time.monotonic(), {}
         for chat in listed if self._listening else ():
             said, state = self._watch.get(chat["id"]), chat["state"]
-            if unnamed(chat["id"]) or chat["machine"] != self.machine or state not in SEEN_STATES or said == state or (said, state) == ("quiet", "working"):
+            unheard = said is None and chat.get("nameless")  # the watcher has not named it: nothing to disagree with
+            if unnamed(chat["id"]) or unheard or chat["machine"] != self.machine or state not in SEEN_STATES or said == state or (said, state) == ("quiet", "working"):
                 continue
             dispute, since = self._disputes.get(chat["id"], (None, now))
             found[chat["id"]] = ((chat["id"], said, state), since if dispute == (chat["id"], said, state) else now)
@@ -298,6 +387,14 @@ class Fleet:
     def _on_event(self, event: dict[str, Any]) -> None:
         if event["kind"] == "chat.renamed":
             self._renamed.add(event["chat"])
+            self._new_id.pop(event["now"], None)  # a name taken again leads nowhere else
+            self._new_id[event["chat"]] = event["now"]
+
+    def current(self, chat: str) -> str:
+        """The id a chat has now: a read begun before its new name ends under it."""
+        while chat not in self._rows and chat in self._new_id:
+            chat = self._new_id[chat]
+        return chat
 
     def _spawn(self, coroutine: Any) -> None:
         task = asyncio.ensure_future(coroutine)
@@ -364,8 +461,10 @@ class Fleet:
         if unnamed(chat):  # pfm has no handle to read it by
             return
         for again in range(ASKS):
+            chat = self.current(chat)
             if again:
                 await asyncio.sleep(ASK_AGAIN)
+                chat = self.current(chat)
                 if self._heard.get(chat) not in RESTED:
                     return  # it went on: the end of that turn is told
             status = await self._status(chat)
@@ -380,7 +479,7 @@ class Fleet:
                     how = "unread"
                     continue
                 except ChatError as error:
-                    faults.say(self.journal, "fleet", f"I could not read what {chat.split(':', 1)[-1]} answered. Ask me to read it again.", f"The answer of {chat} could not be read: {error}")
+                    faults.say(self.journal, "fleet", f"I could not read what {called(chat)} answered. Ask me to read it again.", f"The answer of {chat} could not be read: {error}")
                     self._halted(chat, "unread", "")
                     return
             if how not in ("open", "unwritten"):
@@ -389,6 +488,7 @@ class Fleet:
             if asked is not None:
                 how, text = "waits", asked or text
                 break
+        chat = self.current(chat)
         if how == "unread":
             self._halted(chat, "unread", "")
         elif how in ("waits", "open"):
@@ -418,7 +518,8 @@ class Fleet:
     async def _blocked(self, chat: str) -> None:
         how, text = self.chats.asks(await self._status(chat))
         if how != "waits":
-            text = await self._dialog(chat) or text
+            text = await self._dialog(self.current(chat)) or text
+        chat = self.current(chat)
         if self._heard.get(chat) == "blocked":  # else he has let it go on meanwhile
             self._halted(chat, "waits", text)
 
@@ -434,7 +535,7 @@ class Fleet:
                 await asyncio.sleep(0.05)
             if chat in self._renamed:
                 return
-            now = next((other for other, held in self._sessions.items() if held == session and other in self._rows and self._heard[other] not in ENDED), None)
+            now = next((other for other, held in self._sessions.items() if held == session and other != chat and other in self._rows and self._heard[other] not in ENDED), None)
             if now:
                 self.journal.append("chat.renamed", chat=chat, now=now)
                 return

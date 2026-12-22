@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from citadel import adapter as adapters
+from citadel import adapter as adapters, chats
 from citadel import app, key, keeper, launchd, told, window
 from citadel.keeper import Failed, engine_found
 from citadel.quota import words
@@ -371,7 +371,8 @@ def line_of(event: dict[str, Any]) -> str:
         mark = "ok" if event["ok"] else "FAILED"
         return f"{stamp} deed {event['deed']} {event['tool']} {mark} {event['seconds']}s: {event['result'][:160]}"
     rest = {k: v for k, v in event.items() if k not in ("seq", "t", "kind", "call", "chats")}
-    return f"{stamp} {kind} " + " ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in rest.items())
+    said = (f"{k}={json.dumps(chats.listed_as(v) if k in ('chat', 'now') and v else v, ensure_ascii=False)}" for k, v in rest.items())
+    return f"{stamp} {kind} " + " ".join(said)
 
 
 def follow(state: Path, back: int = 20) -> None:
@@ -492,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
             print(found["spoken"])
             for deed in found["deeds"]:
                 mark = "ok" if deed["ok"] else "FAILED"
-                print("  " + " ".join(str(part) for part in (deed["tool"], deed["chat"], mark, f"{deed['seconds']}s") if part))
+                print("  " + " ".join(str(part) for part in (deed["tool"], deed["chat"] and chats.listed_as(deed["chat"]), mark, f"{deed['seconds']}s") if part))
         elif verb == "say":
             print(request(state, "POST", "/api/say", {"text": " ".join(args.text)})["call"])
         elif verb == "tell":

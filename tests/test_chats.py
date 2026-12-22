@@ -349,6 +349,12 @@ WATCH_LINES = [
     ("QUIET alpha quiet_seconds=901", ("QUIET", "alpha", "quiet", {"quiet_seconds": "901"})),
     ("EXIT alpha", ("EXIT", "alpha", "dead", {})),
     ("ERROR alpha its pane cannot be read", ("ERROR", "alpha its pane cannot be read", None, {})),
+    ("SEEN (unnamed) idle idle_seconds=60 id=019f0000-0000-7000-8000-00000000000a", ("SEEN", "(unnamed)", "idle", {"idle_seconds": "60", "id": "019f0000-0000-7000-8000-00000000000a"})),
+    ("WORKING fix the crawler that starves turn_started_at=2026-01-01T00:00:00Z id=seat:cc-1", ("WORKING", "fix the crawler that starves", "working", {"turn_started_at": "2026-01-01T00:00:00Z", "id": "seat:cc-1"})),
+    ("EXIT why is id=5 gone id=seat:cc-1", ("EXIT", "why is id=5 gone", "dead", {"id": "seat:cc-1"})),
+    ('IDLE alpha idle_seconds=2 last="see id=x there"', ("IDLE", "alpha", "idle", {"idle_seconds": "2", "last": "see id=x there"})),
+    ('IDLE alpha idle_seconds=2 last="see id=x"', ("IDLE", "alpha", "idle", {"idle_seconds": "2", "last": "see id=x"})),
+    ('IDLE (unnamed) idle_seconds=2 answer="see id=x" id=seat:cc-1', ("IDLE", "(unnamed)", "idle", {"idle_seconds": "2", "answer": "see id=x", "id": "seat:cc-1"})),
 ]
 
 
@@ -384,6 +390,102 @@ def test_a_live_chat_without_a_name_is_listed_and_spoken_of_and_an_entry_with_no
         assert chats.resolve(spoken, rows, None) == "machine-two:(unnamed leetcode)"
     with pytest.raises(chats.ChatError, match="no name yet"):
         asyncio.run(chats.status(rows[0]["id"]))
+
+
+def listing(monkeypatch, listed, failures=()):
+    async def answer(*args, **kwargs):
+        return {"chats": listed, "failures": [*failures]}
+
+    monkeypatch.setattr(chats, "_json", answer)
+    return asyncio.run(chats.list())[0]
+
+
+def new(ident, name="", machine="attic", state="idle", folder="~/projects/shop", session="cc-1"):
+    return {"machine": machine, "id": ident, "name": name, "session": session, "state": state, **({"dir": folder} if folder else {})}
+
+
+ONE, TWO, THREE = (f"019f0000-0000-7000-8000-00000000000{n}" for n in "abc")
+
+
+def test_a_nameless_chat_with_an_id_is_labelled_by_project_and_addressed_by_its_id(pfm):
+    pfm(ls={"out": json.dumps({"chats": [new(ONE), new(TWO, machine="machine-one"), new("seat:x", folder=None), new(THREE, "beta")]})}, status={"out": "{}"})
+    rows, _ = asyncio.run(chats.list())
+    assert [(r["id"], r["name"], r.get("nameless"), r["key"]) for r in rows] == [
+        (f"attic:{ONE}", "unnamed chat in shop", True, f"attic:{ONE}"),
+        (f"machine-one:{TWO}", "unnamed chat 2 in shop", True, f"machine-one:{TWO}"),
+        ("attic:seat:x", "unnamed chat", True, "attic:seat:x"),
+        ("attic:beta", "beta", None, f"attic:{THREE}"),
+    ]
+    for chat in rows[:2]:
+        asyncio.run(chats.status(chat["id"]))
+    assert [c for c in pfm.calls() if "status" in c] == [["chat", "status", f"attic:{ONE}", "--json"], ["chat", "status", TWO, "--json"]]
+    assert chats.resolve("unnamed chat 2 in shop", rows, None) == f"machine-one:{TWO}"
+    assert [chats.called(r["id"]) for r in rows] == ["unnamed chat in shop", "unnamed chat 2 in shop", "unnamed chat", "beta"]
+    assert chats.called(f"gone:{THREE[:-1]}d") == "unnamed chat"
+    assert chats.listed_as(f"attic:{ONE}") == "unnamed chat in shop on attic"
+
+
+def test_pfms_own_words_reach_no_one_with_an_id_and_a_label_on_a_machine_is_taken(pfm, monkeypatch):
+    monkeypatch.setattr(chats, "_labels", {})
+    pfm(ls={"out": json.dumps({"chats": [new(ONE), new(ONE, machine="machine-one")], "failures": ["den: no chat seat:cc-1 there"]})}, status={"code": 1, "err": f"pfm: chat attic:{ONE} ({ONE}) is gone, try {TWO}"})
+    rows, failures = asyncio.run(chats.list())
+    with pytest.raises(chats.ChatError) as failed:
+        asyncio.run(chats.status(f"attic:{ONE}"))
+    assert str(failed.value) == f"pfm: chat unnamed chat in shop (unnamed chat in shop) is gone, try {TWO}"
+    assert failures == [{"machine": "den", "error": "no chat seat:cc-1 there"}]
+    assert chats.resolve("unnamed chat in shop on attic", rows, None) == f"attic:{ONE}"
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        f'"shop" is dead (engine claude, session {TWO})',
+        f'"shop" matches 2 chats in the roster; address by thread id: thread id {TWO} thread id {THREE}',
+        f"read chat transcript /tmp/p/{TWO}.jsonl",
+        f"read chat transcript /tmp/p/{ONE}.jsonl",  # a listed nameless chat's own: a path stays whole
+        f"session:{TWO} is gone",
+    ],
+)
+def test_pfms_words_keep_every_id_but_a_listed_nameless_chats(pfm, words):
+    pfm(ls={"out": json.dumps({"chats": [new(ONE)]})}, status={"code": 1, "err": words})
+    asyncio.run(chats.list())
+    with pytest.raises(chats.ChatError) as failed:
+        asyncio.run(chats.status(f"attic:{ONE}"))
+    assert str(failed.value) == words
+
+
+def test_a_shortened_name_holding_on_a_machine_is_matched_whole():
+    rows = [row("mac", "port-on-devbox-bugs"), row("devbox", "portal")]
+    assert chats.resolve("port on devbox", rows, None) == "mac:port-on-devbox-bugs"
+
+
+def test_a_label_a_row_without_an_id_holds_is_not_given_again(pfm, monkeypatch):
+    rows = listing(monkeypatch, [{"machine": "mac", "name": "", "state": "idle", "dir": "~/projects/shop", "lastPrompt": "old words"}, new(ONE)])
+    assert [r["name"] for r in rows] == ["unnamed chat in shop: old words", "unnamed chat 2 in shop"]
+
+
+def test_a_nameless_chats_number_stays_while_it_is_listed(pfm, monkeypatch):
+    names = lambda rows: {r["id"][-1]: r["name"] for r in rows}
+    assert names(listing(monkeypatch, [new(ONE), new(TWO)])) == {"a": "unnamed chat in shop", "b": "unnamed chat 2 in shop"}
+    assert names(listing(monkeypatch, [new(THREE), new(TWO)])) == {"c": "unnamed chat in shop", "b": "unnamed chat 2 in shop"}
+    listing(monkeypatch, [], failures=["attic: unreachable"])
+    assert names(listing(monkeypatch, [new(TWO), new(THREE)])) == {"b": "unnamed chat 2 in shop", "c": "unnamed chat in shop"}
+
+
+@pytest.mark.parametrize(
+    "entry, shown",
+    [
+        (new(ONE, state="unknown", session=""), 0),  # no pane to hold a chat
+        (new(ONE, name="(no prompt)", state="unknown", session=""), 0),
+        (new(ONE, state="unknown"), 1),
+        (new(ONE, state="booting"), 1),
+        (new(ONE, state="dead"), 0),
+        (new(ONE, state="lost"), 0),
+        (new(ONE, state="resumable"), 0),
+    ],
+)
+def test_a_pane_that_holds_no_chat_stays_out(pfm, monkeypatch, entry, shown):
+    assert len(listing(monkeypatch, [entry])) == shown
 
 
 def test_a_name_nothing_carries_is_answered_with_the_three_closest():

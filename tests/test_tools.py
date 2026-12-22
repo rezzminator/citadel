@@ -269,19 +269,21 @@ def test_a_search_hit_shows_the_text_around_the_first_word_found(ctx):
 
 def test_chat_search_of_all_chats_ranks_chats_by_hits_and_names_a_chat_it_could_not_read(ctx):
     plain = ctx.chats.history
+    nameless = "machine-two:019f0000-0000-7000-8000-00000000000a"
+    ctx.fleet.held[nameless] = {**ctx.fleet.held["machine-two:beta"], "id": nameless, "name": "unnamed chat in x", "nameless": True}
 
     async def history(chat, n):
-        if chat == "machine-two:beta":
+        if chat in ("machine-two:beta", nameless):
             raise ChatError("devbox unreachable")
         entries, path = await plain(chat, n)
         return (entries + entries if chat == "machine-one:beta" else entries), path
 
     ctx.chats.history = history
     assert call(ctx, "chat_search", chat="all", words="done").text == (
-        "2 of 3 chats hold “done”:\n"
+        "2 of 4 chats hold “done”:\n"
         "machine-one:beta · 2 entries\n  <<<#8 t3 It: done>>>\n  <<<#4 t3 It: done>>>\n"
         "machine-one:alpha · 1 entry\n  <<<#4 t3 It: done>>>\n"
-        "Could not read: machine-two:beta."
+        "Could not read: unnamed chat on machine-two, machine-two:beta."
     )
     assert ctx.fleet.refreshed == 1
 

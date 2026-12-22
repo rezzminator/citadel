@@ -79,6 +79,7 @@ def join(
     """The links object. `ledger`: pfm's rows; `sends`: Citadel's own [{t, to, kind, text}]; `rows`: the chats listed
     now; `sessions`: session id → chat."""
     names = {row["name"]: chat for chat, row in rows.items() if row["machine"] == here}
+    names.update({chat.partition(":")[2]: chat for chat, row in rows.items() if row["machine"] == here and row.get("nameless")})  # pfm may name it by its id
     folded: dict[str, set[str]] = {}
     for name, found in names.items():
         folded.setdefault(name.casefold(), set()).add(found)

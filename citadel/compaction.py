@@ -22,6 +22,7 @@ from typing import Any
 from loguru import logger
 
 from citadel import faults, key, memory, remember
+from citadel.chats import called, listed_as
 from citadel.ledger import TOLD, history_on
 from citadel.voice import env_int
 
@@ -184,7 +185,7 @@ def transcript(journal: Any, lane: str, since: int, known: dict[str, str] | None
     for event in concerning(list(journal.read(since)), frontier or {s: [] for s in memory.SECTIONS}):
         kind, call = event["kind"], event.get("call")
         if lane == "main" and kind in ("chat.answered", "chat.told"):  # fleet news carries no call: it belongs to the owner's main lane
-            lines.append(f"Chat: {event['chat']} answered: {' '.join(event['head'].split())[:ANSWER_HEAD]}" if kind == "chat.answered" else f"News: {event['sender']} told the voice: {event['text'][:ANSWER_HEAD]}")
+            lines.append(f"Chat: {listed_as(event['chat'])} answered: {' '.join(event['head'].split())[:ANSWER_HEAD]}" if kind == "chat.answered" else f"News: {event['sender']} told the voice: {event['text'][:ANSWER_HEAD]}")
             continue
         if kind == "call.start":
             lanes[call] = event.get("lane", "main")
@@ -209,7 +210,8 @@ def transcript(journal: Any, lane: str, since: int, known: dict[str, str] | None
 
 def _name(chat: Any) -> str:
     """A chat's bare name, "mac:Shop" and "shop" alike."""
-    return str(chat or "").split(":", 1)[-1].strip().casefold()
+    text = str(chat or "")
+    return (called(text) if ":" in text else text).strip().casefold()
 
 
 def concerning(events: list[dict[str, Any]], frontier: dict[str, Any]) -> list[dict[str, Any]]:

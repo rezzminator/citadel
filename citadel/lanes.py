@@ -18,6 +18,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from citadel.chats import called
+
 MAIN = "main"
 MAIN_NAME = "Citadel"
 NAME_MAX = 40
@@ -208,7 +210,7 @@ def sent_from(journal: Any, name: str) -> str | None:
     """The lane whose voice last sent to, or started, the chat called `name`; None when none did.
     shortcut: a chat renamed since is not followed, its message goes to the open lane; follow chat.renamed if that bites."""
     for deed in journal.deeds():
-        if (deed["tool"] == "chat_send" and (deed["chat"] or "").partition(":")[2] == name) or (deed["tool"] == "chat_new" and deed["args"].get("name") == name):
+        if (deed["tool"] == "chat_send" and called(deed["chat"] or "") == name) or (deed["tool"] == "chat_new" and deed["args"].get("name") == name):
             return next((call["lane"] for call in journal.calls() if call["call"] == deed["call"]), None)
     return None
 

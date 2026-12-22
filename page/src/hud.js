@@ -1,7 +1,7 @@
 // Everything around the view that is not the chronicle: the top bar, the panels it opens
 // (voices, past calls, memory, the key to the picture), one chat's readout, and the timeline.
 
-import { h, clock, day, span, timer, count, parts, fill } from './dom.js';
+import { h, clock, day, span, timer, count, parts, called, fill } from './dom.js';
 import { context, meter, tightest, gone, frontierOf, SECTIONS, byLane } from './store.js';
 import { mutedWords } from './deck.js';
 import { kindOf } from './layout.js';
@@ -362,7 +362,7 @@ export class Hud {
     box.hidden = this.popped === null;
     if (box.hidden) return;
     const state = this.store.state;
-    const name = (chat) => h('b', { class: 'chat', onclick: () => (this.pop(null), this.act.pick(chat)) }, parts(chat)[1]);
+    const name = (chat) => h('b', { class: 'chat', onclick: () => (this.pop(null), this.act.pick(chat)) }, called(chat));
     if (which === 'key') {
       fill(box, h('h3', {}, 'What the citadel shows'), h('ul', { class: 'key' }, KEY.map(([mark, text]) => h('li', {}, h('i', { class: mark }), text))), h('p', { class: 'note' }, 'Keys: / type to the voice · ← → the conversation before or after · Alt+1…9 a conversation · space play or pause a recording · M mute or unmute · S sound · drag to move · wheel to zoom · click a project to go to it · Esc back · ? this panel'));
     } else if (which === 'memory') {
@@ -412,7 +412,7 @@ export class Hud {
     box.hidden = !row;
     if (!row) return;
     const state = this.store.state;
-    const [machine, name] = parts(chat);
+    const [machine, name] = [parts(chat)[0], called(chat)];
     const gist = state.gists.get(chat);
     const memories = memoriesOf(state, chat);
     const sent = state.sent.get(chat) ?? [];

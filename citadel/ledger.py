@@ -22,6 +22,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from citadel.chats import called, unided
 from citadel.state import write_private
 from citadel.told import quoted
 
@@ -153,6 +154,7 @@ class Ledger:
                 if item["chat"] == old:
                     item["chat"] = now
             self._reads = [now if chat == old else chat for chat in self._reads]
+            self._deeds = {key: (tool, args, now if chat == old else chat) for key, (tool, args, chat) in self._deeds.items()}
         elif kind == "user.typed" or (kind == "user.words" and event["final"]):
             self._turn("owner", event["text"])
         elif kind == "voice.words":
@@ -309,11 +311,11 @@ class Ledger:
         sections.append(([], fleet, "The fleet now:"))
         if history:
             sections.append((["Storylines you worked on, newest first:"], self._storylines(state), ""))
-        waiting = [f"{w['chat'].partition(':')[2]} (since {_clock(w['t'])})" for w in state["watches"]]
+        waiting = [f"{called(w['chat'])} (since {_clock(w['t'])})" for w in state["watches"]]
         label = "Waiting on an answer he asked to hear:"
         sections.append(([], [label + " " + ", ".join(waiting)] if waiting else [], label))
         heard = [
-            f"{chat.partition(':')[2]} ({s['unheard']} {'answer' if s['unheard'] == 1 else 'answers'})"
+            f"{called(chat)} ({s['unheard']} {'answer' if s['unheard'] == 1 else 'answers'})"
             for chat, s in state["storylines"].items()
             if s["unheard"]
         ]
@@ -343,8 +345,8 @@ class Ledger:
             if story["gist"]:
                 parts.append(f'you told him: "{story["gist"]["text"]}"')
             if parts:
-                machine, _, name = chat.partition(":")
-                found.append((latest(chat, story), f"{name} ({machine}): " + "; ".join(parts)))
+                machine = chat.partition(":")[0]
+                found.append((latest(chat, story), f"{called(chat)} ({machine}): " + "; ".join(parts)))
         return [line for _, line in sorted(found, key=lambda f: -f[0])]
 
 
@@ -366,7 +368,7 @@ def _link_lines(links: dict[str, Any] | None, names: dict[str, str], now: float,
     lines = []
     for link in sorted(shown, key=lambda link: -link["last"]):
         sender, receiver = (
-            f"{link[end + '_name']} (no longer listed)" if link[end] is None else names.get(link[end], "Citadel" if link[end] == "citadel" else link[end])
+            f"{unided(link[end + '_name'])} (no longer listed)" if link[end] is None else names.get(link[end], "Citadel" if link[end] == "citadel" else called(link[end]))
             for end in ("from", "to")
         )
         did = f"started {receiver}" if link["kind"] == "spawn" else f"sent {receiver} {link['count']} message{'s' * (link['count'] != 1)}"

@@ -6,6 +6,7 @@ import pytest
 
 from citadel import chats as chat_door
 from citadel import fleet as fleet_module
+from citadel import news as news_module
 from citadel.chats import ChatError, Unanswered
 from citadel.fleet import Fleet
 from citadel.journal import Journal
@@ -411,24 +412,78 @@ def test_the_running_fleet_hears_its_watcher(watcher, chats, journal):
     assert told(journal)[-1] == ("answered", "alpha", None)
 
 
-DISPUTES = [  # (the watcher's line, the listing's state, the disagreement a hang shows by)
-    ("SEEN alpha idle", "working", ("machine-one:alpha", "idle", "working")),
-    (None, "idle", ("machine-one:alpha", None, "idle")),  # it never named a chat it should see
-    ("SEEN alpha working", "working", None),
-    ("SEEN alpha quiet", "working", None),
-    ("SEEN alpha idle", "unknown", None),
-    (None, "dead", None),
+HANDLE = "machine-one:seat:cc-1"
+
+
+def nameless(state):
+    return {**chat("machine-one", "seat:cc-1", state), "nameless": True, "key": HANDLE}
+
+
+def shop(state):
+    return {**chat("machine-one", "shop", state), "key": HANDLE}
+
+
+WENT = [("seat:cc-1", CHANGED, "working"), ("seat:cc-1", CHANGED, "idle"), ("answered", "seat:cc-1", 0.0)]
+BY_HANDLE = [  # (the chat in the first listing, then watcher lines and later listings, what the journal tells)
+    (nameless("idle"), ["WORKING (unnamed) id=seat:cc-1", "IDLE fix the crawler id=seat:cc-1"], WENT),
+    (nameless("idle"), ["WORKING (unnamed)", "IDLE (unnamed)"], []),  # today's pfm: no row is found
+    (None, ["WORKING (unnamed) id=seat:cc-1", nameless("idle")], [("seat:cc-1", ["new"], "idle"), ("seat:cc-1", CHANGED, "working")]),
+    (None, ["WORKING (unnamed) id=seat:cc-1", shop("idle")], [("shop", ["new"], "idle"), ("shop", CHANGED, "working")]),  # named before it was listed
+    (None, ["WORKING (unnamed) id=seat:cc-1", "EXIT (unnamed) id=seat:cc-1", nameless("idle")], [("seat:cc-1", ["new"], "idle")]),
+    (shop("idle"), ["WORKING (unnamed) id=seat:cc-1"], [("shop", CHANGED, "working")]),  # a line older than its name
+    (
+        nameless("idle"),
+        ["WORKING (unnamed) id=seat:cc-1", "IDLE shop", shop("working")],
+        [("seat:cc-1", CHANGED, "working"), ("renamed", HANDLE, "machine-one:shop"), ("shop", ["name"], "working"), ("shop", CHANGED, "idle"), ("answered", "shop", 0.0)],
+    ),
 ]
 
 
-@pytest.mark.parametrize(("line", "listed", "dispute"), DISPUTES)
-def test_a_listing_that_contradicts_the_watcher_long_enough_is_a_hang(watcher, monkeypatch, line, listed, dispute):
+@pytest.mark.parametrize(("first", "then", "tells"), BY_HANDLE)
+def test_a_line_with_an_id_is_of_the_chat_with_that_handle(watcher, chats, journal, first, then, tells):
+    chats.statuses = {HANDLE: status(), "machine-one:shop": status()}
+    chats.answers = {HANDLE: "done", "machine-one:shop": "done"}
+
+    async def scene():
+        await step(watcher, ([first] if first else [], []))
+        watcher.listen("machine-one")
+        seen = journal.last_seq
+        for item in then:
+            if isinstance(item, str):
+                say(watcher, item)
+                await watcher.settle()
+            else:
+                await step(watcher, ([item], []))
+        await watcher.settle()
+        return [t for t in told(journal, seen) if t[1] != ["engine", "model", "work"]]  # its status, read once
+
+    assert asyncio.run(scene()) == tells
+
+
+DISPUTES = [  # (the watcher's line, the listing's state, listed without a name, the disagreement a hang shows by)
+    ("SEEN alpha idle", "working", False, ("machine-one:alpha", "idle", "working")),
+    (None, "idle", False, ("machine-one:alpha", None, "idle")),  # it never named a chat it should see
+    ("SEEN alpha working", "working", False, None),
+    ("SEEN alpha quiet", "working", False, None),
+    ("SEEN alpha idle", "unknown", False, None),
+    (None, "dead", False, None),
+    (None, "idle", True, None),  # today's pfm never names it by a handle
+    ("SEEN (unnamed) idle", "working", True, None),
+    ("SEEN (unnamed) idle id=alpha", "working", True, ("machine-one:alpha", "idle", "working")),
+]
+
+
+@pytest.mark.parametrize(("line", "listed", "without_name", "dispute"), DISPUTES)
+def test_a_listing_that_contradicts_the_watcher_long_enough_is_a_hang(watcher, monkeypatch, line, listed, without_name, dispute):
     now = SimpleNamespace(monotonic=lambda: now.at, at=1000.0)
     watcher.chats.answers = {"machine-one:alpha": "done"}
     monkeypatch.setattr(fleet_module, "time", now)
 
     async def scene():
-        listing = ([chat("machine-one", "alpha", listed), chat("machine-two", "alpha", "working")], [])
+        row = chat("machine-one", "alpha", listed)
+        if without_name:
+            row.update(nameless=True, key="machine-one:alpha")
+        listing = ([row, chat("machine-two", "alpha", "working")], [])
         await step(watcher, listing)
         watcher.listen("machine-one")
         if line:
@@ -456,6 +511,30 @@ def test_a_chat_without_a_name_is_never_read_and_holds_up_no_other_chats_end(wat
 
     assert asyncio.run(scene()) == [(nameless, CHANGED, "idle"), ("alpha", [], None), ("died", "alpha", "")]
     assert not [e for e in events(journal) if e["kind"] == "error"]
+
+
+@pytest.mark.parametrize("by_tool", [False, True])
+def test_a_nameless_chat_that_gets_a_name_stays_the_same_chat(watcher, chats, journal, by_tool):
+    old, now = "machine-one:019f0000-0000-7000-8000-00000000000a", "machine-one:shop"
+    before = {**chat("machine-one", old.partition(":")[2], "working"), "name": "unnamed chat in x", "nameless": True, "key": old}
+    after = {**chat("machine-one", "shop", "working"), "key": old}
+    chats.statuses = {old: status(), now: status()}
+
+    async def scene():
+        await step(watcher, ([before], []))
+        watcher.listen("machine-one")
+        assert watcher.disputed(0, set()) is None
+        seen = journal.last_seq
+        if by_tool:
+            journal.append("chat.renamed", chat=old, now=now)
+        await step(watcher, ([after], []))
+        return [e for e in events(journal, seen) if e["kind"] in ("chat.renamed", "chat.halted", "fleet.change")]
+
+    seen = asyncio.run(scene())
+    assert [(e["chat"], e["now"]) for e in seen if e["kind"] == "chat.renamed"] == [(old, now)]
+    assert not [e for e in seen if e["kind"] == "chat.halted" or (e["kind"] == "fleet.change" and (e["row"] is None or "new" in e["changed"]))]
+    assert list(watcher.rows()) == [now]
+    assert watcher.rows()[now]["id"] == now and watcher.rows()[now]["name"] == "shop" and "nameless" not in watcher.rows()[now]
 
 
 @pytest.mark.parametrize("by_tool", [False, True])
@@ -620,3 +699,149 @@ def test_only_a_chat_of_this_machine_has_its_transcripts_size(watcher, chats):
     chats.statuses = {f"{machine}:alpha": status(size=48211) for machine in ("machine-one", "machine-two")}
     asyncio.run(step(watcher, ([chat("machine-one", "alpha"), chat("machine-two", "alpha")], [])))
     assert [watcher.rows()[f"{m}:alpha"]["work"] for m in ("machine-one", "machine-two")] == [48211, None]
+
+
+ME = "machine-one"
+UID, SEAT, OTHER = "019f0000-0000-7000-8000-00000000000a", "seat:cc-1", "019f0000-0000-7000-8000-00000000000b"
+LABEL = "unnamed chat in x"
+
+
+def bare(handle=UID, state="working", session="cc-1"):
+    return {**chat(ME, handle, state), "name": LABEL, "nameless": True, "key": f"{ME}:{handle}", "session": session}
+
+
+def named(state="working"):
+    return {**chat(ME, "shop", state), "key": f"{ME}:{UID}", "session": "cc-1"}
+
+
+def listing(*rows):
+    return (list(rows), [])
+
+
+GONE = listing()
+UNREAD = ([], [{"machine": ME, "error": "ssh: timed out"}])
+FAILED = ChatError("pfm chat ls timed out after 25 s")
+DEAD, DEAD_SEAT = f"DEAD (unnamed) id={UID}", f"DEAD (unnamed) id={SEAT}"
+EXIT = f"EXIT (unnamed) id={UID}"
+SHOP, STANDIN, SEEN_UID = "SEEN shop working", f"SEEN fix the crawler working id={UID}", f"SEEN (unnamed) working id={UID}"
+
+RENAMED = [("renamed", f"{ME}:{UID}", f"{ME}:shop"), ("shop", ["name"], "working")]
+IS_SHOP = [f"{LABEL} is now called shop"]
+RESEATED = [("renamed", f"{ME}:{SEAT}", f"{ME}:{UID}"), (UID, ["name"], "working")]
+DIED = [(UID, [], None), ("died", UID, "")]
+TWO_NEW = [(OTHER, ["new"], "working"), (UID, ["new"], "working"), (SEAT, [], None), ("died", SEAT, "")]
+
+# (the chat first listed, whether its session was read, watcher lines and listings in turn, the journal, what he is told, whom "tell me" is on)
+NAMELESS_LIVES = {
+    "the listing names it first": (bare(), False, [listing(named()), DEAD, SHOP], RENAMED, IS_SHOP, "shop"),
+    "DEAD first": (bare(), False, [DEAD, SHOP, listing(named())], RENAMED, IS_SHOP, "shop"),
+    "SEEN first": (bare(), False, [SHOP, DEAD, listing(named())], RENAMED, IS_SHOP, "shop"),
+    "the listing between DEAD and SEEN": (bare(), False, [DEAD, listing(named()), SHOP], RENAMED, IS_SHOP, "shop"),
+    "DEAD first, its session read": (bare(), True, [DEAD, SHOP, listing(named())], RENAMED, IS_SHOP, "shop"),
+    "SEEN first, its session read": (bare(), True, [SHOP, DEAD, listing(named())], RENAMED, IS_SHOP, "shop"),
+    "the listing first, its session read": (bare(), True, [listing(named()), DEAD, SHOP, listing(named())], RENAMED, IS_SHOP, "shop"),
+    "the stand-in changes, DEAD first": (bare(), False, [DEAD, STANDIN, listing(bare())], [], [], UID),
+    "the stand-in changes, SEEN first": (bare(), True, [STANDIN, DEAD, listing(bare())], [], [], UID),
+    "listed with no new name": (bare(), False, [DEAD, listing(bare())], [], [], UID),
+    "seat to conversation id, lines first": (bare(SEAT), False, [DEAD_SEAT, SEEN_UID, listing(bare())], RESEATED, [], UID),
+    "seat to conversation id, the listing first": (bare(SEAT), False, [listing(bare()), DEAD_SEAT, SEEN_UID], RESEATED, [], UID),
+    "a seat of another terminal closed as a chat opened": (
+        bare(SEAT, session="cc-9"), False, [DEAD_SEAT, listing(bare())],
+        [(UID, ["new"], "working"), (SEAT, [], None), ("died", SEAT, "")], [f"new chat {LABEL} · {ME} · working", f"{LABEL} died mid-work"], SEAT,
+    ),
+    "two chats open in one terminal as a seat closes": (
+        bare(SEAT), False, [listing(bare(OTHER), bare())], TWO_NEW,
+        [f"new chat {LABEL} · {ME} · working", f"new chat {LABEL} · {ME} · working", f"{LABEL} died mid-work"], SEAT,
+    ),
+    "a real end": (bare(), False, [EXIT, GONE], DIED, [f"{LABEL} died mid-work"], UID),
+    "a real end, its session read": (bare(), True, [DEAD, GONE], DIED, [f"{LABEL} died mid-work"], UID),
+    "a real end of a chat at rest": (bare(state="idle"), False, [DEAD, GONE], [(UID, [], None)], [f"{LABEL} closed"], UID),
+    "the machine unread in between": (bare(), False, [DEAD, UNREAD, FAILED, GONE], DIED, [f"{LABEL} died mid-work"], UID),
+    "the machine unread, then the new name": (bare(), False, [DEAD, UNREAD, listing(named()), SHOP], RENAMED, IS_SHOP, "shop"),
+    "a real end after a rename": (
+        bare(), False, [DEAD, SHOP, listing(named()), "EXIT shop", GONE],
+        [*RENAMED, ("shop", CHANGED, "dead"), ("died", "shop", ""), ("shop", [], None)], ["shop closed", "shop died mid-work"], "shop",
+    ),
+    "a real end before the name is listed": (bare(), False, [DEAD, SHOP, "EXIT shop", GONE], DIED, [f"{LABEL} died mid-work"], UID),
+}
+
+
+@pytest.mark.parametrize(("first", "read", "then", "lines", "hears", "watched"), NAMELESS_LIVES.values(), ids=NAMELESS_LIVES)
+def test_a_chat_without_a_name_is_told_of_truly(watcher, chats, journal, monkeypatch, tmp_path, first, read, then, lines, hears, watched):
+    monkeypatch.setattr(chat_door, "_labels", {f"{ME}:{UID}": LABEL, f"{ME}:{SEAT}": LABEL, f"{ME}:{OTHER}": LABEL})
+    chats.statuses = {f"{ME}:{name}": status(session_id="s-1") for name in (UID, SEAT, "shop")} if read else {}
+    lanes = SimpleNamespace(lanes=[], focused="main", wait=lambda *a: None)
+    engine = SimpleNamespace(ledger=watcher.ledger, fleet=watcher, lanes=lanes, watchers={}, teller=SimpleNamespace(told_since_answer=lambda name: False))
+    news = news_module.News(engine, tmp_path / "news.json")
+
+    async def scene():
+        await step(watcher, listing(first))
+        watcher.listen(ME)
+        say(watcher, f"SEEN (unnamed) {first['state']} id={first['key'].partition(':')[2]}")
+        journal.append("watch", chat=first["id"], on=True, by="voice")
+        seen = journal.last_seq
+        journal.subscribe(news.on)
+        for item in then:
+            if isinstance(item, str):
+                say(watcher, item)
+                await watcher.settle()
+            else:
+                try:
+                    await step(watcher, item)
+                except ChatError:
+                    pass
+        return [t for t in told(journal, seen) if "engine" not in t[1]]
+
+    assert asyncio.run(scene()) == lines
+    loud = [news_module.line(news.loud, news_module.GISTS)] if news.loud else []
+    assert [*news.silent.values(), *loud] == hears
+    assert [w["chat"] for w in watcher.ledger.state["watches"]] == [f"{ME}:{watched}"]
+
+
+@pytest.mark.parametrize("listed", ["unknown", "idle"])
+def test_an_end_line_of_a_named_chat_is_a_death_whatever_the_listing_then_says(watcher, chats, journal, listed):
+    chats.statuses = {f"{ME}:shop": status(session_id="s-1")}
+
+    async def scene():
+        await step(watcher, listing(named()))
+        watcher.listen(ME)
+        say(watcher, SHOP)
+        seen = journal.last_seq
+        chats.listings = [listing(named(listed))]
+        say(watcher, "EXIT shop")
+        await watcher.settle()
+        return [t for t in told(journal, seen) if "engine" not in t[1]]
+
+    assert asyncio.run(scene()) == [("shop", CHANGED, "dead"), ("shop", CHANGED, listed), ("died", "shop", "")]
+
+
+def test_an_answer_read_while_its_chat_was_named_is_told_under_the_name(watcher, chats, journal):
+    chats.statuses = {f"{ME}:{name}": status() for name in (UID, "shop")}
+    chats.answers = {f"{ME}:{name}": "done" for name in (UID, "shop")}
+
+    async def scene():
+        await step(watcher, listing(bare()))
+        watcher.listen(ME)
+        journal.append("watch", chat=f"{ME}:{UID}", on=True, by="voice")
+        say(watcher, f"IDLE (unnamed) id={UID}")  # its read is under way when the name comes
+        chats.listings = [listing(named("idle"))]
+        await watcher.refresh()
+        await watcher.settle()
+
+    asyncio.run(scene())
+    assert [(e["chat"], e["watched"]) for e in events(journal) if e["kind"] == "chat.answered"] == [(f"{ME}:shop", True)]
+
+
+@pytest.mark.parametrize(
+    ("line", "state"),
+    [("WORKING release id=nightly", "working"), ("EXIT release id=nightly", "dead")],
+)
+def test_a_name_ending_like_an_id_is_still_the_name(watcher, chats, journal, line, state):
+    async def scene():
+        await step(watcher, listing(chat(ME, "release id=nightly", "blocked")))
+        watcher.listen(ME)
+        say(watcher, line)
+        await watcher.settle()
+
+    asyncio.run(scene())
+    assert watcher.rows()[f"{ME}:release id=nightly"]["state"] == state

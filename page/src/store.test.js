@@ -3,6 +3,7 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { Store, blank, fold, context, frontierOf, gone, heeded, meter, seed, tightest, laneChain, byLane, plain } from './store.js';
+import { called } from './dom.js';
 import { memoriesOf } from './memories.js';
 
 const path = new URL('../fixtures/journal.jsonl', import.meta.url).pathname;
@@ -325,4 +326,16 @@ test('the memory gauge holds the lowest of the last three readings, so one spike
     return state.usage.window;
   };
   expect([24327, 90948, 28924, 30000, 31000, 32000].map(read)).toEqual([24327, 24327, 24327, 28924, 28924, 30000]);
+});
+
+test('a nameless chat is called by its label, gone too, and its row moves when it gets a name', () => {
+  const state = blank();
+  const id = 'attic:019f0000-0000-7000-8000-00000000000a';
+  fold(state, { seq: 1, t: 1, kind: 'fleet.change', chat: id, row: { id, machine: 'attic', name: 'unnamed chat in shop', nameless: true, state: 'idle' }, changed: ['new'] });
+  expect(called(id)).toBe('unnamed chat in shop');
+  expect(called('attic:019f0000-0000-7000-8000-00000000000f')).toBe('unnamed chat');
+  expect(called('attic:beta')).toBe('beta');
+  fold(state, { seq: 2, t: 2, kind: 'chat.renamed', chat: id, now: 'attic:shop' });
+  expect([...state.rows.keys()]).toEqual([]);
+  expect(called(id)).toBe('unnamed chat in shop');
 });

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from citadel import keyboard
+from citadel.chats import called as _name
 from citadel.told import quoted
 
 GATHER = 3.0  # seconds changes are gathered into one line
@@ -30,10 +31,6 @@ LIFT = 'his "tell me everything" is the news tool with level all'
 SAID = {"waits": "waits on him", "quiet": "went quiet mid-work", "error": "stopped on an error", "died": "died mid-work", "unread": "finished, its answer could not be read"}
 DONE = ("finished", "unread")
 ORDER = ("waits", *DONE, "died", "error", "quiet")  # as they are said
-
-
-def _name(chat: str) -> str:
-    return chat.partition(":")[2]
 
 
 def _gist(text: str) -> str:
@@ -102,7 +99,8 @@ class News:
                 if old in held:
                     held[now] = held.pop(old)
             self.silent.pop(old, None)
-            self.silent[now] = f"{_name(old)} is now called {_name(now)}"
+            if _name(old) != _name(now):  # a new id alone is nothing to tell
+                self.silent[now] = f"{_name(old)} is now called {_name(now)}"
             self._save()
         elif kind == "news.level":
             self._level_set(event["level"], event["chat"])
@@ -196,21 +194,23 @@ class News:
     def said(self, items: dict[str, dict[str, str]]) -> None:
         for held in (self.loud, self.away):
             for chat, item in items.items():
-                if held.get(chat) == item:  # one that changed meanwhile is news of its own
-                    del held[chat]
+                for now, kept in list(held.items()):  # one renamed since it was handed over is the same item
+                    if kept is item or (now == chat and kept == item):  # one that changed meanwhile is news of its own
+                        del held[now]
         self._save()
 
     def unsaid(self, items: dict[str, dict[str, str]], late: bool) -> None:
         for chat, item in items.items():
-            (self.away if late else self.loud).setdefault(chat, item)
+            (self.away if late else self.loud).setdefault(self.engine.fleet.current(chat), item)  # renamed since it was handed over
         self._save()
 
     async def own_chat(self) -> None:
         """What the chat he types in himself did is no news to him."""
         if not self.loud:
             return
-        name = await asyncio.to_thread(keyboard.chat_at)
-        for chat in [chat for chat in self.loud if name and chat == f"{self.engine.fleet.machine}:{name}"]:
+        words = await asyncio.to_thread(keyboard.chat_at)  # its name, and its conversation id for one without a name
+        mine = {f"{self.engine.fleet.machine}:{word}" for word in words or ()}
+        for chat in [chat for chat in self.loud if chat in mine]:
             item = self.loud.pop(chat)
             self._add(chat, item["how"], item["text"], aloud=False)
         self._save()

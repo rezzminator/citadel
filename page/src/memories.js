@@ -5,7 +5,7 @@
 // - memoriesOf(state, chat): those about one chat (machine:name).
 // - memoriesPanel(state, api): the list, newest first; a click opens the full text, Forget acts on its second click. `api` null: a recording.
 
-import { h, fill, parts, day } from './dom.js';
+import { h, fill, called, day } from './dom.js';
 
 const ARMED_MS = 4000; // an armed Forget rests again after this long
 
@@ -16,7 +16,7 @@ export function memoriesFold(map, ev) {
 
 export const memoriesSeed = (api) => new Map((api.kept ?? []).map((one) => [one.name, one]));
 
-export const memoriesOf = (state, chat) => [...state.memories.values()].filter((one) => one.about?.toLowerCase() === parts(chat)[1].toLowerCase());
+export const memoriesOf = (state, chat) => [...state.memories.values()].filter((one) => one.about?.toLowerCase() === called(chat).toLowerCase());
 
 const path = (name) => `/api/memory?name=${encodeURIComponent(name)}`;
 

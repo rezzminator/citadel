@@ -1,6 +1,6 @@
 """Which chat he is typing in himself: the focused Herdr pane, while its terminal is in front and a key was just pressed.
 
-- chat_at: that chat's name, or None when he types elsewhere or it cannot be told.
+- chat_at: that chat's name and conversation id, as far as the pane says them, or None when he types elsewhere or it cannot be told.
 
 shortcut: macOS with Herdr only; elsewhere every chat is announced. Upgrade when another host has a pane to ask.
 """
@@ -23,7 +23,7 @@ def _run(*command: str) -> str:
     return subprocess.run(command, capture_output=True, text=True, timeout=3, check=True).stdout
 
 
-def chat_at() -> str | None:
+def chat_at() -> tuple[str, ...] | None:
     if sys.platform != "darwin" or not shutil.which("herdr"):
         return None
     try:
@@ -35,7 +35,7 @@ def chat_at() -> str | None:
         return None
 
 
-def _chat_at() -> str | None:
+def _chat_at() -> tuple[str, ...] | None:
     idle = re.search(r'"HIDIdleTime" = (\d+)', _run("ioreg", "-c", "IOHIDSystem", "-r", "-d", "1"))
     if not idle:
         raise ValueError("ioreg names no HIDIdleTime")
@@ -54,7 +54,8 @@ def _chat_at() -> str | None:
         return None
     panes = json.loads(_run("herdr", "pane", "list"))["result"]["panes"]
     pane = next((pane for pane in panes if pane.get("focused")), {})
-    return pane.get("label") or pane.get("terminal_title_stripped")
+    said = (pane.get("label") or pane.get("terminal_title_stripped"), (pane.get("agent_session") or {}).get("value"))
+    return tuple(word for word in said if word) or None
 
 
 def _under(pid: str, ancestor: str, parents: dict[str, str]) -> bool:

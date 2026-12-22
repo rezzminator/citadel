@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from citadel import key
+from citadel import chats, key
 
 LINE_CAP, TEXT_CAP, INDEX_CAP = 120, 4000, 4000
 NAME_CAP = 60
@@ -142,6 +142,12 @@ class Memories:
         self.directory = Path(directory)
         self.looks: dict[str, Any] = {}  # lane -> the look over its words under way (citadel.remember.start)
         self._lock = threading.RLock()
+        journal.subscribe(self._on_event)
+
+    def _on_event(self, event: dict[str, Any]) -> None:
+        """A chat renamed, by the tool or outside it: its memories follow the words for it."""
+        if event["kind"] == "chat.renamed" and chats.called(event["chat"]) != chats.called(event["now"]):
+            self.renamed(chats.called(event["chat"]), chats.called(event["now"]))
 
     # -- the files -----------------------------------------------------------------------------------
 

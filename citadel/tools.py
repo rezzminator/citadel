@@ -116,10 +116,10 @@ def _safe(handler: Callable[..., Awaitable[Result]]) -> Callable[..., Awaitable[
         except chat_door.NoSuchChat as error:
             result = _failed(str(error))
         except chat_door.ChatError as error:
-            text = f"The chat layer failed: {error}"
+            text = f"The chat layer failed: {error}"  # its ids are already words
             result = _failed(text, plain=faults.log(handler.__name__, "The chat layer could not do that.", text))
         except Exception as error:  # a handler raises nothing: the voice hears what broke
-            text = f"{handler.__name__} failed: {type(error).__name__}: {error}"
+            text = chat_door.worded(f"{handler.__name__} failed: {type(error).__name__}: {error}")
             result = _failed(text, plain=faults.log(handler.__name__, f"Something went wrong inside the {handler.__name__} tool.", text))
         # The one cap of every answer, a failed one's too: a tool that did not cut its own text is cut here.
         return result if result.full is not None else _capped(result)
@@ -134,10 +134,6 @@ async def resolve(ctx: Ctx, spoken: str) -> str:
     except chat_door.NotListed:  # the rows may be older than the chat: one fresh listing, then the answer stands
         await ctx.fleet.refresh()
         return chat_door.resolve(spoken, ctx.fleet.rows(), ctx.point())
-
-
-def _name(chat: str) -> str:
-    return chat.partition(":")[2]
 
 
 @_safe
@@ -158,14 +154,14 @@ async def chat_read(ctx: Ctx, chat: str = "", what: str = "last", start: int = 0
         return _failed(f"what must be last, entries or outline, not {what!r}.", chat_id)
     entries = await _numbered(ctx, chat_id)
     if not entries:
-        return Result(f"{_name(chat_id)} has no messages yet.", chat=chat_id)
+        return Result(f"{chat_door.called(chat_id)} has no messages yet.", chat=chat_id)
     count = n if n > 0 else (HISTORY_ENTRIES if what == "entries" else OUTLINE_ENTRIES)
     first = start if start > 0 else max(1, len(entries) - count + 1)
     if first > len(entries):
-        return _failed(f"{_name(chat_id)} has {len(entries)} entries; there is no entry {first}.", chat_id)
+        return _failed(f"{chat_door.called(chat_id)} has {len(entries)} entries; there is no entry {first}.", chat_id)
     shown = entries[first - 1 : first - 1 + count]
     last = first + len(shown) - 1
-    head = f"{_name(chat_id)}: entries {first}–{last} of {len(entries)}, oldest first."
+    head = f"{chat_door.called(chat_id)}: entries {first}–{last} of {len(entries)}, oldest first."
     if what == "outline":
         lines = [_line(number, entry, OUTLINE_TEXT) for number, entry in shown]
     else:
@@ -234,8 +230,8 @@ async def chat_search(ctx: Ctx, words: str = "", chat: str = "") -> Result:
     entries = await _numbered(ctx, chat_id)
     hits = _hits(entries, terms)
     if not hits:
-        return Result(f"No entry of {_name(chat_id)}'s {len(entries)} holds “{words}”.", chat=chat_id)
-    head = f"{len(hits)} of {_name(chat_id)}'s {len(entries)} entries hold “{words}”" + (
+        return Result(f"No entry of {chat_door.called(chat_id)}'s {len(entries)} holds “{words}”.", chat=chat_id)
+    head = f"{len(hits)} of {chat_door.called(chat_id)}'s {len(entries)} entries hold “{words}”" + (
         f"; the newest {SEARCH_HITS} first:" if len(hits) > SEARCH_HITS else ", newest first:"
     )
     return cut("\n".join([head, quoted("\n".join(_snippet(number, entry, terms) for number, entry in hits[:SEARCH_HITS]))]), chat_id)
@@ -261,10 +257,10 @@ async def _search_every_chat(ctx: Ctx, terms: list[str], words: str) -> Result:
     unread = [c for c, h, _ in found if h is None]
     lines = [f"{len(holding)} of {len(rows)} chats hold “{words}”" + (":" if holding else ".")]
     for chat_id, hits in holding:
-        lines.append(f"{chat_id} · {len(hits)} {'entry' if len(hits) == 1 else 'entries'}")
+        lines.append(f"{chat_door.listed_as(chat_id)} · {len(hits)} {'entry' if len(hits) == 1 else 'entries'}")
         lines += [f"  {quoted(_snippet(number, entry, terms))}" for number, entry in hits[:SEARCH_CHATS_HITS]]
     if unread:
-        lines.append(f"Could not read: {', '.join(unread)}.")
+        lines.append(f"Could not read: {', '.join(map(chat_door.listed_as, unread))}.")
     return cut("\n".join(lines))
 
 
@@ -276,18 +272,18 @@ async def chat_send(ctx: Ctx, chat: str = "", prompt: str = "", tell_me: bool = 
     way = await ctx.chats.way_back(chat_id.partition(":")[0])
     tell_me = tell_me or way.none  # its signature promises that Citadel reads the final message
     try:
-        await ctx.chats.send(chat_id, signed(prompt, _name(chat_id), way), way)
+        await ctx.chats.send(chat_id, signed(prompt, chat_door.called(chat_id), way), way)
     except chat_door.Unconfirmed as error:
         if tell_me:
             ctx.journal.append("watch", chat=chat_id, on=True, by="voice")
-        plain = f"Sent to {_name(chat_id)}, but its arrival is unconfirmed: read the chat before sending again."
+        plain = f"Sent to {chat_door.called(chat_id)}, but its arrival is unconfirmed: read the chat before sending again."
         return _failed(f"{plain} ({error})", chat_id, faults.log("chat_send", plain, str(error)))
     except chat_door.ChatError as error:
-        plain = faults.log("chat_send", f"NOT delivered to {_name(chat_id)}.", str(error))
-        return _failed(f"NOT delivered to {_name(chat_id)}: {error}", chat_id, plain)
+        plain = faults.log("chat_send", f"NOT delivered to {chat_door.called(chat_id)}.", str(error))
+        return _failed(f"NOT delivered to {chat_door.called(chat_id)}: {error}", chat_id, plain)
     if tell_me:
         ctx.journal.append("watch", chat=chat_id, on=True, by="voice")
-    return Result(f"Sent to {_name(chat_id)}: delivered; nothing shows yet that the chat acted on it.", chat=chat_id)
+    return Result(f"Sent to {chat_door.called(chat_id)}: delivered; nothing shows yet that the chat acted on it.", chat=chat_id)
 
 
 async def _folder(ctx: Ctx, folder: str) -> str | Result:
@@ -352,7 +348,7 @@ async def chat_rename(ctx: Ctx, chat: str = "", name: str = "") -> Result:
     if not name:
         return _failed("The chat needs its new name: nothing renamed.")
     chat_id = await resolve(ctx, chat)
-    machine, old = chat_id.partition(":")[0], _name(chat_id)
+    machine, old = chat_id.partition(":")[0], chat_door.called(chat_id)
     if name == old:
         return Result(f"It is already called {name}.", chat=chat_id)
     await ctx.fleet.refresh()
@@ -361,8 +357,6 @@ async def chat_rename(ctx: Ctx, chat: str = "", name: str = "") -> Result:
     await ctx.chats.rename(chat_id, name)
     now = f"{machine}:{name}"
     ctx.journal.append("chat.renamed", chat=chat_id, now=now)  # its storyline and a watch follow the chat
-    if ctx.memories:
-        ctx.memories.renamed(old, name)
     await ctx.fleet.refresh()
     return Result(f"Renamed {old} to {name}.", chat=now)
 
@@ -386,7 +380,7 @@ async def chat_status(ctx: Ctx, chat: str = "") -> Result:
         how_long = state if state == "working" else f"{state}, since when unknown"
     prompt = (row.get("last_prompt") or "")[:120]
     return Result(
-        f"{_name(chat_id)} is {how_long}. Model: {status.get('model') or 'unknown'}. "
+        f"{chat_door.called(chat_id)} is {how_long}. Model: {status.get('model') or 'unknown'}. "
         f"Folder: {status.get('cwd') or row.get('dir')}. Last prompt: \"{prompt}\"",
         chat=chat_id,
     )
@@ -461,14 +455,14 @@ async def news(ctx: Ctx, level: str, chat: str = "") -> Result:
     if level not in NEWS_LEVELS:
         return _failed(f"level is one of {', '.join(NEWS_LEVELS)}: nothing changed.", chat_id)
     ctx.journal.append("news.level", chat=chat_id, level=level)
-    return Result(f"{_name(chat_id) if chat_id else 'Every chat'}: {NEWS_LEVELS[level]}, until he changes it{'' if level == 'all' else '; ' + LIFT}.", chat=chat_id)
+    return Result(f"{chat_door.called(chat_id) if chat_id else 'Every chat'}: {NEWS_LEVELS[level]}, until he changes it{'' if level == 'all' else '; ' + LIFT}.", chat=chat_id)
 
 
 @_safe
 async def watch(ctx: Ctx, chat: str = "", on: bool = True) -> Result:
     chat_id = await resolve(ctx, chat)
     ctx.journal.append("watch", chat=chat_id, on=on, by="voice")
-    text = f"I will tell you when {_name(chat_id)} answers." if on else f"No longer waiting on {_name(chat_id)}."
+    text = f"I will tell you when {chat_door.called(chat_id)} answers." if on else f"No longer waiting on {chat_door.called(chat_id)}."
     return Result(text, chat=chat_id)
 
 

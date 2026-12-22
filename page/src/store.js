@@ -8,7 +8,7 @@
 // - laneChain(calls, lane, current), byLane(calls, lanes): which calls make a lane's conversation, and Past calls by lane.
 
 import { memoriesFold, memoriesOf, memoriesSeed } from './memories.js';
-import { parts } from './dom.js';
+import { parts, learn } from './dom.js';
 
 const GONE = new Set(['dead', 'lost', 'killed', 'exited', 'stopped', 'ended']);
 export const gone = (state) => GONE.has(state);
@@ -253,6 +253,7 @@ export function fold(state, ev) {
       }
       for (const kept of [state.watches, state.touched]) if (kept.delete(ev.chat)) kept.add(ev.now);
       for (const one of memoriesOf(state, ev.chat)) one.about = parts(ev.now)[1];
+      if (state.rows.get(ev.chat)?.nameless) state.rows.delete(ev.chat); // its row comes again under the new id
       break;
     }
     case 'watch':
@@ -260,9 +261,11 @@ export function fold(state, ev) {
       else state.watches.delete(ev.chat);
       break;
     case 'fleet.snapshot':
+      ev.chats.forEach(learn);
       state.rows = new Map(ev.chats.map((row) => [row.id, row]));
       break;
     case 'fleet.change':
+      learn(ev.row);
       if (ev.row) state.rows.set(ev.chat, ev.row);
       else state.rows.delete(ev.chat);
       break;
@@ -302,6 +305,7 @@ export function plain(text) {
 export function seed(state, api) {
   if (!api) return state;
   if (api.engine) state.engine = api.engine;
+  api.fleet?.rows?.forEach(learn);
   if (api.fleet) state.rows = new Map((api.fleet.rows ?? []).map((row) => [row.id, row]));
   const led = api.ledger;
   if (led) {

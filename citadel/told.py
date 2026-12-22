@@ -25,6 +25,8 @@ from typing import Any
 
 from loguru import logger
 
+from citadel.chats import called, unided
+
 TEXT_MAX = 1500  # characters: more is no spoken message
 SENDER_MAX = 60
 TICK = 0.5  # seconds between looks for something new and an idle moment
@@ -70,7 +72,7 @@ class Told:
             raise Refused("there is nothing to say: the text is empty")
         if len(text) > TEXT_MAX:
             raise Refused(f"too long to be said aloud ({len(text)} characters, at most {TEXT_MAX}): send one or two spoken sentences")
-        sender = re.sub(r"[<>\s]+", " ", sender).strip()[:SENDER_MAX] or "a chat"
+        sender = re.sub(r"[<>\s]+", " ", unided(sender)).strip()[:SENDER_MAX] or "a chat"
         for one in self.all():
             if (one["sender"], one["text"]) == (sender, text) and one["state"] != "spoken":
                 return one["id"]
@@ -295,7 +297,7 @@ class Teller:
         said = news.line(items, lines, late)
         if self._tries.get((said, call.id), 0) >= TRIES:
             return None
-        names = [chat.partition(":")[2] for chat in items] + [line.partition(" answered: ")[0] for line in lines if " answered: " in line]
+        names = [called(chat) for chat in items] + [line.partition(" answered: ")[0] for line in lines if " answered: " in line]
         return {"id": None, "text": (AWAY if late else SAY) + said, "said": said, "lane": call.lane, "lines": lines, "items": items, "late": late, "names": names}
 
     def _on(self, event: dict[str, Any]) -> None:

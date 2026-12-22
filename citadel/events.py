@@ -123,6 +123,9 @@ ROW: dict[str, tuple[type, ...]] = {
     "since": _NN,
     "work": _IN,
 }
+# a row pfm gave an id has `key` (the machine and that id, kept through a new name) and `session` (its terminal's, kept
+# through a new id); one without a name is `nameless`
+ROW_OPTIONAL: dict[str, tuple[type, ...]] = {"key": _S, "session": _S, "nameless": _B}
 
 _ROW = {
     "id": "machine-two:alpha",
@@ -288,7 +291,7 @@ def _check(what: str, spec: dict[str, tuple[type, ...]], fields: dict[str, Any])
 
 def check_row(row: dict[str, Any]) -> None:
     """Raises ContractError unless `row` is a fleet row."""
-    _check("fleet row", ROW, row)
+    _check("fleet row", {**ROW, **{name: types for name, types in ROW_OPTIONAL.items() if name in row}}, row)
 
 
 def make(kind: str, **fields: Any) -> dict[str, Any]:

@@ -1,7 +1,7 @@
 // The chronicle: the call as words. What he said, what the voice said, every deed with the whole
 // text it carried, every answer that came in. One element per line of the store, kept in step.
 
-import { h, clock, span, count, parts } from './dom.js';
+import { h, clock, span, count, parts, called } from './dom.js';
 import { plain } from './store.js';
 
 const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', chat_rename: '✐', memory_write: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅', mute: '⊘', chat_new: '✚', frontier: '✎', news: '◉', limit: '◔' };
@@ -201,7 +201,7 @@ export class Chronicle {
   }
 
   name(chat) {
-    return chat ? h('b', { class: 'chat', onclick: (e) => (e.stopPropagation(), this.onChat(chat)) }, parts(chat)[1]) : null;
+    return chat ? h('b', { class: 'chat', onclick: (e) => (e.stopPropagation(), this.onChat(chat)) }, called(chat)) : null;
   }
 
   make(it) {
@@ -279,7 +279,7 @@ export class Chronicle {
   }
 
   deed(el, it) {
-    const [machine, name] = it.chat ? parts(it.chat) : ['', null];
+    const [machine, name] = it.chat ? [parts(it.chat)[0], called(it.chat)] : ['', null];
     const [running, finished] = phrase(it, name);
     el.className = `line deed ${it.running ? 'run' : it.ok ? 'ok' : 'bad'}${el.classList.contains('open') ? ' open' : ''}${el.classList.contains('fresh') ? ' fresh' : ''}`;
     const what = el.querySelector('.what');

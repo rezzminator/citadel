@@ -11,10 +11,11 @@ PANES = [{"focused": False, "label": "beta"}, {"focused": True, "label": "alpha"
 @pytest.mark.parametrize(
     ("idle", "front", "panes", "chat"),
     [
-        (29_999_999_999, 50, PANES, "alpha"),
+        (29_999_999_999, 50, PANES, ("alpha",)),
         (30_000_000_000, 50, PANES, None),  # his hands are off
         (1, 80, PANES, None),  # another app is in front
-        (1, 50, [{"focused": True, "terminal_title_stripped": "title"}], "title"),
+        (1, 50, [{"focused": True, "terminal_title_stripped": "title"}], ("title",)),
+        (1, 50, [{"focused": True, "terminal_title_stripped": "title", "agent_session": {"value": "019f-a"}}], ("title", "019f-a")),
         (1, 50, "torn", None),
     ],
 )

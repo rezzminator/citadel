@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from citadel import chats
 from citadel import ledger as ledger_door
 from citadel.journal import Journal
 from citadel.ledger import Ledger, ago
@@ -347,6 +348,23 @@ def test_a_cut_of_the_closing_turns_keeps_the_newest(journal, ledger):
     assert whole.endswith("The last call's closing turns, verbatim:\nHe: Which chats run on every machine right now?\nYou: Alpha runs."), whole
     cut = ledger.wake([], len(whole) - 1, now=T0 + 400)
     assert cut.endswith("The last call's closing turns, verbatim:\nYou: Alpha runs.\n(1 more: use recall)"), cut
+
+
+def test_no_line_of_the_wake_or_the_links_names_a_chat_by_pfms_id(journal, ledger, monkeypatch):
+    monkeypatch.setattr(chats, "_labels", {})
+    uid, gone = "019f0000-0000-7000-8000-00000000000a", "019f0000-0000-7000-8000-00000000000b"
+    journal.append("chat.answered", chat=f"mac:{uid}", head="done", chars=4, seconds=1.0, watched=False)
+    journal.append("watch", chat=f"mac:{uid}", on=True, by="voice")
+    links = fleet_links(("mac:seat:cc-1", "mac:talker", "call", 1, T0, "hi"))
+    links["gone"] = [{"from": None, "to": "mac:talker", "from_name": gone, "to_name": "", "kind": "call", "count": 1, "last": T0 - 1, "text": "yo"}]
+    journal.append("fleet.links", **links)
+    text = ledger.wake([{"id": "mac:talker", "machine": "mac", "name": "talker", "project": "x", "state": "idle", "since": T0}], 10_000, now=T0, history=False)
+    assert [line for line in text.splitlines() if "answer" in line.lower() or " sent " in line] == [
+        "  unnamed chat sent talker 1 message, last 06:53: <<<hi>>>",
+        "  unnamed chat (no longer listed) sent talker 1 message, last 06:53: <<<yo>>>",
+        "Waiting on an answer he asked to hear: unnamed chat (since 06:53)",
+        "Answered while no call was open: unnamed chat (1 answer)",
+    ], text
 
 
 def test_the_frontier_sits_after_the_standing_orders_and_turns_replace_the_closing_ones(journal, ledger):

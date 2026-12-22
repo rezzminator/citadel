@@ -176,6 +176,11 @@ def talk(journal, call, lane="main"):
     journal.append("chat.told", sender="the Professor", text="Citadel restarts in 15 seconds.")
 
 
+def test_the_transcript_names_a_chat_without_a_name_by_its_label(journal):
+    journal.append("chat.answered", chat="mac:019f0000-0000-7000-8000-00000000000a", head="done", chars=4, seconds=1.0, watched=True)
+    assert compaction.transcript(journal, "main", 0) == ["Chat: unnamed chat on mac answered: done"]
+
+
 def test_the_transcript_is_the_lanes_heard_said_and_tool_lines(journal):
     talk(journal, "c-1")
     assert compaction.transcript(journal, "main", 0) == [

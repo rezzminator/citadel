@@ -188,7 +188,7 @@ def test_a_name_on_two_machines_silences_neither_chats_finish(scene):
     assert "News: alpha finished: <<<The alpha work is done.>>>" in scene.call.told, scene.call.told
 
 
-@pytest.mark.parametrize(("where", "aloud", "silent"), [("alpha", [], ["alpha finished: The alpha work is done."]), ("beta", ["alpha finished: The alpha work is done."], [])])
+@pytest.mark.parametrize(("where", "aloud", "silent"), [(("alpha",), [], ["alpha finished: The alpha work is done."]), (("title", "alpha"), [], ["alpha finished: The alpha work is done."]), (("beta",), ["alpha finished: The alpha work is done."], [])])
 def test_the_chat_he_types_in_is_not_announced(scene, monkeypatch, where, aloud, silent):
     monkeypatch.setattr(news.keyboard, "chat_at", lambda: where)
 
@@ -274,6 +274,15 @@ def test_many_finished_chats_are_names_alone(finished, text):
     if finished > 2:
         items["m:z"] = {"how": "waits", "text": ""}
     assert news.line(items, 2) == text
+
+
+def test_news_he_did_not_hear_follows_the_chats_new_name(scene):
+    items = {"machine-one:old": {"how": "waits", "text": "Ship it?"}}
+    scene.news.loud.update(items)
+    scene.news.said(items)  # begun aloud
+    scene.journal.append("chat.renamed", chat="machine-one:old", now="machine-one:omega")
+    scene.news.unsaid(items, False)
+    assert scene.news.loud == {"machine-one:omega": {"how": "waits", "text": "Ship it?"}}
 
 
 def test_a_torn_file_is_refused(tmp_path):

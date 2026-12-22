@@ -50,6 +50,19 @@ export const timer = (seconds) => `${two(Math.floor(seconds / 60))}:${two(Math.f
 export const count = (n) => Number(n).toLocaleString('en');
 
 // A chat id as its two parts: 'machine-two:alpha' -> ['machine-two', 'alpha']; a colon in the name stays.
+const labels = new Map(); // chat id -> the engine's label of a chat without a name, kept after it is gone
+const HANDLE = /^(seat:.+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export function learn(row) {
+  if (row?.nameless) labels.set(row.id, row.name);
+}
+
+// The words for a chat: its name, of one without a name its label, never pfm's id.
+export function called(id) {
+  const name = parts(id)[1];
+  return labels.get(id) ?? (HANDLE.test(name) ? 'unnamed chat' : name);
+}
+
 export function parts(id) {
   const at = id.indexOf(':');
   return at < 0 ? ['', id] : [id.slice(0, at), id.slice(at + 1)];

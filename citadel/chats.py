@@ -1,6 +1,8 @@
 """The chat door: the only code that runs the chat layer (`pfm chat`, binary named by CITADEL_PFM).
 
 - list, status, last, history, send, new: one pfm command each; a failure raises ChatError with the layer's words.
+- label: what a chat without a name is called; called, listed_as: the words for a chat id, never a pfm id; worded: a
+  text of pfm's with each of its ids replaced by those words.
 - resolve: a spoken chat name and the fleet's rows -> one chat id, or NoSuchChat naming the closest.
 - way_back: how a chat of a machine reaches this one's `citadel` command.
 - project, project_root: the project a chat's folder belongs to, and that project's folder.
@@ -10,8 +12,9 @@
 - asks: whether a chat at rest finished, waits on him, or was stopped, from its status.
 - dialog: the question on a chat's screen, which its transcript holds only once it is answered.
 
-A chat id is `machine:name`; the layer addresses a chat here by its bare name and one elsewhere as
-`machine:name`.
+A chat id is `machine:name`, of a chat without a name `machine:{pfm's id}`; the layer addresses a chat here by the
+part after the machine and one elsewhere by the whole. A row pfm gives an id carries it as `key`, which a new name keeps,
+and as `session` the terminal session it runs in, which a new id keeps.
 """
 
 from __future__ import annotations
@@ -51,7 +54,8 @@ _UNKNOWN = ("unconfirmed", "could not confirm", "do not retry blindly", "submit 
 # pfm left alone outlives its reader.
 _TETHER = '"$@" </dev/null & exec >&-; cat >/dev/null; kill -9 0'
 _WATCH_STATES = {"WORKING": "working", "IDLE": "idle", "BLOCKED": "blocked", "QUIET": "quiet", "EXIT": "dead", "DEAD": "dead"}
-_WATCH_FIELD = re.compile(r' (idle_seconds|turn_started_at|quiet_seconds|error|lost_note|state_source)=("(?:[^"\\]|\\.)*"|\S+)$')
+_WATCH_FIELD = re.compile(r' (idle_seconds|turn_started_at|quiet_seconds|error|lost_note|state_source|last|answer|answer_error)=("(?:[^"\\]|\\.)*"|\S+)$')
+_WATCH_ID = re.compile(r' id=([^\s"]+)$')  # ends the line of a chat without a name, never a quoted text
 _CHOICE = re.compile(r"^\s*❯\s*\d+\.\s")
 _CHOICE_FOOT = re.compile(r"(enter to select|esc to cancel)", re.IGNORECASE)
 _RULE = re.compile(r"^\s*[─━╌]{10,}")
@@ -61,6 +65,76 @@ HOME_PROJECT = "home"
 _UNNAMED = "(unnamed"  # how the id of a chat without a name begins: pfm gives no handle to reach it by
 _NO_CHAT = "(no prompt)"  # pfm's name for an entry with no transcript
 _FIRST_WORDS = 8
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_HANDLE = re.compile(rf"seat:.+|{_UUID}", re.IGNORECASE)  # pfm's durable handles, never spoken
+_ID_IN_WORDS = re.compile(rf"(?<![\w-])(?:[\w.-]+:)??(?:seat:[\w-]+(?:\.[\w-]+)*|{_UUID})(?![\w-])", re.IGNORECASE)
+_NOT_LIVE = ("dead", "lost", "resumable")
+_labels: dict[str, str] = {}  # chat id -> label, of every chat listed without a name: a gone one is still spoken of
+_numbers: dict[str, dict[str, tuple[str | None, int]]] = {}  # pfm binary -> chat id -> (project, its number)
+
+
+def label(of: str | None, number: int) -> str:
+    """What a chat without a name is called."""
+    return "unnamed chat" + (f" {number}" if number > 1 else "") + (f" in {of}" if of else "")
+
+
+def called(chat_id: str) -> str:
+    """The words for a chat: its name, of one without a name its label."""
+    if chat_id in _labels:
+        return _labels[chat_id]
+    if _HANDLE.fullmatch(chat_id):  # pfm's bare word for a chat
+        return next((words for held, words in _labels.items() if held.partition(":")[2] == chat_id), label(None, 1))
+    head, colon, tail = chat_id.partition(":")
+    name = tail if colon else head
+    return label(None, 1) if _HANDLE.fullmatch(name) else name
+
+
+def listed_as(chat_id: str) -> str:
+    """A chat among several: its id, of one without a name its label and machine."""
+    said = called(chat_id)
+    head, colon, tail = chat_id.partition(":")
+    return chat_id if said == (tail if colon else head) else f"{said} on {chat_id.partition(':')[0]}"
+
+
+def unided(text: str) -> str:
+    """Words that name a chat, every id in them said as `called` says it."""
+    return _ID_IN_WORDS.sub(lambda found: called(found[0]), text)
+
+
+def worded(text: str) -> str:
+    """pfm's error words: only the id of a listed nameless chat takes its label; one inside a path stays."""
+    ids: dict[str, str] = {}
+    for chat_id in _numbers.get(_pfm(), {}):
+        for form in (chat_id, chat_id.partition(":")[2]):
+            ids.setdefault(form.lower(), _labels[chat_id])  # one id on two machines: the first
+    if not ids:
+        return text
+    forms = "|".join(map(re.escape, sorted(ids, key=len, reverse=True)))
+    return re.sub(rf"(?<![\w/\\-])(?:{forms})(?![\w/-]|\.\w)", lambda found: ids[found[0].lower()], text, flags=re.IGNORECASE)
+
+
+def _reworded(text: str) -> str:
+    """`worded`, with pfm's own words kept in the log where they differ."""
+    said = worded(text)
+    if said != text:
+        logger.warning(f"pfm's own words: {text}")
+    return said
+
+
+def _number(rows: _list[dict[str, Any]], down: set[str]) -> None:
+    """Labels the rows without a name that pfm gave an id: a chat keeps its number while it is listed."""
+    held = _numbers.setdefault(_pfm(), {})
+    listed = {row["id"] for row in rows if row.get("nameless")}
+    for chat_id in [chat_id for chat_id in held if chat_id not in listed and chat_id.partition(":")[0] not in down]:
+        del held[chat_id]
+    worded = {row["name"].partition(":")[0] for row in rows if unnamed(row["id"])}  # labels of rows pfm gave no id
+    for row in rows:
+        if not row.get("nameless"):
+            continue
+        if row["id"] not in held or held[row["id"]][0] != row["project"]:
+            taken = {number for of, number in held.values() if of == row["project"]}
+            held[row["id"]] = (row["project"], next(n for n in range(1, len(held) + len(worded) + 2) if n not in taken and label(row["project"], n) not in worded))
+        row["name"] = _labels[row["id"]] = label(*held[row["id"]])
 
 
 def unnamed(chat_id: str) -> bool:
@@ -144,7 +218,7 @@ async def _command(command: _list[str], said: str, timeout: float, env: dict[str
         raise ChatError(f"{said} timed out after {timeout:g} s") from None
     text, errors = out.decode(errors="replace"), err.decode(errors="replace")
     if proc.returncode:
-        raise ChatError((errors or text).strip() or f"{said} failed with exit {proc.returncode}")
+        raise ChatError(_reworded((errors or text).strip()) or f"{said} failed with exit {proc.returncode}")
     return text
 
 
@@ -153,7 +227,7 @@ async def _json(*args: str, timeout: float = TIMEOUT) -> Any:
     try:
         return json.loads(out)
     except ValueError as error:
-        raise ChatError(f"pfm chat {args[0]} did not answer in JSON: {out[:200].strip()!r}") from error
+        raise ChatError(f"pfm chat {args[0]} did not answer in JSON: {_reworded(out)[:200].strip()!r}") from error
 
 
 def _failure(entry: Any) -> dict[str, str]:
@@ -162,11 +236,11 @@ def _failure(entry: Any) -> dict[str, str]:
     if isinstance(entry, dict) and isinstance(entry.get("machine"), str):
         for key in _ERROR_KEYS:
             if isinstance(entry.get(key), str):
-                return {"machine": entry["machine"], "error": entry[key]}
+                return {"machine": entry["machine"], "error": _reworded(entry[key])}
     if isinstance(entry, str) and ": " in entry:
         machine, why = entry.split(": ", 1)
-        return {"machine": machine, "error": why}
-    return {"machine": "?", "error": json.dumps(entry, ensure_ascii=False)}
+        return {"machine": machine, "error": _reworded(why)}
+    return {"machine": "?", "error": _reworded(json.dumps(entry, ensure_ascii=False))}
 
 
 async def list() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:  # noqa: A001 - the spec's name
@@ -184,14 +258,19 @@ async def list() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:  # noqa: 
         prompt, name = chat.get("lastPrompt"), chat["name"]
         of = project(chat.get("dir"))
         ident = name
-        if not name:
+        handle = chat["id"] if isinstance(chat.get("id"), str) and chat["id"] else None
+        if not name and handle:
+            if chat["state"] in _NOT_LIVE or (chat["state"] == "unknown" and not chat.get("session")):  # no pane, no chat
+                continue
+            ident = handle
+        elif not name:
             if chat["state"] in ("dead", "lost") or not of:  # nothing live to speak of
                 continue
             n = nameless[(chat["machine"], of)] = nameless.get((chat["machine"], of), 0) + 1
             number = f" {n}" if n > 1 else ""
             ident = f"{_UNNAMED} {of}{number})"  # stays while its words change
             words = " ".join(prompt.split()[:_FIRST_WORDS]) if isinstance(prompt, str) else ""
-            name = f"unnamed chat{number} in {of}" + (f": {words}" if words else "")
+            name = label(of, n) + (f": {words}" if words else "")
         rows.append(
             {
                 "id": f"{chat['machine']}:{ident}",
@@ -201,9 +280,14 @@ async def list() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:  # noqa: 
                 "dir": chat.get("dir"),
                 "project": of,
                 "last_prompt": prompt[:ROW_PROMPT] if isinstance(prompt, str) else None,
+                **({"key": f"{chat['machine']}:{handle}"} if handle else {}),
+                **({"session": chat["session"]} if handle and isinstance(chat.get("session"), str) and chat["session"] else {}),
+                **({"nameless": True} if handle and not chat["name"] else {}),
             }
         )
-    return rows, [_failure(entry) for entry in data.get("failures") or []]
+    failures = [_failure(entry) for entry in data.get("failures") or []]
+    _number(rows, {failure["machine"] for failure in failures})
+    return rows, failures
 
 
 async def here() -> str:
@@ -329,6 +413,8 @@ def parse_watch(line: str) -> tuple[str, str, str | None, dict[str, str]]:
     and its name runs on into the cause."""
     word, _, rest = line.strip().partition(" ")
     fields = {}
+    if found := _WATCH_ID.search(rest):  # only as the line's last field: a stand-in name may hold the same words
+        fields["id"], rest = found[1], rest[: found.start()]
     while found := _WATCH_FIELD.search(" " + rest):
         fields[found[1]] = found[2].strip('"')
         rest = rest[: found.start() - 1] if found.start() else ""
@@ -410,6 +496,10 @@ def resolve(spoken: str, rows: Any, pointed: str | None) -> str:
     head, colon, tail = spoken.partition(":")
     on = _said(head) if colon and _said(head) in machines else ""  # a colon inside a chat's own name stays
     rest = tail if on else spoken
+    before, _, after = rest.rpartition(" on ")  # as `listed_as` says it: "{label} on {machine}"
+    labelled = any(row.get("nameless") and _said(row["name"]) == _said(before) for row in rows)  # only a label is said with its machine
+    if not on and labelled and _said(after) in machines and not any(_said(row["name"]) == _said(rest) for row in rows):
+        on, rest = _said(after), before
     # A chat listed without a name cannot be spoken: its empty name would begin every name.
     pool = [row for row in rows if _said(row["name"]) and (not on or _said(row["machine"]) == on)]
     low = _said(rest)
@@ -429,11 +519,11 @@ def resolve(spoken: str, rows: Any, pointed: str | None) -> str:
     if pointed in ids:
         return pointed
     if ids:
-        raise NoSuchChat(f"More than one chat fits “{spoken}”: {', '.join(ids)}. Name the machine or point at one.")
+        raise NoSuchChat(f"More than one chat fits “{spoken}”: {', '.join(map(listed_as, ids))}. Name the machine or point at one.")
     by_name: dict[str, _list[str]] = {}
     for row in pool:
         by_name.setdefault(_said(row["name"]), []).append(row["id"])
     near = [i for name in difflib.get_close_matches(low, sorted(by_name), n=3, cutoff=0.0) for i in sorted(by_name[name])][:3]
-    tail_text = f" Closest: {', '.join(near)}." if near else ""
+    tail_text = f" Closest: {', '.join(map(listed_as, near))}." if near else ""
     raise NotListed(f"No chat is called “{spoken}”.{tail_text}")
 
