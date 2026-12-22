@@ -151,6 +151,24 @@ class Lanes:
                 return
             self._save()
 
+    def waiting(self, lane: str) -> list[str]:
+        """The lane's waiting news, left there; none for a lane that is closed."""
+        with self._lock:
+            return next((list(one["waiting"]) for one in self.lanes if one["id"] == lane), [])
+
+    def said(self, lane: str, texts: list[str]) -> None:
+        """Takes these texts off the lane's waiting news: the voice says them."""
+        with self._lock:
+            try:
+                one = self.get(lane)
+            except KeyError:
+                return
+            for text in texts:
+                if text in one["waiting"]:
+                    one["waiting"].remove(text)
+            if texts:
+                self._save()
+
     def take(self, lane: str) -> list[str]:
         """The lane's waiting news, emptied."""
         with self._lock:

@@ -308,3 +308,40 @@ def test_work_finds_the_transcript_of_a_session_and_its_size(tmp_path, monkeypat
     assert chats.work({"session_id": "s-3"}) is None
     assert chats.work({"session_id": "../s-2"}) is None
     assert chats.work({"session_id": None}) is None
+
+
+RULE = "─" * 40
+ASKED = [  # (the chat's screen, the question open on it)
+    (f"❯ Ask me\n  Thought for 4s\n{RULE}\n  Ask · Banner color\n\n  Red or blue for the banner?\n  Pick one.\n\n  ❯ 1. Red\n    2. Blue\n  ↑/↓ to navigate · enter to select · esc to cancel\n{RULE}\n", "Red or blue for the banner? Pick one."),
+    (f"{RULE}\n  Proceed?\n  ❯ 1. Yes\n    2. No\n  Esc to cancel\n", "Proceed?"),
+    (f"❯ 1. fix the parser\n  Done.\n{RULE}\n❯\n{RULE}\n  bypass permissions on\n", None),  # his own numbered prompt
+    (f"{RULE}\n❯\n{RULE}\n", None),
+]
+
+
+@pytest.mark.parametrize(("screen", "question"), ASKED)
+def test_an_open_dialog_is_read_from_the_screen(pfm, screen, question):
+    pfm(capture={"out": screen})
+    assert run(chats.dialog("machine-one:alpha")) == question
+
+
+WATCH_LINES = [
+    ("SEEN alpha: a b working", ("SEEN", "alpha: a b", "working", {})),
+    ("SEEN alpha idle idle_seconds=4 error=api_error", ("SEEN", "alpha", "error", {"idle_seconds": "4", "error": "api_error"})),
+    ('IDLE alpha one idle_seconds=2 lost_note="its pane = gone"', ("IDLE", "alpha one", "idle", {"idle_seconds": "2", "lost_note": "its pane = gone"})),
+    ("QUIET alpha quiet_seconds=901", ("QUIET", "alpha", "quiet", {"quiet_seconds": "901"})),
+    ("EXIT alpha", ("EXIT", "alpha", "dead", {})),
+    ("ERROR alpha its pane cannot be read", ("ERROR", "alpha its pane cannot be read", None, {})),
+]
+
+
+@pytest.mark.parametrize(("line", "read"), WATCH_LINES)
+def test_a_watcher_line_is_read_whole(line, read):
+    assert chats.parse_watch(line) == read
+
+
+@pytest.mark.parametrize("line", ["MOVED alpha", "SEEN alpha", "WORKING", ""])
+def test_a_watcher_line_nobody_knows_is_an_error(line):
+    with pytest.raises(chats.ChatError) as unknown:
+        chats.parse_watch(line)
+    assert str(unknown.value) == f"pfm chat watch printed an unknown line: {line!r}"

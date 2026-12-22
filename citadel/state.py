@@ -4,7 +4,7 @@ Only the standard library at import: `citadel tell` runs beside each chat and is
 whatever else in the package is broken.
 
 - state_dir, log_file, engine_file, pfm_db: the paths; settings_load: the adapter, model and voice in force.
-- map_always: whether CITADEL_MAP asks for the fleet map each time.
+- map_always: whether CITADEL_MAP asks for the fleet map each time; quiet_seconds: how long without a word makes a chat quiet.
 - carry_on_mark, carry_on_take: how the next engine goes on where this one ended.
 - write_private: a file replaced whole, mode 0600.
 """
@@ -45,6 +45,11 @@ def pfm_db() -> Path:
 def map_always() -> bool:
     """CITADEL_MAP=always: the open session is given the fleet map each time, changed or not."""
     return os.environ.get("CITADEL_MAP", "").strip() == "always"
+
+
+def quiet_seconds() -> int:
+    """CITADEL_QUIET_SECONDS: a chat working this long without a word has gone quiet."""
+    return int(os.environ.get("CITADEL_QUIET_SECONDS", "").strip() or 900)
 
 
 def carry_on_mark(state: Path, page_key: str) -> None:

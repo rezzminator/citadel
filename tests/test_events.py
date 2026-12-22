@@ -85,6 +85,8 @@ def test_a_chat_that_left_the_fleet_is_a_change_with_no_row():
         ("memory.write", {}, None),  # recall reads the memory itself, as it stands
         ("memory.frontier", {}, "Export by month: Split the export by month."),
         ("memory.frontier", {"op": "remove", "title": None, "text": None}, None),
+        ("chat.halted", {}, "By month or by week?"),
+        ("news", {}, "News: alpha waits on him: By month or by week?"),
         ("chat.told", {}, "The deploy needs your go."),
         ("usage", {}, None),
         ("fleet.fault", {}, None),

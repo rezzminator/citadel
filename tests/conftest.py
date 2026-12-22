@@ -1,4 +1,5 @@
 from importlib.metadata import EntryPoint
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +16,12 @@ def wake_word_off(monkeypatch):
 def no_real_ledger(monkeypatch, tmp_path):
     """No engine a test starts reads the messages of this machine's own chats."""
     monkeypatch.setenv("CITADEL_PFM_DB", str(tmp_path / "no-pfm.db"))
+
+
+@pytest.fixture(autouse=True)
+def no_real_keyboard(monkeypatch):
+    """No engine a test starts asks which chat is typed in on this machine; tests of keyboard.py call it directly."""
+    monkeypatch.setattr("citadel.news.keyboard", SimpleNamespace(chat_at=lambda: None))
 
 
 @pytest.fixture

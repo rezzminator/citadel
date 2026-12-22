@@ -4,6 +4,7 @@
 import { h, clock, day, span, timer, count, parts, fill } from './dom.js';
 import { context, meter, tightest, gone, frontierOf, SECTIONS, byLane } from './store.js';
 import { mutedWords } from './deck.js';
+import { kindOf } from './towers.js';
 import { memoriesOf, memoriesPanel } from './memories.js';
 
 const ROWS = [4, 18, 32]; // the timeline's rows (you, citadel, deeds), px from its top: one a 14 px label row
@@ -13,6 +14,7 @@ const KEY = [
   ['tower', 'a chat; its height is its transcript’s size (hatched: size not readable from here)'],
   ['dot k1', 'working'],
   ['dot k2', 'waits on you'],
+  ['dot k4', 'quiet: at work, without a word for a while'],
   ['dot k0', 'idle'],
   ['dot k3', 'dead, lost or killed: the outer wall'],
   ['ring amber', 'dashed ring: you asked to hear its next answer'],
@@ -397,7 +399,7 @@ export class Hud {
     const kids = [
       h('button', { class: 'close', onclick: () => this.act.pick(null), title: 'Let go (Esc)' }, '×'),
       h('h2', {}, name),
-      h('p', { class: `state k${gone(row.state) ? 3 : row.state === 'working' ? 1 : row.state === 'waiting' || row.state === 'blocked' ? 2 : 0}` }, h('i', { class: 'dot' }), `${row.state} for ${span(Math.max(0, now - row.since))} · ${machine}`),
+      h('p', { class: `state k${kindOf(row.state)}` }, h('i', { class: 'dot' }), `${row.state} for ${span(Math.max(0, now - row.since))} · ${machine}`),
       h('p', { class: 'note' }, [row.dir, row.engine, row.model, row.work != null ? `${count(Math.round(row.work / 1024))} KB of transcript` : 'transcript size not readable from here'].filter(Boolean).join(' · ')),
       h('p', { class: 'note' }, 'While this chat is held, “this chat” means it when you speak.'),
       this.mode === 'live' && !gone(row.state) ? h('button', { class: watched ? 'on' : '', onclick: () => this.act.watch(chat, !watched) }, watched ? 'The voice will tell you its next answer · stop' : 'Tell me its next answer') : null,

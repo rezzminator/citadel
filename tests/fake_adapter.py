@@ -40,11 +40,12 @@ CALL = "call "  # "call {tool} {json}" calls the tool mid-reply, then talks on, 
 SPOKEN = "his words"  # what every utterance on an audio line is transcribed as
 NOTHING = "nothing"  # a typed line starting with this gets no answer, as a turn the model ends empty
 GONE = "gone"  # a handle the service no longer takes
+QUEUED = ('[citadel] The chat "', "[citadel] News: ", "[citadel] Held for him until now: ")  # how everything the queue hands over opens; a wake does not
 REFUSE = "refuse"  # a typed line starting with this is refused for the token limit
 
 
 class Service(LLMService):
-    told: Callable[[str], str] | None = None  # given a chat's message, the line the voice answers as if typed; None: no answer
+    told: Callable[[str], str] | None = None  # given what the queue hands over, the line the voice answers as if typed; None: no answer
 
     def __init__(self, *, voice: str, on_state: Any, on_expired: Any, handle: str | None):
         super().__init__()
@@ -61,7 +62,7 @@ class Service(LLMService):
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMContextFrame):
             last = frame.context.get_messages()[-1]["content"] if frame.context.get_messages() else ""
-            if self.told and '" has this to tell him' in last:
+            if self.told and last.startswith(QUEUED):
                 await self._answer(self.told(last))
             return  # a live session holds its own context: the opening context only seeds it
         await self.push_frame(frame, direction)

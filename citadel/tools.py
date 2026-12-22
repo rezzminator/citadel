@@ -29,6 +29,8 @@ from loguru import logger
 from citadel import chats as chat_door
 from citadel import memory as memory_store
 from citadel.ledger import ago, history_on
+from citadel.news import LEVELS as NEWS_LEVELS
+from citadel.news import LIFT
 from citadel.signature import HERE, signed
 
 HISTORY_ENTRIES = 6
@@ -145,7 +147,7 @@ async def chat_read(ctx: Ctx, chat: str = "", what: str = "last", start: int = 0
     if what == "last":
         answer = await ctx.chats.last(chat_id)
         row = ctx.fleet.rows().get(chat_id)
-        prefix = STILL_WORKING + "\n\n" if row and row["state"] == "working" else ""
+        prefix = STILL_WORKING + "\n\n" if row and row["state"] in ("working", "quiet") else ""
         return cut(prefix + answer, chat_id)
     if what not in ("entries", "outline"):
         return _failed(f"what must be last, entries or outline, not {what!r}.", chat_id)
@@ -436,6 +438,15 @@ async def frontier(ctx: Ctx, op: str = "add", section: str = "", n: int = 0, tit
 
 
 @_safe
+async def news(ctx: Ctx, level: str, chat: str = "") -> Result:
+    chat_id = await resolve(ctx, chat) if chat else None
+    if level not in NEWS_LEVELS:
+        return _failed(f"level is one of {', '.join(NEWS_LEVELS)}: nothing changed.", chat_id)
+    ctx.journal.append("news.level", chat=chat_id, level=level)
+    return Result(f"{_name(chat_id) if chat_id else 'Every chat'}: {NEWS_LEVELS[level]}, until he changes it{'' if level == 'all' else '; ' + LIFT}.", chat=chat_id)
+
+
+@_safe
 async def watch(ctx: Ctx, chat: str = "", on: bool = True) -> Result:
     chat_id = await resolve(ctx, chat)
     ctx.journal.append("watch", chat=chat_id, on=on, by="voice")
@@ -602,6 +613,12 @@ TOOLS = [
             ("op",),
         ),
         frontier,
+    ),
+    Tool(
+        "news",
+        "Sets which chat news you say by yourself, kept until he changes it. Use it for \"stop telling me about X\" (none), \"only when someone needs me\" (needs), \"tell me everything\" (all).",
+        _schema({"level": {"type": "string", "enum": list(NEWS_LEVELS)}, "chat": {"type": "string", "description": "one chat's name as he said it; leave it out for every chat"}}, ("level",)),
+        news,
     ),
     Tool(
         "watch",

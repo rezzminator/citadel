@@ -67,6 +67,7 @@ class Engine:
         from citadel.links import Links
         from citadel.memories import Memories
         from citadel.memory import Memory
+        from citadel.news import News
 
         self.state, self.port = state, port
         self.state.mkdir(parents=True, exist_ok=True)
@@ -82,6 +83,7 @@ class Engine:
         self.watchers: dict[str, str] = {}  # chat → the lane that watched it; shortcut: not kept across restarts, a restart sends answers to the focused lane
         self.chats = chats or chat_door
         self.fleet = fleet or Fleet(self.chats, self.journal, self.ledger)
+        self.news = News(self, state / "news.json")
         self.teller = Teller(self)
         self.links = links or Links(self.chats, self.fleet, self.journal)
         mark = carry_on_take(state)
@@ -146,6 +148,7 @@ class Engine:
 
     def _on_event(self, event: dict[str, Any]) -> None:
         kind = event["kind"]
+        self.news.on(event)
         if kind == "point":
             self.pointed = event["chat"]
         elif kind == "chat.renamed":
@@ -156,27 +159,12 @@ class Engine:
                 self.watchers[now] = self.watchers.pop(old)
         elif kind == "watch" and event["on"]:
             self.watchers[event["chat"]] = self.call.lane if self.call else self.lanes.focused
-        elif kind == "chat.answered":
-            name = event["chat"].partition(":")[2]
-            if not self.teller.told_since_answer(name) and event["watched"]:  # what it told him itself is never said twice
-                self._news(self.watchers.get(event["chat"], self.lanes.focused), f"{name} answered: {event['head']}")
 
     # -- lanes ----------------------------------------------------------------------------------------
 
     def _memory_count(self, lane: str) -> int:
         frontier = self.memory.view(lane)
         return sum(len(frontier[section]) for section in SECTIONS)
-
-    def _news(self, lane: str, text: str) -> None:
-        """News for a lane: told to the open call when it is on that lane and not silenced, else kept in the lane's waiting list.
-        A chat's message the voice holds is said to its end first: news would cut it off."""
-        if self.teller.now:
-            self.teller.after.append(lambda: self._news(lane, text))
-            return
-        if self.call and not self.call.closed and self.call.lane == lane and not self.call.quiet:
-            self._spawn(self.call.tell(text))
-        else:
-            self.lanes.wait(lane, text)
 
     async def _focus(self, lane: str) -> None:
         """Under _opening: `lane` focused, the open call taken to it. KeyError: no such lane."""

@@ -134,6 +134,7 @@ Environment variables:
 | `CITADEL_KEY_FILE` | `{state}/{adapter}.key` | Key file |
 | `CITADEL_PFM` | `pfm` | Chat layer command |
 | `CITADEL_FLEET_SECONDS` | `3` | Rest between fleet listings |
+| `CITADEL_QUIET_SECONDS` | `900` | A chat working this long without a word is told as gone quiet |
 | `CITADEL_READ_CAP` | `20000` | Characters of any tool answer handed to the voice |
 | `CITADEL_TOOL_SEARCH` | off | `1` puts the tools behind `tool_search` and `tool_run`: about 900 tokens less a turn, but `tests/exam.py` showed slower and missing answers |
 | `CITADEL_WINDOW_TOKENS` | Google's default | The model's compression trigger |

@@ -22,6 +22,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from citadel.told import quoted
+
 SENT_KEPT, ANSWERED_KEPT, TURNS_KEPT = 20, 10, 12
 FLEET_GIST = 140
 TOLD = "[citadel] "  # voice.md: a message starting so comes from the command center, not from him
@@ -362,7 +364,7 @@ def _link_lines(links: dict[str, Any] | None, names: dict[str, str], now: float,
     for link in sorted(shown, key=lambda link: -link["last"]):
         sender, receiver = (names.get(link[end], "Citadel" if link[end] == "citadel" else link[end]) for end in ("from", "to"))
         did = f"started {receiver}" if link["kind"] == "spawn" else f"sent {receiver} {link['count']} message{'s' * (link['count'] != 1)}"
-        lines.append(f'  {sender} {did}, last {_clock(link["last"])}: "{_short(" ".join(link["text"].split()), LINK_TEXT)}"')
+        lines.append(f'  {sender} {did}, last {_clock(link["last"])}: {quoted(_short(" ".join(link["text"].split()), LINK_TEXT))}')
     while lines and len(head) + sum(len(line) + 1 for line in lines) + 1 > room:
         lines.pop()  # the oldest first
     return [head, *lines] if lines else []

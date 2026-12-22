@@ -84,7 +84,6 @@ COMPACT_RETRY = 60  # seconds after a failed compaction before the next try
 QUIET_WAIT = 30  # seconds a compaction or a switch waits for neither side to speak
 SEED_WAIT = 30  # seconds a new session has to take input
 ANSWER_SECONDS = 8.0  # seconds after his last word before a voice that began nothing is asked again
-AWAY = "Held for him until now: "
 MAP_AGAIN = "The fleet changed. Take this in silently; it replaces every earlier map.\n"
 STOP, MUTE = "stop_talking", "mute"
 SPOKEN = (TTSStartedFrame, TTSAudioRawFrame, TTSTextFrame, TTSStoppedFrame)
@@ -378,7 +377,8 @@ class Call:
         self.gate = Gate()
         self.spoke = time.time()  # when either side last started or stopped speaking
         self.passing = False  # it holds a chat's words and he has not spoken since: no tool but STOP runs
-        self.quiet = False  # he had it silenced and it has not spoken since: news waits in the lane
+        self.quiet = False  # he had it silenced and it has not spoken since: news waits
+        self.returned = True  # he is back and nothing that waited for him was said yet: the first news is one summary
         self.tap = Tap(engine.journal, self.id, mode, self.adapter, on_fatal=self._fatal, gate=self.gate)
 
     @classmethod
@@ -473,8 +473,6 @@ class Call:
                 raise
             if self.id != call:  # he left the lane while it ran: that session no longer waits for this answer, so it is news there
                 self.engine.lanes.wait(lane, f"{tool.name}: {text}")
-                if self.lane == lane:
-                    self._spawn(self._hand_waiting())
                 return
             if tool.name in (STOP, MUTE) and tool.handler is not tools.not_his:  # a refused mute mutes nothing; shut first, so nothing slips out; interrupt last, since it cancels a blocking tool_run not yet answered
                 self.gate.shut = self.quiet = True
@@ -505,11 +503,7 @@ class Call:
     def _told_after_cut(self, name: str, done: asyncio.Future) -> None:
         if self.closed or done.cancelled() or done.exception() is not None:
             return
-        text = f"The {name} call his interruption cut off ran to its end: {done.result()}"
-        if self.quiet:
-            self.engine.lanes.wait(self.lane, text)
-        else:
-            self._spawn(self.tell(text))
+        self.engine.lanes.wait(self.lane, f"The {name} call his interruption cut off ran to its end: {done.result()}")
 
     def _ctx(self) -> Any:
         from citadel import tools
@@ -626,7 +620,6 @@ class Call:
         if not self.asleep:
             if handle:
                 self._spawn(self._remind())
-            self._spawn(self._hand_waiting())
         if connection is None:
             try:
                 await asyncio.wait_for(self.llm.seeded.wait(), 30)
@@ -656,6 +649,10 @@ class Call:
     def _fatal(self, reason: str) -> None:
         self._spawn(self.close(reason))
 
+    @property
+    def owes(self) -> bool:
+        return self._owed is not None
+
     def _spawn(self, coroutine: Any) -> None:
         task = asyncio.ensure_future(coroutine)
         self._tasks.add(task)
@@ -684,8 +681,7 @@ class Call:
         elif kind == "voice.speaking":
             self.voice_on, self.spoke = event["on"], time.time()
             if not event["on"] and self.quiet and not self.gate.shut:  # it answered him: the silence is over, the news held in it is due
-                self.quiet = False
-                self._spawn(self._hand_waiting())
+                self.quiet, self.returned = False, True
         elif kind == "user.speaking":
             self.user_on, self.spoke = event["on"], time.time()
             self._user_off = time.monotonic()
@@ -761,7 +757,7 @@ class Call:
     async def move(self, lane: str) -> None:
         """Takes the call to another lane behind the same pipeline: the leaving lane keeps its resumption handle,
         its call ends (reason `switched`), the arriving lane's call starts, resumed from its handle when
-        that is fresh and on this model, else afresh; then its waiting news is handed to the voice."""
+        that is fresh and on this model, else afresh; its waiting news follows from the queue."""
         if self.closed or lane == self.lane:
             return
         self._keep()
@@ -788,8 +784,7 @@ class Call:
         """A new call on `lane` behind the line that slept. By his word: what he said with it is his first turn, and
         the lane's waiting news follows the voice's answer to it."""
         self.asleep, self.lane = False, lane
-        await self.begin(news=not by_word)
-        self.quiet = by_word
+        await self.begin(quiet=by_word)
         with contextlib.suppress(TimeoutError):  # a session that never opens ends the call by itself
             await asyncio.wait_for(self.llm.seeded.wait(), SEED_WAIT)
         if not self.asleep:  # muted again meanwhile
@@ -805,13 +800,13 @@ class Call:
         self.tap._user_final()
         self.engine.journal.append("call.end", call=self.id, reason=reason)
 
-    async def begin(self, news: bool = True) -> None:
+    async def begin(self, quiet: bool = False) -> None:
         """A new call on self.lane behind the running pipeline: resumed from the lane's handle, else afresh;
-        then the lane's waiting `news` is handed to the voice."""
+        `quiet`: news waits until the voice has answered him."""
         e, lane = self.engine, self.lane
         self.id = self.tap.call = _call_id()
         self.window, self.slid, self.voice_on, self.user_on = None, False, False, False
-        self.gate.shut = self.quiet = False
+        self.gate.shut, self.quiet, self.returned = False, quiet, True
         self.windows.clear()
         self._journal_start()
         handle = e.lanes.handle_of(lane, self.model)
@@ -822,8 +817,6 @@ class Call:
         else:
             await self._reseed(await self._wake_fresh())
         self._touch()
-        if news:
-            await self._hand_waiting()
 
     async def _remind(self) -> None:
         """A resumed session holds the memories as they stood when its lane was left: when one changed since, it is
@@ -837,17 +830,6 @@ class Call:
         lines = self.engine.memories.index() or ["You hold no memory any more."]
         text = TOLD + "Your memories changed while this conversation rested; these lines replace the ones you held.\n" + "\n".join(lines)
         await self.worker.queue_frames([LLMMessagesAppendFrame(messages=[{"role": "user", "content": text}], run_llm=False)])
-
-    async def _hand_waiting(self) -> None:
-        """The news that landed while the lane was not heard, given to the voice as one turn once its session takes input."""
-        lane = self.lane
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self.llm.seeded.wait(), SEED_WAIT)
-        if self.closed or self.asleep or self.lane != lane:
-            return
-        news = self.engine.lanes.take(lane)
-        if news:
-            await self.tell(AWAY + " ".join(news))
 
     def _touch(self) -> None:
         """A text call closes itself after CITADEL_TEXT_IDLE seconds without input."""
@@ -875,18 +857,23 @@ class Call:
         await self.worker.queue_frames([InputTextRawFrame(text=text)])
 
     async def tell(self, text: str) -> None:
-        """News the voice passes on at its next idle moment."""
-        self.passing = False
+        """The command center speaks to the voice, which answers at once: never for news, which the queue (told.py) hands over."""
+        self._touch()
         await self._tell(text)
 
     async def _tell(self, text: str) -> None:
-        self._touch()
         await self.worker.queue_frames([LLMMessagesAppendFrame(messages=[{"role": "user", "content": TOLD + text}], run_llm=True)])
 
     async def pass_on(self, text: str) -> None:
-        """A chat's message for him, told as news; until he speaks, no words in it can make the voice run a tool."""
+        """News for him, from the queue alone; until he speaks, no words in it can make the voice run a tool. It does not
+        keep a text call open."""
         self.passing = True
         await self._tell(text)
+
+    @property
+    def hears(self) -> bool:
+        """Whether what the voice says here reaches his ear: a typed call has no sound."""
+        return self.mode == "audio" and not self.asleep
 
     def idle(self, seconds: float) -> bool:
         """Whether news can be told now without speaking over him or into work under way."""

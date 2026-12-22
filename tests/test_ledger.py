@@ -447,8 +447,8 @@ def test_the_fleet_map_puts_the_liveliest_project_first_and_says_who_messaged_wh
         "busy-shop\n  builder · mac · working since 08:52\n  helper · mini · idle since 08:43\n  1 dead: old\n"
         "sleepy\n  napper · mac · idle since 08:33\n"
         "Messages between chats, last hour (counts over a day):\n"
-        f'  Citadel sent talker 2 messages, last 08:52: "{"x" * 60}…"\n'
-        '  builder started helper, last 07:53: "Look at the cart."'
+        f'  Citadel sent talker 2 messages, last 08:52: <<<{"x" * 60}…>>>\n'
+        '  builder started helper, last 07:53: <<<Look at the cart.>>>'
     ), text
     journal.append("fleet.links", **fleet_links(fault="pfm's message ledger is missing: /p/pfm.db"))
     assert ledger.fleet_map(rows, now=now, history=False).endswith("\nMessages between chats unknown: pfm's message ledger is missing: /p/pfm.db")
