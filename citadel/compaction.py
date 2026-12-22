@@ -112,6 +112,11 @@ def ordered_in(wish: str, orders: list[str]) -> bool:
     return bool(stems[0] & stems[1])
 
 
+def _chats_own(n: int, sent: list[str]) -> bool:
+    """Whether line `n` is a chat's words or a tool's: neither a wish nor a ruling of his can rest on one."""
+    return 0 < n <= len(sent) and sent[n - 1].startswith(("Chat:", "News:", "Tool:"))
+
+
 def changes(answer: dict[str, Any], frontier: dict[str, Any], sent: list[str], orders: list[str]) -> dict[str, Any]:
     """The model's `answer` as the ops Memory.apply takes. A wish leaves the goals only on the line it names:
     finished on a line that says so and is not the voice's own, dropped on a line of his; it moves to `done`
@@ -141,6 +146,8 @@ def changes(answer: dict[str, Any], frontier: dict[str, Any], sent: list[str], o
         if words and not proof.startswith("He:") and says != "nothing":
             heard = words
         text += HEARD + heard if heard else ""
+        if not goal and _chats_own(wish["asked"], sent):
+            continue
         if not goal:
             ops["add"].append({"section": "goals", "title": title, "text": text})
         elif (title, text) != (goal["title"], goal["text"]):
@@ -156,6 +163,8 @@ def changes(answer: dict[str, Any], frontier: dict[str, Any], sent: list[str], o
     for field, section in (("rulings", "decisions"), ("facts", "findings")):
         numbers = {item["n"] for item in frontier[section]}
         for row in answer.get(field) or []:
+            if section == "decisions" and _chats_own(row["line"], sent):
+                continue
             if row["text"]:
                 ops["edit" if row["n"] in numbers else "add"].append({"section": section, "n": row["n"], "title": row["title"], "text": row["text"]})
     return ops
@@ -279,12 +288,12 @@ async def run(engine: Any, lane: str = "main") -> str:
         f"Transcript since it was last updated:\n" + "\n".join(line if line.startswith(UNPROVEN) else f"{n} {line}" for n, line in enumerate(sent, 1))
     )
     try:
-        ops = await engine.adapter.text(engine.key, SYSTEM, user, SCHEMA, think=THINK)
+        ops = changes(await engine.adapter.text(engine.key, SYSTEM, user, SCHEMA, think=THINK), frontier, sent, orders)
     except Exception as error:
         text = key.redact(f"compaction of lane {lane} failed: {type(error).__name__}: {error}")
         faults.say(engine.journal, "compaction", faults.notes(engine.adapter, text), text)
         raise CompactionFailed(text) from error
-    counts = store.apply(lane, changes(ops, frontier, sent, orders), seq, at)
+    counts = store.apply(lane, ops, seq, at)
     engine.journal.append(
         "memory.compact", lane=lane, call=call, window=window, chars=store.chars(lane), **counts
     )

@@ -140,6 +140,7 @@ class Memories:
     def __init__(self, journal: Any, directory: Path):
         self.journal = journal
         self.directory = Path(directory)
+        self.looks: dict[str, Any] = {}  # lane -> the look over its words under way (citadel.remember.start)
         self._lock = threading.RLock()
 
     # -- the files -----------------------------------------------------------------------------------

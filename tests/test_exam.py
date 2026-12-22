@@ -72,18 +72,20 @@ def stand_in(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("journal", "refusal", "said"),
+    ("journal", "named", "refusal", "said"),
     [
-        (STARTED, "a call is open in {}: no live run while the owner is on it", []),
-        (None, "no journal in {}: whether a call is open cannot be told, so no live run", []),
+        (STARTED, True, "a call is open in {}: no live run while the owner is on it", []),
+        (STARTED, False, "a call is open in {}: no live run while the owner is on it", []),  # his own engine's, unasked
+        (None, True, "no journal in {}: whether a call is open cannot be told, so no live run", []),
         # no call at the start, one opens while the first sentence is said: the second is never said
-        (ENDED, "a call is open in {}: no live run while the owner is on it", ["Which chats are working right now?"]),
+        (ENDED, True, "a call is open in {}: no live run while the owner is on it", ["Which chats are working right now?"]),
     ],
 )
-def test_the_exam_keeps_off_the_owners_call(stand_in, journal, refusal, said):
+def test_the_exam_keeps_off_the_owners_call(stand_in, monkeypatch, journal, named, refusal, said):
+    monkeypatch.setenv("CITADEL_STATE", str(stand_in.journal.parent))
     if journal:
         (stand_in.journal / "1.jsonl").write_text(journal)
     with pytest.raises(SystemExit) as stopped:
-        exam.main(["chats", "are", "working", "--respect", str(stand_in.journal)])
+        exam.main(["chats", "are", "working", *(["--respect", str(stand_in.journal)] if named else [])])
     assert (str(stopped.value), stand_in.said) == (refusal.format(stand_in.journal), said)
     assert stand_in.closed == (["exam over"] if said else [])

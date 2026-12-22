@@ -4,7 +4,7 @@
 import { h, clock, span, count, parts } from './dom.js';
 import { plain } from './store.js';
 
-const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', chat_rename: '✐', memory_write: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅', mute: '⊘' };
+const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', chat_rename: '✐', memory_write: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅', mute: '⊘', chat_new: '✚', frontier: '✎', news: '◉', limit: '◔' };
 
 // System lines: quiet, and folded into one when two or more follow each other.
 export const quiet = (it) => it.kind === 'call' || it.kind === 'anchor' || it.kind === 'compact' || it.kind === 'remembered' || (it.kind === 'session' && it.state !== 'lost') || (it.kind === 'fault' && !it.error);
@@ -24,6 +24,14 @@ export function groupLines(lines) {
 // A time is shown when two minutes or more passed since the last one shown (every line carries its time on hover).
 /** What a failed tool's card says: one plain sentence; an older journal's raw error is cut to its first. */
 export const wentWrong = (it) => plain(it.error ?? it.result ?? '');
+
+/** Why the voice was given its memory, by the reasons of `memory.anchor`. */
+const ANCHORED = {
+  start: 'the voice is given its starting memory',
+  window: 'the oldest turns dropped out of the voice’s window, so its memory was given to it again',
+  manual: 'memory given to the voice again, on request',
+  fresh: 'the conversation went on in a fresh session, which was given its memory',
+};
 
 export const STAMP_S = 120;
 export const stamp = (last, t) => last == null || t - last >= STAMP_S;
@@ -70,6 +78,14 @@ function phrase(deed, name) {
       return [['muting itself'], ['muted itself']];
     case 'tool_search':
       return [[`looking for a tool: “${a.words ?? ''}”`], [`looked for a tool: “${a.words ?? ''}”`]];
+    case 'chat_new':
+      return [['starting the chat ', h('b', {}, a.name ?? '…')], ['started the chat ', h('b', {}, a.name ?? '…')]];
+    case 'frontier':
+      return [['keeping this conversation’s memory'], ['kept this conversation’s memory', a.title ? `: ${a.title}` : '']];
+    case 'news':
+      return [['setting which news it says'], ['set the news of ', a.chat ? who : h('b', {}, 'every chat'), ` to “${a.level ?? ''}”`]];
+    case 'limit':
+      return [['reading the limit'], ['read the limit']];
     case 'recall':
       return [[`looking back for “${a.query ?? ''}”`], [`looked back for “${a.query ?? ''}”`]];
     default:
@@ -222,7 +238,7 @@ export class Chronicle {
       case 'compact':
         return quietly(h('div', { class: 'line small compact' }, `memory compacted · ${it.window == null ? '—' : count(it.window)} tokens → ${count(it.chars)} characters · +${it.add} ✎${it.edit} −${it.remove}`, at), 'memory compacted');
       case 'anchor': {
-        const why = { start: 'the voice is given its starting memory', window: 'the oldest turns dropped out of the voice’s window, so its memory was given to it again', manual: 'memory given to the voice again, on request' }[it.reason];
+        const why = ANCHORED[it.reason] ?? 'memory given to the voice again';
         return quietly(h('div', { class: 'line small anchor' }, `${why} · ${count(it.chars)} characters`, at), it.reason === 'start' ? 'memory given' : 'memory given again');
       }
       case 'session':

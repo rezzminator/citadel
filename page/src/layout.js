@@ -5,7 +5,7 @@
 // its chats are the lines of type on it, a light at the start of each. Nothing overlaps.
 
 export const kindOf = (state) =>
-  state === 'working' ? 1 : state === 'waiting' || state === 'blocked' ? 2 : state === 'quiet' ? 4 : ['dead', 'lost', 'killed', 'exited', 'stopped', 'ended'].includes(state) ? 3 : 0;
+  state === 'working' ? 1 : state === 'waiting' || state === 'blocked' ? 2 : state === 'quiet' || state === 'error' ? 4 : ['dead', 'lost', 'killed', 'exited', 'stopped', 'ended'].includes(state) ? 3 : 0;
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 

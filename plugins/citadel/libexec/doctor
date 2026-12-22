@@ -39,9 +39,11 @@ needs chats pfm 'how Citadel reaches your chats' 'install it as the README of Ci
 
 state=${CITADEL_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/citadel}
 key=''
-for file in "${CITADEL_KEY_FILE:-}" "$state"/*.key; do [ -s "$file" ] && key=$file && break; done
+adapter=$(sed -n 's/.*"adapter": *"\([^"]*\)".*/\1/p' "$state/settings.json" 2>/dev/null | head -n 1)
+own=${CITADEL_KEY_FILE:-$state/${adapter:-${CITADEL_ADAPTER:-gemini}}.key} # the one file the engine reads
+[ -s "$own" ] && key=$own
 if [ -n "${GEMINI_API_KEY:-}" ]; then say ok key 'the voice key is set in GEMINI_API_KEY'
-elif [ -z "$key" ]; then say FAIL key 'no voice key: Citadel cannot open a call' "put your Gemini API key in ${CITADEL_KEY_FILE:-$state/gemini.key}"
+elif [ -z "$key" ]; then say FAIL key 'no voice key: Citadel cannot open a call' "put your Gemini API key in $own"
 elif [ -r "$key" ]; then say ok key "the voice key is in $key"
 else say FAIL key "the voice key in $key cannot be read" "chmod u+r $key"; fi
 

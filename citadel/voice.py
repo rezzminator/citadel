@@ -91,10 +91,10 @@ BABBLE_SECONDS = 60  # the least time between two sessions started afresh for cu
 SPOKEN = (TTSStartedFrame, TTSAudioRawFrame, TTSTextFrame, TTSStoppedFrame)
 
 
-def heard_back(line: str, said: str) -> bool:
-    """Whether a line taken as his is the voice's own words, word for word: ECHO_WORDS or more, in its order."""
+def heard_back(line: str, said: str, least: int = ECHO_WORDS) -> bool:
+    """Whether a line taken as his is the voice's own words, word for word: `least` or more, in its order."""
     his, its = (" ".join(re.findall(r"[\w']+", text.casefold())) for text in (line, said))
-    return len(his.split()) >= ECHO_WORDS and f" {his} " in f" {its} "
+    return len(his.split()) >= least and f" {his} " in f" {its} "
 
 
 def quota_said(adapter: Any) -> str:
@@ -491,7 +491,7 @@ class Call:
             except asyncio.CancelledError:
                 # His interruption settled the call as cancelled for the model, yet the deed runs to its end:
                 # the model hears how it ended, so a send that went out is not sent again.
-                work.add_done_callback(lambda done: self._told_after_cut(tool.name, done))
+                work.add_done_callback(lambda done: self._told_after_cut(lane, tool.name, done))
                 raise
             if self.id != call:  # he left the lane while it ran: that session no longer waits for this answer, so it is news there
                 self.engine.lanes.wait(lane, f"{tool.name}: {text}")
@@ -522,10 +522,11 @@ class Call:
     async def _deed(self, n: int, tool: Any, ctx: Any, args: dict) -> Any:
         return await deed(self.engine.journal, self.id, n, tool, ctx, args, await self._chat_of(tool.name, ctx, args))
 
-    def _told_after_cut(self, name: str, done: asyncio.Future) -> None:
-        if self.closed or done.cancelled() or done.exception() is not None:
+    def _told_after_cut(self, lane: str, name: str, done: asyncio.Future) -> None:
+        """`lane`: where the deed ran; it waits there though the call has left it or closed since."""
+        if done.cancelled() or done.exception() is not None:
             return
-        self.engine.lanes.wait(self.lane, f"The {name} call his interruption cut off ran to its end: {done.result()}")
+        self.engine.lanes.wait(lane, f"The {name} call his interruption cut off ran to its end: {done.result()}")
 
     def _ctx(self) -> Any:
         from citadel import tools
@@ -696,7 +697,7 @@ class Call:
         self._owe(event)
         if self.listener and kind in ("user.words", "voice.words", "voice.speaking", "deed.start"):
             self.listener.reacted()
-        if kind == "user.typed" or (kind == "user.words" and event["add"]):
+        if kind == "user.typed" or (kind == "user.words" and event["add"] and not self._echoed(event["text"])):
             self.passing = False
         if kind == "usage":
             self.slid = self.slid or window_slid(self.window, event["window"], self.trigger)
@@ -721,6 +722,11 @@ class Call:
         if self.slid and not (self.running or self.voice_on or self.user_on or self.closed):
             self.slid = False
             self._spawn(self.anchor("window"))
+
+    def _echoed(self, heard: str) -> bool:
+        """Whether words taken as his may be the voice's own, come back by the microphone: a chat's words read aloud
+        must not count as his go. While the voice speaks, one word of its own is enough."""
+        return heard_back(heard, self.tap.said, 1 if self.voice_on else ECHO_WORDS)
 
     # -- an answer owed to him ----------------------------------------------------------------------
 
@@ -889,6 +895,7 @@ class Call:
         e, lane = self.engine, self.lane
         self.id = self.tap.call = _call_id()
         self.window, self.slid, self.voice_on, self.user_on = None, False, False, False
+        self.running = 0  # a deed still under way ends under the id before
         self.gate.shut, self.quiet, self.returned = False, quiet, True
         self.windows.clear()
         self._journal_start()
@@ -1002,7 +1009,7 @@ class Call:
             if not self._applying:  # one apply at a time: a pick made meanwhile replaces the one waiting, so the last wins
                 self._applying = True
                 try:
-                    while self._want != self.voice:
+                    while self._want != self.voice and not (self.asleep or self.closed):  # muted meanwhile: a new session would hear him
                         pick = self._want
                         self._map_held("")  # the new session starts from the call's opening context
                         await self.adapter.reconfigure(self.llm, None, pick)

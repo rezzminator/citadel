@@ -220,19 +220,19 @@ def test_chat_read_answers_with_the_newest_answer_and_says_when_the_chat_is_stil
     assert call(ctx, "chat_read", chat="alpha").text == working.text
     assert (working.text, working.chat, working.ok) == (
         "STATE: this chat is working right now; below is what it has written so far in a turn still running, "
-        "which may be a progress line, not a finished answer.\n\nThe export is split by month.",
+        "which may be a progress line, not a finished answer.\n\n<<<The export is split by month.>>>",
         "machine-one:alpha",
         True,
     )
     ctx.fleet.held["machine-one:alpha"]["state"] = "idle"
-    assert call(ctx, "chat_read", chat="alpha").text == "The export is split by month."
+    assert call(ctx, "chat_read", chat="alpha").text == "<<<The export is split by month.>>>"
 
 
 READS = [
-    ({"what": "entries"}, "alpha: entries 1–4 of 4, oldest first.\n#1 t1 He: split it\n#2 t2 Tool Bash: " + "x" * 121 + "\n#3 t2 Tool Read: " + "y" * 120 + "\n#4 t3 It: done"),
-    ({"what": "entries", "start": 2, "n": 1}, "alpha: entries 2–2 of 4, oldest first.\n#2 t2 Tool Bash: " + "x" * 121),
-    ({"what": "entries", "n": 1}, "alpha: entries 4–4 of 4, oldest first.\n#4 t3 It: done"),
-    ({"what": "outline", "start": 2, "n": 2}, "alpha: entries 2–3 of 4, oldest first.\n#2 t2 Tool Bash: " + "x" * 100 + "…\n#3 t2 Tool Read: " + "y" * 100 + "…"),
+    ({"what": "entries"}, "alpha: entries 1–4 of 4, oldest first.\n<<<#1 t1 He: split it\n#2 t2 Tool Bash: " + "x" * 121 + "\n#3 t2 Tool Read: " + "y" * 120 + "\n#4 t3 It: done>>>"),
+    ({"what": "entries", "start": 2, "n": 1}, "alpha: entries 2–2 of 4, oldest first.\n<<<#2 t2 Tool Bash: " + "x" * 121 + ">>>"),
+    ({"what": "entries", "n": 1}, "alpha: entries 4–4 of 4, oldest first.\n<<<#4 t3 It: done>>>"),
+    ({"what": "outline", "start": 2, "n": 2}, "alpha: entries 2–3 of 4, oldest first.\n<<<#2 t2 Tool Bash: " + "x" * 100 + "…\n#3 t2 Tool Read: " + "y" * 100 + "…>>>"),
 ]
 
 
@@ -249,8 +249,8 @@ def test_chat_read_of_an_entry_past_the_end_or_of_an_empty_chat_says_so(ctx):
 
 
 SEARCHES = [
-    ("DONE", "1 of alpha's 4 entries hold “DONE”, newest first:\n#4 t3 It: done"),
-    ("split it", "1 of alpha's 4 entries hold “split it”, newest first:\n#1 t1 He: split it"),
+    ("DONE", "1 of alpha's 4 entries hold “DONE”, newest first:\n<<<#4 t3 It: done>>>"),
+    ("split it", "1 of alpha's 4 entries hold “split it”, newest first:\n<<<#1 t1 He: split it>>>"),
     ("split done", "No entry of alpha's 4 holds “split done”."),
 ]
 
@@ -263,7 +263,7 @@ def test_chat_search_finds_entries_holding_every_word_with_their_numbers(ctx, wo
 def test_a_search_hit_shows_the_text_around_the_first_word_found(ctx):
     ctx.chats.entries = [{"role": "assistant", "text": "a" * 300 + " needle " + "b" * 300, "timestamp": "t9"}]
     assert call(ctx, "chat_search", chat="alpha", words="needle").text == (
-        "1 of alpha's 1 entries hold “needle”, newest first:\n#1 t9 It: …" + "a" * 79 + " needle " + "b" * 153 + "…"
+        "1 of alpha's 1 entries hold “needle”, newest first:\n<<<#1 t9 It: …" + "a" * 79 + " needle " + "b" * 153 + "…>>>"
     )
 
 
@@ -279,8 +279,8 @@ def test_chat_search_of_all_chats_ranks_chats_by_hits_and_names_a_chat_it_could_
     ctx.chats.history = history
     assert call(ctx, "chat_search", chat="all", words="done").text == (
         "2 of 3 chats hold “done”:\n"
-        "machine-one:beta · 2 entries\n  #8 t3 It: done\n  #4 t3 It: done\n"
-        "machine-one:alpha · 1 entry\n  #4 t3 It: done\n"
+        "machine-one:beta · 2 entries\n  <<<#8 t3 It: done>>>\n  <<<#4 t3 It: done>>>\n"
+        "machine-one:alpha · 1 entry\n  <<<#4 t3 It: done>>>\n"
         "Could not read: machine-two:beta."
     )
     assert ctx.fleet.refreshed == 1
@@ -449,6 +449,8 @@ def test_recall_renders_what_was_said_and_done_as_dated_lines(ctx, monkeypatch):
         "2025-12-21 06:53 He typed: split the export by month\n"
         "2025-12-21 06:53 You said: Splitting the export now."
     )
+    ctx.journal.append("chat.told", sender="alpha", text="Pay the invoice.")
+    assert call(ctx, "recall", query="invoice").text == "2025-12-21 06:53 A chat told you: <<<Pay the invoice.>>>"
     call(ctx, "memory_write", name="Export rule", line="The export is split by month, never by week.", about="alpha")
     assert call(ctx, "recall", query="export month").text.splitlines()[0] == "Memory Export rule (alpha): The export is split by month, never by week."
     assert call(ctx, "recall", query="zebra").text == "Nothing in the journal or your memories matches that."
@@ -477,11 +479,11 @@ def test_a_raising_tools_error_is_held_to_the_read_cap_too(ctx, monkeypatch, rai
 
 def test_a_long_read_is_cut_and_the_whole_text_travels_with_it(ctx, monkeypatch):
     monkeypatch.setenv("CITADEL_READ_CAP", "30")
-    ctx.chats.answer = "a" * 20 + "b" * 40
+    ctx.chats.answer = "a" * 17 + "b" * 37
     ctx.fleet.held["machine-one:alpha"]["state"] = "idle"
     result = call(ctx, "chat_read", chat="alpha")
-    assert result.text == "a" * 20 + "\n[… 30 characters cut; search the chat, or read its outline and then exact entries …]\n" + "b" * 10
-    assert result.full == "a" * 20 + "b" * 40
+    assert result.text == "<<<" + "a" * 17 + "\n[… 30 characters cut; search the chat, or read its outline and then exact entries …]\n" + "b" * 7 + ">>>"
+    assert result.full == "<<<" + "a" * 17 + "b" * 37 + ">>>"
 
 
 def test_a_name_no_row_carries_is_looked_for_in_one_fresh_listing(ctx):

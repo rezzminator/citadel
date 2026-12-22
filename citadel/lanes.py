@@ -218,4 +218,4 @@ def closing_turns(journal: Any, lane: str, call: dict[str, Any]) -> list[str]:
     from citadel import compaction
 
     lines = compaction.transcript(journal, lane, call["first_seq"] - 1)
-    return [line for line in lines if not line.startswith("Tool:")]
+    return [line for line in lines if line.startswith(("He:", "You:"))]

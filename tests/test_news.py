@@ -165,6 +165,29 @@ def test_a_chat_he_asked_to_hear_is_told_at_any_level_its_question_too(scene):
     assert (scene.call.told, scene.call.taken) == ([marked("News: beta waits on him: Ship it?"), marked("News: alpha answered: The alpha work is done.")], [f"[citadel] Silent: every chat: nothing aloud, {LIFT}"])
 
 
+def test_an_answer_he_asked_for_in_a_tab_closed_since_is_told_in_the_open_one(scene):
+    async def run():
+        scene.journal.append("watch", chat="machine-one:alpha", on=True, by="voice")
+        scene.watchers["machine-one:alpha"] = "l-20261221-120000"
+        await scene.open()
+        await scene.hear("IDLE alpha")
+
+    asyncio.run(run())
+    assert scene.call.told == ["News: alpha answered: <<<The alpha work is done.>>>"]
+
+
+def test_a_name_on_two_machines_silences_neither_chats_finish(scene):
+    async def run():
+        await scene.open()
+        listing = [chat("machine-one", name, "working") for name in ("alpha", "beta", "gamma", "delta")] + [chat("machine-two", "alpha", "idle")]
+        await step(scene.fleet, (listing, []))
+        scene.teller.store.keep("I need a word.", "alpha")
+        await scene.hear("IDLE alpha")
+
+    asyncio.run(run())
+    assert "News: alpha finished: <<<The alpha work is done.>>>" in scene.call.told, scene.call.told
+
+
 @pytest.mark.parametrize(("where", "aloud", "silent"), [("alpha", [], ["alpha finished: The alpha work is done."]), ("beta", ["alpha finished: The alpha work is done."], [])])
 def test_the_chat_he_types_in_is_not_announced(scene, monkeypatch, where, aloud, silent):
     monkeypatch.setattr(news.keyboard, "chat_at", lambda: where)

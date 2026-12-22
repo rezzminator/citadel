@@ -66,7 +66,7 @@ test('returning to now lays the engine state at its own moment and folds the new
   const base = {
     seq: 200,
     fleet: { rows: [{ id: 'here:beta', machine: 'here', name: 'beta', state: 'working' }], failures: [] },
-    ledger: { orders: [{ n: 1, text: 'Answer briefly.' }], watches: [{ chat: 'here:beta' }], storylines: { 'here:beta': { unheard: 2 } } },
+    ledger: { orders: [{ n: 1, text: 'Answer briefly.' }], watches: [{ chat: 'here:beta' }], storylines: {} },
   };
   const store = new Store();
   store.load(events, base);
@@ -77,7 +77,6 @@ test('returning to now lays the engine state at its own moment and folds the new
   expect(state.rows.get('here:beta').state).toBe('idle');
   expect([...state.orders]).toEqual([[1, 'Answer briefly.'], [3, 'Tell him when a chat has waited on him for more than five minutes.']]);
   expect([...state.watches]).toEqual([]);
-  expect([...state.unheard]).toEqual([['here:beta', 2]]);
   expect(state.seq).toBe(312);
 });
 
@@ -257,29 +256,16 @@ test('past calls group by tab in tab order, a closed tab’s calls last', () => 
   ]);
 });
 
-test('looking back at a moment of a call in which no message was told shows the messages the engine had', () => {
-  const told = { links: [{ from: 'here:a', to: 'here:b', kind: 'call', count: 2, last: 90, text: 'ship it' }], hour: {}, unplaced: 0, fault: null };
+test('looking back keeps the tabs and Mute as they are now, not as they stood then', () => {
+  const lanes = (muted, waiting) => ({ lanes: [{ id: 'main', name: 'Citadel', waiting, memory: 0 }, { id: 'l-1', name: 'Builds', waiting: 0, memory: 0 }], focused: 'l-1', muted });
   const store = new Store();
-  store.load([{ seq: 5, t: 100, kind: 'fleet.snapshot', chats: [{ id: 'here:a', name: 'a', state: 'idle' }], failures: [] }], { seq: 6, fleet: { rows: [], failures: [], links: told } });
-  store.push({ seq: 7, t: 110, kind: 'fleet.links', links: [], hour: {}, unplaced: 3, fault: null });
+  store.load([{ seq: 4, t: 90, kind: 'lanes', ...lanes(false, 7) }, { seq: 5, t: 100, kind: 'user.typed', call: 'c-1', turn: 1, text: 'hi' }], { seq: 6, lanes: lanes(true, 0) });
+  store.seek(4);
+  expect(store.state.lanes).toEqual(lanes(true, 0));
+  store.push({ seq: 7, t: 110, kind: 'lanes', ...lanes(false, 1) });
+  expect(store.state.lanes).toEqual(lanes(false, 1));
   store.seek(5);
-  expect(store.state.links).toEqual(told);
-  expect(store.state.rows.size).toBe(1);
-  store.seek(7);
-  expect(store.state.links.unplaced).toBe(3);
-});
-
-test('the messages between chats: null until told, then as the last fleet.links or the engine gave them', () => {
-  const links = [{ from: 'here:a', to: 'here:b', kind: 'call', count: 2, last: 90, text: 'ship it' }];
-  const store = new Store();
-  expect(store.state.links).toBe(null);
-  store.push({ seq: 1, t: 100, kind: 'fleet.links', links, hour: { atlas: 2 }, unplaced: 1, fault: null });
-  expect(store.state.links).toEqual({ links, hour: { atlas: 2 }, unplaced: 1, fault: null });
-  store.push({ seq: 2, t: 101, kind: 'fleet.links', links: [], hour: {}, unplaced: 0, fault: 'the ledger is missing' });
-  expect(store.state.links.fault).toBe('the ledger is missing');
-  expect(seed(blank(), { fleet: { rows: [], failures: [], links: { links, hour: {}, unplaced: 0, fault: null } } }).links.links).toEqual(links);
-  expect(seed(blank(), { fleet: { rows: [], failures: [], links: null } }).links).toBe(null);
-  expect(seed(blank(), { fleet: { rows: [] } }).links).toBe(null); // an engine that does not send them yet
+  expect([store.state.lanes, store.state.lines.map((l) => l.text)]).toEqual([lanes(false, 1), ['hi']]);
 });
 
 test('a store holds no real state until it is loaded: the deck draws no card before that', () => {

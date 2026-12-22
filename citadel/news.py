@@ -85,16 +85,16 @@ class News:
         elif kind == "chat.answered":
             chat = event["chat"]
             self.silent.pop(chat, None)
-            told = self.engine.teller.told_since_answer(_name(chat))
+            told = self._told_itself(chat)
             if event["watched"] and not told:
-                self.engine.lanes.wait(self.engine.watchers.get(chat, self.engine.lanes.focused), f"{_name(chat)} answered: {quoted(event['head'])}")
+                self.engine.lanes.wait(self._lane_of(chat), f"{_name(chat)} answered: {quoted(event['head'])}")
             else:
                 self._add(chat, "finished", event["head"], not told and self._level_of(chat) == "all")
         elif kind == "chat.halted":
             self.silent.pop(event["chat"], None)
             level = self._level_of(event["chat"])
             asked = self.engine.ledger.watched(event["chat"])  # "tell me when this one answers" is owed the reason it does not
-            told = event["how"] in DONE and self.engine.teller.told_since_answer(_name(event["chat"]))
+            told = event["how"] in DONE and self._told_itself(event["chat"])
             self._add(event["chat"], event["how"], event["text"], not told and (asked or level == "all" or (level == "needs" and event["how"] not in DONE)))
         elif kind == "chat.renamed":
             old, now = event["chat"], event["now"]
@@ -108,6 +108,19 @@ class News:
             self._level_set(event["level"], event["chat"])
         if idle:
             self._since = time.monotonic()
+
+    def _shared(self, name: str) -> bool:
+        """Whether chats on two machines carry `name`: a message names its sender without the machine, so which one spoke cannot be told."""
+        return sum(row["name"] == name for row in self.engine.fleet.rows().values()) > 1
+
+    def _told_itself(self, chat: str) -> bool:
+        return self.engine.teller.told_since_answer(_name(chat)) and not self._shared(_name(chat))
+
+    def _lane_of(self, chat: str) -> str:
+        """The lane he asked for the chat's answer in; the focused one when that is closed since."""
+        lanes = self.engine.lanes
+        lane = self.engine.watchers.get(chat)
+        return lane if lane in {one["id"] for one in lanes.lanes} else lanes.focused
 
     def _changed(self, event: dict[str, Any]) -> None:
         chat, row = event["chat"], event["row"]
@@ -149,7 +162,7 @@ class News:
     def told(self, name: str) -> bool:
         """The chat called `name` tells him something itself: its finish still waiting here is the same news, and goes.
         One at work again speaks of a later turn. Whether one went."""
-        if any(row["name"] == name and row["state"] in ("working", "quiet") for row in self.engine.fleet.rows().values()):
+        if self._shared(name) or any(row["name"] == name and row["state"] in ("working", "quiet") for row in self.engine.fleet.rows().values()):
             return False
         gone = False
         for held in (self.loud, self.away):

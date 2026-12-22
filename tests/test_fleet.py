@@ -286,6 +286,7 @@ def told(journal, since=0):
     return short
 
 
+CUT_ASKING = 'T AskUserQuestion|{"questions":[{"question":"Caf\\u00'  # pfm cut it inside an escape
 ASKING = 'T AskUserQuestion|{"questions":[{"question":"By \\"month\\" or by week?","header":"x"},{"question":"And the ti'
 CHANGED = ["state"]
 HEARD = [  # (state in the first listing, status.last, watcher lines, what the journal tells)
@@ -293,6 +294,7 @@ HEARD = [  # (state in the first listing, status.last, watcher lines, what the j
     ("working", "A done", ["IDLE"], [("alpha", CHANGED, "idle"), ("answered", "alpha", None)]),
     ("idle", "A done", ["WORKING", "IDLE"], [("alpha", CHANGED, "working"), ("alpha", CHANGED, "idle"), ("answered", "alpha", 0.0)]),  # a turn shorter than a sample
     ("working", ASKING, ["IDLE"], [("alpha", CHANGED, "idle"), ("alpha", CHANGED, "blocked"), ("waits", "alpha", 'By "month" or by week? And the ti')]),
+    ("working", CUT_ASKING, ["IDLE"], [("alpha", CHANGED, "idle"), ("alpha", CHANGED, "blocked"), ("waits", "alpha", "Caf")]),
     ("working", "U and now?", ["IDLE"], [("alpha", CHANGED, "idle"), ("alpha", CHANGED, "blocked"), ("waits", "alpha", "")]),  # no answer ever written
     ("working", "A [turn aborted: interrupted]", ["IDLE"], [("alpha", CHANGED, "idle")]),
     ("working", 'T Bash|{"command":"make"}', ["BLOCKED"], [("alpha", CHANGED, "blocked"), ("waits", "alpha", "a go for its Bash call")]),
@@ -438,6 +440,22 @@ def test_a_listing_that_contradicts_the_watcher_long_enough_is_a_hang(watcher, m
         return [*found, watcher.disputed(60, {dispute})]
 
     assert asyncio.run(scene()) == [None, None, dispute, None]
+
+
+def test_a_chat_without_a_name_is_never_read_and_holds_up_no_other_chats_end(watcher, chats, journal):
+    chats.statuses = {"machine-one:alpha": status(session_id="s-1")}
+    nameless = "(unnamed x)"
+
+    async def scene():
+        await step(watcher, ([chat("machine-one", "alpha", "working"), chat("machine-one", nameless, "working")], []))
+        seen = journal.last_seq
+        chats.listings = [([chat("machine-one", nameless, "idle")], [])]
+        await watcher.refresh()
+        await asyncio.wait_for(watcher.settle(), 5)
+        return told(journal, seen)
+
+    assert asyncio.run(scene()) == [(nameless, CHANGED, "idle"), ("alpha", [], None), ("died", "alpha", "")]
+    assert not [e for e in events(journal) if e["kind"] == "error"]
 
 
 @pytest.mark.parametrize("by_tool", [False, True])

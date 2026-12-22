@@ -1,10 +1,16 @@
+import json
 import plistlib
+import re
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from citadel import app
+from citadel.signature import OPENING
+
+REPO = Path(app.__file__).parent.parent
 
 
 def git(repo, *argv):
@@ -34,6 +40,7 @@ def checkout(tmp_path):
         (["page/package.json"], [["bun", "install"], ["bun", "run", "build"]]),
         (["uv.lock", "page/src/main.js"], [["uv", "sync"], ["bun", "run", "build"]]),
         (["page/README.md"], []),
+        (app.EVERYTHING, [["uv", "sync"], ["bun", "install"], ["bun", "run", "build"]]),
     ],
 )
 def test_the_launcher_builds_only_what_changed(changed, steps):
@@ -48,7 +55,7 @@ def test_changes_are_read_from_git_between_the_engines_commit_and_head(checkout)
     assert app.head(checkout) != first
     assert sorted(app.changed_files(checkout, first, app.head(checkout))) == ["page/src/main.js", "uv.lock"]
     assert app.changed_files(checkout, app.head(checkout), app.head(checkout)) == []
-    assert app.changed_files(checkout, "0" * 40, app.head(checkout)) == ["uv.lock", "page/src/"]  # unknown commit: build all
+    assert app.changed_files(checkout, "0" * 40, app.head(checkout)) == app.EVERYTHING  # unknown commit
 
 
 def test_a_worktree_resolves_to_the_checkout_that_owns_it(checkout, tmp_path):
@@ -80,3 +87,15 @@ def test_install_writes_a_bundle_with_icon_and_launcher(checkout, tmp_path):
     assert f'cd "{checkout}" || exit 1' in launcher.read_text().splitlines()
     assert not any("CITADEL_STATE" in line for line in launcher.read_text().splitlines())
     assert (contents / "Resources" / "Citadel.icns").read_bytes()[:4] == b"icns"
+
+
+def test_the_engine_and_both_plugins_carry_one_version():
+    plugin = REPO / "plugins" / "citadel"
+    versions = {str(file.relative_to(REPO)): json.loads(file.read_text(encoding="utf-8"))["version"] for file in sorted(plugin.glob(".*-plugin/plugin.json"))}
+    kept = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+    assert versions == {"plugins/citadel/.claude-plugin/plugin.json": kept, "plugins/citadel/.codex-plugin/plugin.json": kept}
+
+
+def test_the_plugin_knows_a_message_by_the_signature_the_engine_writes():
+    source = (REPO / "plugins" / "citadel" / "src" / "message.ts").read_text(encoding="utf-8")
+    assert re.findall(r"^export const SIGNATURE = (.*);$", source, re.M) == [json.dumps(OPENING, ensure_ascii=False)]

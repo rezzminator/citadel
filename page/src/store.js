@@ -29,10 +29,8 @@ export function blank() {
     byId: new Map(), // line id -> line
     running: new Map(), // deed line id -> line, while the deed runs
     usage: null,
-    usages: [], // {t, window} per turn, for the memory trace
+    readings: [], // the last three `usage` windows
     rows: new Map(), // chat id -> fleet row
-    failures: new Map(), // machine -> error text
-    links: null, // the last `fleet.links`: {links, hour, unplaced, fault}; null = not told
     frontier: new Map(), // lane -> {goals: Map(n -> item), decisions, findings, done, waiting, next: string | null}
     orders: new Map(), // n -> text
     memories: new Map(), // name -> {name, line, about, t}
@@ -40,8 +38,6 @@ export function blank() {
     answers: new Map(), // chat -> {t, head, chars, seconds}
     sent: new Map(), // chat -> [{t, text}]
     watches: new Set(),
-    unheard: new Map(), // chat -> answers that arrived while no call was open
-    point: null,
     anchors: 0,
     heard: 0, // when the owner last finished speaking or typing: the start of every lag
     replied: false, // the voice has spoken since then, or had news to pass on instead
@@ -64,8 +60,6 @@ export function frontierOf(state, lane) {
 }
 
 const TOUCH = new Set(['chat_read', 'chat_status', 'chat_send', 'chat_rename']);
-
-const open = (state) => state.call !== null && state.call.end === null;
 
 // The context window of the call on show: its own record, else its model's in the settings; 0 when unknown.
 export function context(state) {
@@ -122,7 +116,6 @@ export function fold(state, ev) {
       state.call = { id: c, lane: ev.lane ?? 'main', mode: ev.mode, model: ev.model, voice: ev.voice, adapter: ev.adapter, context: ev.context, trigger: ev.trigger, start: ev.t, end: null, reason: null, session: 'connecting', detail: null };
       state.speaking = { user: false, voice: false };
       state.usage = null;
-      state.usages = [];
       state.readings = [];
       state.touched = new Set();
       line(state, `c:${c}`, { kind: 'call', t: ev.t, on: true, mode: ev.mode, model: ev.model, voice: ev.voice });
@@ -199,7 +192,6 @@ export function fold(state, ev) {
       const it = state.byId.get(id) ?? line(state, id, { kind: 'deed', t: ev.t, tool: ev.tool, args: {}, chat: null, lag: null });
       Object.assign(it, { running: false, ok: ev.ok, seconds: ev.seconds, result: ev.result, full: ev.full, error: ev.error });
       state.running.delete(id);
-      if (ev.ok && it.chat && ev.tool === 'chat_read') state.unheard.delete(it.chat);
       if (ev.ok && it.chat && ev.tool === 'chat_send') {
         const list = state.sent.get(it.chat) ?? [];
         list.push({ t: ev.t, text: String(it.args.prompt ?? '') });
@@ -209,10 +201,9 @@ export function fold(state, ev) {
     }
     case 'usage':
       // one reading spikes after a tool read and falls back: the gauge holds the lowest of the last three, as compaction does
-      state.readings = [...(state.readings ?? []), ev.window].slice(-3);
+      state.readings = [...state.readings, ev.window].slice(-3);
       const held = Math.min(...state.readings);
       state.usage = { prompt: ev.prompt, completion: ev.completion, reasoning: ev.reasoning, audio_in: ev.audio_in, audio_out: ev.audio_out, window: held };
-      state.usages.push({ t: ev.t, window: held });
       break;
     case 'lanes':
       state.lanes = { lanes: ev.lanes, focused: ev.focused, muted: ev.muted };
@@ -255,42 +246,31 @@ export function fold(state, ev) {
       break;
     }
     case 'chat.renamed': {
-      for (const kept of [state.gists, state.sent, state.answers, state.unheard]) {
+      for (const kept of [state.gists, state.sent, state.answers]) {
         if (!kept.has(ev.chat)) continue;
         kept.set(ev.now, kept.get(ev.chat));
         kept.delete(ev.chat);
       }
       for (const kept of [state.watches, state.touched]) if (kept.delete(ev.chat)) kept.add(ev.now);
       for (const one of memoriesOf(state, ev.chat)) one.about = parts(ev.now)[1];
-      if (state.point === ev.chat) state.point = ev.now;
       break;
     }
     case 'watch':
       if (ev.on) state.watches.add(ev.chat);
       else state.watches.delete(ev.chat);
       break;
-    case 'point':
-      state.point = ev.chat;
-      break;
     case 'fleet.snapshot':
       state.rows = new Map(ev.chats.map((row) => [row.id, row]));
-      state.failures = new Map(ev.failures.map((f) => [f.machine, f.error]));
       break;
     case 'fleet.change':
       if (ev.row) state.rows.set(ev.chat, ev.row);
       else state.rows.delete(ev.chat);
       break;
     case 'fleet.fault':
-      if (ev.error === null) state.failures.delete(ev.machine);
-      else state.failures.set(ev.machine, ev.error);
       line(state, `f:${ev.seq}`, { kind: 'fault', t: ev.t, machine: ev.machine, error: ev.error });
-      break;
-    case 'fleet.links':
-      state.links = { links: ev.links, hour: ev.hour, unplaced: ev.unplaced, fault: ev.fault };
       break;
     case 'chat.answered':
       state.answers.set(ev.chat, { t: ev.t, head: ev.head, chars: ev.chars, seconds: ev.seconds });
-      if (!open(state)) state.unheard.set(ev.chat, (state.unheard.get(ev.chat) ?? 0) + 1);
       if (heeded(state, ev)) line(state, `r:${ev.seq}`, { kind: 'answered', t: ev.t, chat: ev.chat, head: ev.head, chars: ev.chars, seconds: ev.seconds, watched: ev.watched });
       break;
     case 'quota':
@@ -322,17 +302,11 @@ export function plain(text) {
 export function seed(state, api) {
   if (!api) return state;
   if (api.engine) state.engine = api.engine;
-  if (api.fleet) {
-    state.rows = new Map((api.fleet.rows ?? []).map((row) => [row.id, row]));
-    state.failures = new Map((api.fleet.failures ?? []).map((f) => [f.machine, f.error]));
-    state.links = api.fleet.links ?? null;
-  }
+  if (api.fleet) state.rows = new Map((api.fleet.rows ?? []).map((row) => [row.id, row]));
   const led = api.ledger;
   if (led) {
     state.orders = new Map((led.orders ?? []).map((o) => [o.n, o.text]));
     state.watches = new Set((led.watches ?? []).map((w) => w.chat));
-    // the ledger is the truth for what was not heard: its counts replace the folded ones
-    state.unheard = new Map(Object.entries(led.storylines ?? {}).filter(([, story]) => story.unheard).map(([chat, story]) => [chat, story.unheard]));
     for (const [chat, story] of Object.entries(led.storylines ?? {})) {
       if (story.gist) state.gists.set(chat, { text: story.gist.text, t: story.gist.t, shared: story.gist.shared });
       if (story.sent?.length) state.sent.set(chat, story.sent.map((s) => ({ t: s.t, text: s.text })));
@@ -408,7 +382,10 @@ export class Store {
   // One event as it happens.
   push(ev) {
     this.events.push(ev);
-    if (this.at !== null) return; // looking at an earlier moment: kept, shown on return
+    if (this.at !== null) {
+      if (ev.kind === 'lanes') this.state.lanes = { lanes: ev.lanes, focused: ev.focused, muted: ev.muted };
+      return; // looking at an earlier moment: kept, shown on return
+    }
     fold(this.state, ev);
     this.emit(ev, true);
   }
@@ -435,8 +412,12 @@ export class Store {
     if (!seeded) seed(state, this.base);
     // an earlier moment keeps its folded fleet; the settings always come, as a call written before `context` needs its model's
     if (this.at !== null && this.base) seed(state, { settings: this.base.settings, ...(state.rows.size === 0 ? { fleet: this.base.fleet } : {}) });
-    // the engine tells the messages only when they change: a call in which none did has them from before it
-    if (this.at !== null) state.links ??= this.base?.fleet?.links ?? null;
+    // the tabs and Mute are controls, not history: they stay as they are now
+    if (this.at !== null && this.base?.lanes) {
+      state.lanes = this.base.lanes;
+      const newest = this.events.findLast((ev) => ev.kind === 'lanes' && ev.seq > this.base.seq);
+      if (newest) fold(state, { kind: 'lanes', lanes: newest.lanes, focused: newest.focused, muted: newest.muted });
+    }
     this.state = state;
     this.emit({ kind: 'reset' }, false);
   }

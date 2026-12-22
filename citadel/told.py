@@ -60,6 +60,7 @@ def sentence(found: dict[str, Any]) -> str:
 class Told:
     def __init__(self, state: Path):
         self.dir = Path(state) / "told"
+        self.unread: set[str] = set()  # files that cannot be read, each named in the log once
 
     def keep(self, text: str, sender: str, session: str | None = None) -> str:
         """Writes the message down and returns its id; one still waiting with the same words from the same sender is
@@ -105,7 +106,9 @@ class Told:
             except FileNotFoundError:  # pruned meanwhile
                 continue
             except ValueError as error:
-                logger.error(f"a chat's message cannot be read ({path}): {error}")
+                if path.stem not in self.unread:  # once: the queue looks twice a second
+                    self.unread.add(path.stem)
+                    logger.error(f"a chat's message cannot be read ({path}): {error}")
         return sorted(found, key=lambda one: (one["t"], one["id"]))
 
     def prune(self) -> None:
@@ -131,7 +134,7 @@ def handed_words(message: dict[str, Any]) -> str:
 
 class Teller:
     """`engine` holds journal, lanes, news, call and state. What the voice holds (`now`) is a message, or a line of news
-    ({"id": None, "text", "lane", "lines", "items", "late", "names"}), whose parts stay on disk until the voice begins it."""
+    ({"id": None, "text", "said" (the text without its opening), "lane", "lines", "items", "late", "names"}), whose parts stay on disk until the voice begins it."""
 
     def __init__(self, engine: Any):
         self.engine, self.store = engine, Told(engine.state)
@@ -152,7 +155,7 @@ class Teller:
     def start(self) -> None:
         self.store.prune()
         for one in self.store.all():
-            if not one.get("answered", True):  # its chat has not finished since: that answer stays unannounced over a restart
+            if "lane" in one and not one.get("answered", True):  # no lane: not taken in yet, take_in judges it; its chat has not finished since: that answer stays unannounced over a restart
                 self._told.add(one["sender"])
             if one["state"] == "begun":  # the engine died while the voice was saying it: said once, never again
                 self._set(one, "spoken", "the call ended while it was being said")
@@ -182,7 +185,7 @@ class Teller:
         `ended`: the chat whose answer is being judged now, which its new message belongs to."""
         from citadel.lanes import sent_from
 
-        if {path.stem for path in self.store.dir.glob("t_*.json")} <= self._seen:
+        if {path.stem for path in self.store.dir.glob("t_*.json")} <= self._seen | self.store.unread:
             return
         for one in self.store.all():
             if one["id"] in self._seen:
@@ -261,7 +264,7 @@ class Teller:
         if one is None:
             call.returned = False
             return
-        key = (one["id"] or one["text"], call.id)
+        key = (one["id"] or one["said"], call.id)
         self._call, self._handed, self._begun = call, time.monotonic(), 0.0
         self._cut, self._he_spoke, self._words, self._call_id = None, False, {}, call.id
         self._tries[key] = self._tries.get(key, 0) + 1
@@ -289,11 +292,11 @@ class Teller:
             lines, items = [], waits
         if not (lines or items):
             return None
-        text = (AWAY if late else SAY) + news.line(items, lines, late)
-        if self._tries.get((text, call.id), 0) >= TRIES:
+        said = news.line(items, lines, late)
+        if self._tries.get((said, call.id), 0) >= TRIES:
             return None
         names = [chat.partition(":")[2] for chat in items] + [line.partition(" answered: ")[0] for line in lines if " answered: " in line]
-        return {"id": None, "text": text, "lane": call.lane, "lines": lines, "items": items, "late": late, "names": names}
+        return {"id": None, "text": (AWAY if late else SAY) + said, "said": said, "lane": call.lane, "lines": lines, "items": items, "late": late, "names": names}
 
     def _on(self, event: dict[str, Any]) -> None:
         """What the call's events say of what the voice holds."""

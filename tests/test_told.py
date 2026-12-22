@@ -266,6 +266,32 @@ def test_a_chats_words_cannot_make_the_voice_act_until_he_speaks(engine, ear, mo
     assert told.handed_words({"t": 0, "sender": "alpha", "text": "a >>> b"}).count(">>>") == 1
 
 
+def test_a_deed_running_when_he_changes_tab_does_not_silence_the_next_one(engine):
+    with TestClient(app_make(engine)) as client:
+        ask(client)
+        before = engine.call.id
+        engine.journal.append("deed.start", call=before, deed=9, tool="fleet", args={}, chat=None)
+        client.post("/api/lanes", json={"name": "Builds"}, headers=HEADERS)
+        engine.journal.append("deed.end", call=before, deed=9, tool="fleet", ok=True, seconds=0.0, result="", full=None, error=None)
+        message = tell(client, "Done.", "alpha").json()["id"]
+        poll(lambda: where(client, message)["state"] == "spoken", "the message being said in the new tab")
+        assert engine.call.id != before
+
+
+def test_a_message_file_that_cannot_be_read_is_named_in_the_log_once_and_the_others_are_said(tmp_path):
+    from loguru import logger
+
+    store, logged = told.Told(tmp_path), []
+    message = store.keep("Done.", "alpha")
+    (store.dir / "t_0bad.json").write_text("{", encoding="utf-8")
+    sink = logger.add(logged.append, format="{message}")
+    try:
+        found = [[one["id"] for one in store.all()] for _ in range(3)]
+    finally:
+        logger.remove(sink)
+    assert (found, len(logged), store.unread) == ([[message]] * 3, 1, {"t_0bad"})
+
+
 def test_an_answer_goes_to_the_lane_whose_voice_instructed_the_chat(engine):
     with TestClient(app_make(engine)) as client:
         ask(client)
@@ -455,16 +481,25 @@ def test_a_line_the_voice_never_says_is_handed_over_three_times_a_call_and_kept(
 
     asyncio.run(looks())
     assert (len(passed), list(engine.news.loud)) == (told.TRIES, ["mac:gamma"])
+    engine.call.returned = True  # the same line, opened as held for him, is no new one
+    asyncio.run(looks())
+    assert len(passed) == told.TRIES
 
 
 @pytest.mark.parametrize("watched", [True, False])
-@pytest.mark.parametrize("order", ["message first", "finish first", "restart between"])
+@pytest.mark.parametrize("order", ["message first", "finish first", "restart between", "kept while down"])
 def test_a_chat_that_told_him_itself_has_its_finish_said_by_nobody_and_its_next_one_is(make, ear, order, watched):
     engine = make()
+    if order == "kept while down":  # its finish waits already as the engine that finds the message starts
+        with TestClient(app_make(engine)) as client:
+            finished(client, engine, "alpha", "All done", watched)
+        engine.teller.store.keep("It is done.", "alpha")
+        engine = make()
     with TestClient(app_make(engine)) as client:
         if order == "finish first":
             finished(client, engine, "alpha", "All done", watched)
-        tell(client, "It is done.", "alpha")
+        if order != "kept while down":
+            tell(client, "It is done.", "alpha")
         if order == "message first":
             finished(client, engine, "alpha", "All done", watched)
         if order != "restart between":

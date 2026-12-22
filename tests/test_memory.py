@@ -79,7 +79,7 @@ def test_a_reset_empties_the_lane_sets_its_items_aside_and_marks_where_the_new_c
     aside = [json.loads(path.read_text())["goals"][0]["title"] for path in (tmp_path / "memory" / "reset").glob("main.*.json")]
     assert aside == ["Ship lanes"]
     assert [(e["lane"], e["items"]) for e in journal.read() if e["kind"] == "memory.reset"] == [("main", 1)]
-    assert list(store.all()) == ["main", "other"]  # what was set aside is no lane
+    assert list(store.all(["main", "other"])) == ["main", "other"]
 
 
 def test_an_older_compaction_result_leaves_what_was_changed_after_it_began(store, monkeypatch):
@@ -220,6 +220,23 @@ def test_run_asks_the_text_model_once_applies_its_ops_and_returns_the_wake(engin
     assert store.view("main")["compacted_seq"] == 9  # the journal's last event before the text call
 
 
+@pytest.mark.parametrize(("start", "kept"), [("He:", (["Split export"], ["Weekly"])), ("Chat:", ([], [])), ("News:", ([], []))])
+def test_a_wish_or_a_ruling_that_rests_on_a_chats_line_is_none_of_his(engine, journal, store, start, kept):
+    talk(journal, "c-1")
+
+    async def model(key, system, user, schema, think=None):
+        engine.adapter.texts.append((system, user, schema))
+        if schema is not compaction.SCHEMA:
+            return {"write": []}
+        line = numbered(engine, start)
+        return answered(wishes=[row(asked=line)], rulings=[{"n": 0, "title": "Weekly", "text": "Always by week.", "line": line}])
+
+    engine.adapter.text = model
+    asyncio.run(compaction.run(engine, "main"))
+    held = store.view("main")
+    assert ([g["title"] for g in held["goals"]], [d["title"] for d in held["decisions"]]) == kept
+
+
 def test_a_second_compaction_sends_only_what_came_after_the_first(engine, journal):
     talk(journal, "c-1")
     asyncio.run(compaction.run(engine, "main"))
@@ -228,12 +245,15 @@ def test_a_second_compaction_sends_only_what_came_after_the_first(engine, journa
     assert asked(engine)[1][1].endswith("Transcript since it was last updated:\n1 He: And by year.")
 
 
-def test_a_failed_text_call_is_journaled_and_raises_and_leaves_the_frontier_alone(engine, journal, store):
+@pytest.mark.parametrize(("answer", "said"), [(RuntimeError("429 quota"), "RuntimeError: 429 quota"), ({"wishes": [{"title": "no number"}]}, "KeyError: 'n'")])
+def test_a_text_call_that_fails_or_answers_out_of_form_is_journaled_and_raises_and_leaves_the_frontier_alone(engine, journal, store, answer, said):
     async def refuse(key, system, user, schema, think=None):
-        raise RuntimeError("429 quota")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     engine.adapter.text = refuse
-    with pytest.raises(CompactionFailed, match="compaction of lane main failed: RuntimeError: 429 quota"):
+    with pytest.raises(CompactionFailed, match=f"compaction of lane main failed: {said}"):
         asyncio.run(compaction.run(engine, "main"))
     errors = [e for e in journal.read() if e["kind"] == "error"]
     assert [(e["where"], e["text"]) for e in errors] == [("compaction", "My notes of this talk are not updated yet: something went wrong. I try again by myself.")]

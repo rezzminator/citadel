@@ -20,7 +20,6 @@ SETTLE = 8.0  # seconds a compaction that is done waits for the memories
 TEXTS_CAP = 30_000  # characters of whole memories the call is given, newest use first
 FORGOTTEN_SHOWN = 50
 MIN_QUOTE = 8
-_running: set[asyncio.Task] = set()  # a task nobody holds may be collected before it ends
 
 SYSTEM = f"""You keep the lasting memories of Citadel, a voice assistant, about its owner, who runs a fleet of coding-agent chats through it. Every later conversation starts with one line per memory, and Citadel opens a memory's full text when it needs it. The aim: the owner never says the same thing twice.
 
@@ -117,13 +116,16 @@ async def _run(engine: Any, lane: str, since: int) -> None:
 
 
 def start(engine: Any, lane: str) -> asyncio.Task:
+    """One look a lane at a time: while the last one still waits on the provider, it is that one."""
+    if running := engine.memories.looks.get(lane):
+        return running
     frontier, heard = engine.memory.view(lane), engine.memories.heard()
     since = max(heard.get(lane, frontier["compacted_seq"]), frontier["reset_seq"])
     if lane not in heard:  # kept before the call, so a first one that fails is made good
         engine.memories.heard_set(lane, since)
     task = asyncio.ensure_future(_run(engine, lane, since))
-    _running.add(task)
-    task.add_done_callback(_running.discard)
+    engine.memories.looks[lane] = task
+    task.add_done_callback(lambda done: engine.memories.looks.pop(lane, None))
     return task
 
 

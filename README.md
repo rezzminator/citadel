@@ -153,9 +153,9 @@ each part is.
   its own, on a port of its own, and breaks its microphone in every way above.
   Each run prints heard, answered, the median time to the answer and its tokens;
   the first failed run is the last. It needs a built page and spends about
-  85,000 tokens and 13 minutes a run; part names run only those. While your own
-  engine runs, pass `--respect {its state folder}/journal`: no run starts, and no
-  further sentence is said, while a call is open there.
+  85,000 tokens and 13 minutes a run; part names run only those. No run starts,
+  and no further sentence is said, while a call is open in your own engine
+  (`--respect {its state folder}/journal` when that is not the default one).
 
 ## The window and the app
 
@@ -173,8 +173,8 @@ each part is.
   starts is that one too, until `citadel install` ran: from then on it is the one
   `install` was run from. When the engine already runs that checkout's HEAD
   commit (recorded in `engine.json`) it raises the window; otherwise it runs
-  `uv sync` if `uv.lock` or `pyproject.toml` changed and `bun run build` if
-  the page sources changed since the engine's commit, then restarts the engine
+  `uv sync` if `uv.lock` or `pyproject.toml` changed, `bun install` if the
+  page's dependencies changed and `bun run build` if the page changed since the engine's commit, then restarts the engine
   (a call carries on) or starts one. The launcher logs to `{state}/app.log`.
 
 ## What the voice can do
@@ -327,9 +327,9 @@ settings. The tests ship a fake adapter as an example.
 
 - Python tests: `uv run pytest -q`
 - The voice's exam: `uv run python tests/exam.py [WORDS]` types his kinds of
-  sentence to the real model and judges the tools it runs. While your own engine
-  runs, pass `--respect {its state folder}/journal`, as for the hearing's exam: it
-  does not start, and types no further sentence, while a call is open there. It
+  sentence to the real model and judges the tools it runs. As the hearing's
+  exam, it does not start, and types no further sentence, while a call is open in
+  your own engine. It
   exits non-zero when no sentence holds `WORDS`. It spends about
   150,000 tokens on the key, so pytest does not run it: run it after a change to
   `citadel/voice.md`, `citadel/voice_tools.md`, a tool or an adapter.

@@ -451,7 +451,7 @@ def test_the_fleet_map_puts_the_liveliest_project_first_and_says_who_messaged_wh
         '  builder started helper, last 07:53: <<<Look at the cart.>>>'
     ), text
     journal.append("fleet.links", **fleet_links(fault="pfm's message ledger is missing: /p/pfm.db"))
-    assert ledger.fleet_map(rows, now=now, history=False).endswith("\nMessages between chats unknown: pfm's message ledger is missing: /p/pfm.db")
+    assert ledger.fleet_map(rows, now=now, history=False).endswith("\nMessages between chats unknown: pfm's record of them could not be read.")
 
 
 def test_a_map_of_25_chats_fits_2500_characters_its_oldest_links_giving_way(journal, ledger):

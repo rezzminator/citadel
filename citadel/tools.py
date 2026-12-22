@@ -33,6 +33,7 @@ from citadel.ledger import ago, history_on
 from citadel.news import LEVELS as NEWS_LEVELS
 from citadel.news import LIFT
 from citadel.signature import HERE, signed
+from citadel.told import quoted
 
 HISTORY_ENTRIES = 6
 OUTLINE_ENTRIES = 150
@@ -152,7 +153,7 @@ async def chat_read(ctx: Ctx, chat: str = "", what: str = "last", start: int = 0
         answer = await ctx.chats.last(chat_id)
         row = ctx.fleet.rows().get(chat_id)
         prefix = STILL_WORKING + "\n\n" if row and row["state"] in ("working", "quiet") else ""
-        return cut(prefix + answer, chat_id)
+        return cut(prefix + quoted(answer), chat_id)
     if what not in ("entries", "outline"):
         return _failed(f"what must be last, entries or outline, not {what!r}.", chat_id)
     entries = await _numbered(ctx, chat_id)
@@ -169,7 +170,7 @@ async def chat_read(ctx: Ctx, chat: str = "", what: str = "last", start: int = 0
         lines = [_line(number, entry, OUTLINE_TEXT) for number, entry in shown]
     else:
         lines = [_line(number, entry, None) for number, entry in shown]
-    return cut("\n".join([head, *lines]), chat_id)
+    return cut("\n".join([head, quoted("\n".join(lines))]), chat_id)
 
 
 async def _numbered(ctx: Ctx, chat_id: str) -> list[tuple[int, dict[str, Any]]]:
@@ -237,7 +238,7 @@ async def chat_search(ctx: Ctx, words: str = "", chat: str = "") -> Result:
     head = f"{len(hits)} of {_name(chat_id)}'s {len(entries)} entries hold “{words}”" + (
         f"; the newest {SEARCH_HITS} first:" if len(hits) > SEARCH_HITS else ", newest first:"
     )
-    return cut("\n".join([head, *(_snippet(number, entry, terms) for number, entry in hits[:SEARCH_HITS])]), chat_id)
+    return cut("\n".join([head, quoted("\n".join(_snippet(number, entry, terms) for number, entry in hits[:SEARCH_HITS]))]), chat_id)
 
 
 async def _search_every_chat(ctx: Ctx, terms: list[str], words: str) -> Result:
@@ -261,7 +262,7 @@ async def _search_every_chat(ctx: Ctx, terms: list[str], words: str) -> Result:
     lines = [f"{len(holding)} of {len(rows)} chats hold “{words}”" + (":" if holding else ".")]
     for chat_id, hits in holding:
         lines.append(f"{chat_id} · {len(hits)} {'entry' if len(hits) == 1 else 'entries'}")
-        lines += [f"  {_snippet(number, entry, terms)}" for number, entry in hits[:SEARCH_CHATS_HITS]]
+        lines += [f"  {quoted(_snippet(number, entry, terms))}" for number, entry in hits[:SEARCH_CHATS_HITS]]
     if unread:
         lines.append(f"Could not read: {', '.join(unread)}.")
     return cut("\n".join(lines))
@@ -488,6 +489,9 @@ _WHO = {
 }
 
 
+_CHATS_OWN = ("chat.answered", "chat.told", "chat.halted", "deed.end")  # journal lines that hold a chat's words
+
+
 @_safe
 async def recall(ctx: Ctx, query: str = "") -> Result:
     hits = await asyncio.to_thread(ctx.journal.search, query)
@@ -495,7 +499,7 @@ async def recall(ctx: Ctx, query: str = "") -> Result:
     if not (hits or memories):
         return Result("Nothing in the journal or your memories matches that.")
     lines = memories + [
-        f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(hit['t']))} {_WHO.get(hit['kind'], hit['kind'])}: {hit['text']}"
+        f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(hit['t']))} {_WHO.get(hit['kind'], hit['kind'])}: {quoted(hit['text']) if hit['kind'] in _CHATS_OWN else hit['text']}"
         for hit in hits
     ]
     return cut("\n".join(lines))

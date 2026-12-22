@@ -340,6 +340,14 @@ def parse_watch(line: str) -> tuple[str, str, str | None, dict[str, str]]:
     return word, rest, "error" if state == "idle" and "error" in fields else state, fields
 
 
+def _unescaped(text: str) -> str:
+    """The words of a JSON string's inside, which pfm may have cut within an escape."""
+    try:
+        return json.loads(f'"{text}"', strict=False)
+    except ValueError:
+        return re.sub(r"\\u?[0-9a-fA-F]{0,4}", " ", text).strip()
+
+
 def asks(status_object: dict[str, Any]) -> tuple[str, str]:
     """What the end of a resting chat's transcript says: ("finished", ""), ("waits", its question), ("stopped", "") by
     him, ("open", what it waits for) for a turn whose end is not written: a dialog, or a transcript running late, or
@@ -351,7 +359,7 @@ def asks(status_object: dict[str, Any]) -> tuple[str, str]:
     if role == "T":
         tool, _, given = text.partition("|")
         if tool == "AskUserQuestion":
-            return "waits", " ".join(json.loads(f'"{question}"') for question in _QUESTION.findall(given))
+            return "waits", " ".join(map(_unescaped, _QUESTION.findall(given)))
         return "open", f"a go for its {tool} call"
     if text.startswith(("[turn aborted", "[Request interrupted")) or (role == "U" and text.startswith(("<", "/"))):
         return "stopped", ""

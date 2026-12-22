@@ -69,7 +69,7 @@ const act = {
     await line.start();
     // A call the page opened by itself may have no click behind it yet: the browser holds
     // its sound until the first one, so the first click or key anywhere lets it out.
-    if (ctx.state === 'suspended') {
+    if (ctx.state === 'suspended' && !line.denied) { // a refused microphone keeps its own banner
       hud.banner('Click anywhere to hear Citadel.', false); // calm: nothing is broken
       const free = () => {
         ctx.resume();
@@ -223,6 +223,11 @@ store.on((ev, state, isLive) => {
   else if (shown && (ev.kind === 'reset' || ev.kind === 'user.words' || ev.kind === 'user.typed' || ev.kind === 'voice.words')) {
     const last = state.lines.findLast((l) => (l.kind === 'user' || l.kind === 'voice') && l.text);
     if (last) remember(shown, { who: last.kind, text: last.text.slice(-320) });
+  }
+  if (held && ev.kind === 'chat.renamed' && ev.chat === held) {
+    held = ev.now;
+    scene?.select(held);
+    hud.select(held, now());
   }
   const touches = ev.kind === 'reset' || ev.kind === 'fleet.snapshot' || ev.kind === 'fleet.fault' || ((ev.kind === 'fleet.change' || ev.kind === 'memory.gist' || ev.kind === 'watch') && ev.chat === held);
   if (held && touches) hud.select(held, now());
@@ -382,5 +387,5 @@ start().then(() => {
   layout();
   requestAnimationFrame(frame);
 });
-if (mode === 'live' && key) report(window, (body) => api.request('POST', '/api/window', body).catch(() => {})); // the next start opens the window here
+if (mode === 'live' && key) report(window, (body, leaving) => api.request('POST', '/api/window', body, leaving).then(() => true, () => false)); // the next start opens the window here
 window.citadel = { store, scene, deck, player: () => player }; // for looking inside from the console

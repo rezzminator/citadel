@@ -473,7 +473,7 @@ def app_make(engine: Engine) -> FastAPI:
             "hearing": engine.hearing.view(),
             "fleet": {"rows": list(engine.fleet.rows().values()), "failures": engine.fleet.failures(), "links": engine.links.view()},
             "ledger": engine.ledger.state,
-            "frontier": engine.memory.all(),
+            "frontier": engine.memory.all([lane["id"] for lane in engine.lanes.lanes]),
             "memories": memories_view(),
             "lanes": engine.lanes.view(),
             "settings": engine.settings_view(),

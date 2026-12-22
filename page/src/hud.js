@@ -140,6 +140,11 @@ export class Hud {
     const used = state.usage && size ? state.usage.window / size : 0;
     e.memory.textContent = `Memory ${state.usage && size ? `${(used * 100).toFixed(used < 0.1 ? 1 : 0)}%` : '—'} · ${state.orders.size} orders · ${state.memories.size} memories`;
     this.limit(state, now);
+    if (this.popped === 'memory') {
+      const shown = e.pop.querySelector('.frontier');
+      const kept = this.frontier(state);
+      if (shown && shown.outerHTML !== kept.outerHTML) shown.replaceWith(kept); // only when it moved: a title being read on hover stays
+    }
     const realU = signal.real('user');
     const realV = signal.real('voice');
     e.signal.textContent = realU && realV ? 'the heart lights with both voices’ real audio' : realV || realU ? `the heart lights with ${realV ? 'the voice’s' : 'your'} real audio; the other side is drawn from its words` : 'no audio here: the heart lights with the words as they arrive';
@@ -169,7 +174,7 @@ export class Hud {
 
   // The focused lane's frontier: each section's numbered titles (the text on hover), then its next line.
   frontier(state) {
-    const kept = frontierOf(state, state.focused ?? 'main');
+    const kept = frontierOf(state, state.lanes.focused);
     return h('div', { class: 'frontier' }, SECTIONS.filter((s) => kept[s].size).map((s) => h('section', { class: s }, h('h4', {}, `${s[0].toUpperCase()}${s.slice(1)} (${kept[s].size})`), h('ul', {}, [...kept[s]].map(([n, item]) => h('li', { title: item.text }, h('i', {}, `[${n}]`), item.title))))), kept.next ? h('p', { class: 'note next' }, `Next: ${kept.next}`) : null, SECTIONS.every((s) => !kept[s].size) && !kept.next ? h('p', { class: 'note' }, 'The voice has kept nothing in this conversation yet.') : null);
   }
 

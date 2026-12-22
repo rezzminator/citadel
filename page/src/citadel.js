@@ -59,6 +59,8 @@ export class Citadel {
     canvas.addEventListener('webglcontextrestored', () => {
       document.body.classList.remove('flat');
       this.model = this.lost;
+      this.model?.setSize(this.screen.w, this.screen.h, Math.min(devicePixelRatio, 2)); // the window may have changed meanwhile
+      this.shown();
       this.dirty = true;
       this.onFault(null);
     });
@@ -135,14 +137,16 @@ export class Citadel {
     this.tags.style.clipPath = `inset(${free.y}px ${Math.max(0, w - free.x - free.w)}px ${Math.max(0, h - free.y - free.h)}px ${free.x}px)`;
     this.view = { k: 1, x: 0, y: 0 };
     this.goal = { k: 1, x: 0, y: 0 };
+    this.slid = 0;
     this.focus = null;
     this.dirty = true;
   }
 
   // A panel over the view's right side: the held chat is slid out from under it, and back once it is gone.
   uncover(cover) {
-    if (cover === this.cover) return;
+    if (cover === this.cover && this.held === this.slidFor) return;
     this.cover = cover;
+    this.slidFor = this.held;
     if (this.slid) this.goal = { ...this.goal, x: this.goal.x + this.slid };
     this.slid = 0;
     const spot = this.spots?.get(this.held);
@@ -221,7 +225,7 @@ export class Citadel {
         if (!spot.named) continue;
         const name = el('button', `name k${spot.chat.kind}${spot.chat.id === this.held ? ' held' : ''}`, spot.chat.name);
         name.dataset.chat = spot.chat.id;
-        name.title = `${spot.chat.name} · ${['idle', 'working', 'waits on you', 'dead', 'quiet'][spot.chat.kind]}`;
+        name.title = `${spot.chat.name} · ${spot.chat.state === 'error' ? 'stopped on an error' : ['idle', 'working', 'waits on you', 'dead', 'quiet'][spot.chat.kind]}`;
         this.names.set(spot.chat.id, name);
         rows.push(name);
         name.at = { x: spot.nameX, y: spot.nameY ?? spot.y };
@@ -320,6 +324,7 @@ export class Citadel {
   // Goes to a project: its slab takes the middle of the view, with every name on it.
   go(key) {
     this.focus = key;
+    this.slid = 0; // the goal set here is no longer a slid one
     this.dirty = true;
     if (key === null) {
       this.goal = { k: 1, x: 0, y: 0 };
@@ -373,6 +378,7 @@ export class Citadel {
       ev.preventDefault();
       const k = Math.max(1, Math.min(3.5, this.goal.k * Math.exp(-ev.deltaY * 0.0016)));
       const s = k / this.goal.k;
+      if (k === 1) this.slid = 0;
       this.goal = k === 1 ? { k: 1, x: 0, y: 0 } : { k, x: ev.clientX - (ev.clientX - this.goal.x) * s, y: ev.clientY - (ev.clientY - this.goal.y) * s };
     };
     for (const node of [this.canvas, this.tags]) {

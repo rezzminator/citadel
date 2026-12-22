@@ -130,7 +130,6 @@ class Fleet:
             if row is None:
                 row = self._rows[chat["id"]] = {**chat, "engine": None, "model": None, "since": None, "work": None}
                 self._heard[chat["id"]] = chat["state"]
-                self._filling.add(chat["id"])
                 self._renamed.discard(chat["id"])  # the name is taken again
                 self._refill(chat["id"])
                 added.append(chat["id"])
@@ -362,6 +361,8 @@ class Fleet:
     async def _answer(self, chat: str, seconds: float | None, guessed: bool = False) -> None:
         """A turn ended: its answer, or the question it left standing; nothing when he stopped it himself, nor when a
         turn `guessed` from its prompt left the transcript's end as it was."""
+        if unnamed(chat):  # pfm has no handle to read it by
+            return
         for again in range(ASKS):
             if again:
                 await asyncio.sleep(ASK_AGAIN)

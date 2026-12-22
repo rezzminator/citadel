@@ -30,11 +30,13 @@ export class Api {
     return new Headers({ 'X-Citadel-Key': this.key ?? '', ...extra });
   }
 
-  async request(method, path, body) {
+  // `leaving`: the page is closing, and the browser still sends it.
+  async request(method, path, body, leaving = false) {
     let res;
     try {
       res = await fetch(this.origin + path, {
         method,
+        keepalive: leaving,
         headers: this.headers(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         body: body === undefined ? undefined : JSON.stringify(body),
       });
@@ -120,8 +122,10 @@ export async function live(store, api, status, renewed = () => {}, heard = () =>
   let pid = null;
   let stopped = false;
   let last = 0;
+  let ws = null; // the open event socket
 
-  async function history() {
+  // `again`: the socket stayed open, so events went on arriving while this read: they stay, on top of what it read.
+  async function history(again = false) {
     const base = await api.get('/api/state');
     // Only the focused lane's open call shows, with the calls it switched back from; a closed call is reached through Past calls.
     const id = base.call?.call ?? base.call?.id ?? null;
@@ -129,8 +133,10 @@ export async function live(store, api, status, renewed = () => {}, heard = () =>
     const ids = id ? laneChain(await api.get('/api/calls'), lane, id) : [];
     const seen = new Set();
     const past = (await Promise.all(ids.map((one) => api.call(one)))).flat().filter((ev) => ev.seq <= base.seq && !seen.has(ev.seq) && seen.add(ev.seq));
+    const newer = again ? store.events.filter((ev) => ev.seq > base.seq) : [];
+    if (again && store.base?.seq > base.seq) return base; // a later look is shown already
     store.at = null;
-    store.load(past, base);
+    store.load([...past, ...newer], base);
     last = Math.max(last, base.seq);
     return base;
   }
@@ -142,7 +148,7 @@ export async function live(store, api, status, renewed = () => {}, heard = () =>
         const base = await history();
         last = base.seq;
         await new Promise((resolve, reject) => {
-          const ws = api.socket(last);
+          ws = api.socket(last);
           ws.onmessage = (msg) => {
             const data = JSON.parse(msg.data);
             if (data.hello) {
@@ -179,7 +185,12 @@ export async function live(store, api, status, renewed = () => {}, heard = () =>
     stop: () => {
       stopped = true;
     },
-    reload: () => history().catch((err) => status('down', err.status === 503 ? err.message : null)),
+    // one that fails starts over with a new socket, whose own history shows the lane
+    reload: () =>
+      history(true).catch((err) => {
+        console.warn('the lane could not be read; connecting again:', err);
+        ws?.close();
+      }),
   };
 }
 

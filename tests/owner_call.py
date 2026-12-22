@@ -6,6 +6,8 @@ import contextlib
 import json
 from pathlib import Path
 
+from citadel.state import state_dir
+
 
 def journalled(folder: Path) -> list[dict]:
     """The events of the journal in `folder`, oldest first."""
@@ -15,6 +17,12 @@ def journalled(folder: Path) -> list[dict]:
             with contextlib.suppress(ValueError):  # the line being written now
                 found.append(json.loads(line))
     return found
+
+
+def owners_journal() -> Path | None:
+    """The journal of the owner's own engine on this machine; None when it never kept one."""
+    folder = state_dir() / "journal"
+    return folder if any(folder.glob("*.jsonl")) else None
 
 
 def respect(journal: Path | None) -> None:

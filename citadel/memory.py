@@ -13,11 +13,12 @@ Every change is journaled as a `memory.frontier` event, so the page's live feed 
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from citadel.state import write_private
 
 SECTIONS = ("goals", "decisions", "findings", "done", "waiting")
 LABELS = {
@@ -57,17 +58,14 @@ class Memory:
             raise RuntimeError(f"the frontier of lane {lane} cannot be read ({self._path(lane)}): {error}") from error
         return {**_empty(), **found}
 
-    def all(self) -> dict[str, dict[str, Any]]:
-        """Every lane's frontier by lane id, `main` among them even when empty: the page's seed."""
-        lanes = {"main", *(path.stem for path in self.directory.glob("*.json"))}
+    def all(self, lanes: list[str]) -> dict[str, dict[str, Any]]:
+        """The frontiers of `lanes`, the open ones, by lane id: the page's seed."""
         return {lane: self.view(lane) for lane in sorted(lanes)}
 
     def _save(self, lane: str, frontier: dict[str, Any]) -> None:
         path = self._path(lane)
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_name(path.name + f".{os.getpid()}.tmp")
-        temp.write_text(json.dumps(frontier, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(temp, path)
+        write_private(path, json.dumps(frontier, ensure_ascii=False, indent=1))
 
     # -- one change ----------------------------------------------------------------------------------
 
@@ -167,7 +165,7 @@ class Memory:
             if items or held["next"]:
                 kept = self.directory / "reset" / f"{lane}.{time.strftime('%Y%m%d-%H%M%S')}.{held['next_n']}.json"
                 kept.parent.mkdir(parents=True, exist_ok=True)
-                kept.write_text(json.dumps(held, ensure_ascii=False, indent=1), encoding="utf-8")
+                write_private(kept, json.dumps(held, ensure_ascii=False, indent=1))
             seq = self.journal.last_seq
             self._save(lane, {**_empty(), "compacted_seq": seq, "compacted_t": round(time.time(), 3), "reset_seq": seq})
             self.journal.append("memory.reset", lane=lane, items=items)

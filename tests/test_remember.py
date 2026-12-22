@@ -120,12 +120,14 @@ def test_a_slow_look_does_not_hold_the_compaction(engine, monkeypatch):
         engine.adapter.text = slow
         engine.answers["memories"] = {"write": [item()]}
         wake = await compaction.run(engine, "main")
+        looks = [remember.start(engine, "main"), remember.start(engine, "main")]  # one is under way: no second reads the same words
         gate.set()
-        await asyncio.gather(*remember._running)
+        await asyncio.gather(*looks)
         return wake
 
     assert "Server keeper" not in asyncio.run(run())
     assert engine.memories.get("Server keeper").line == "His brother Tomas looks after the servers."
+    assert len(looked(engine)) == 1
 
 
 def test_nothing_said_before_the_lane_was_started_over_is_read(engine):

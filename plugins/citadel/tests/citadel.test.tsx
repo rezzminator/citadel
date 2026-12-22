@@ -78,6 +78,7 @@ describe('a message the owner spoke', () => {
       [NOTE, undefined],
       [`\n\n${NOTE}`, undefined],
       ['Ship it.', undefined],
+      [`One.${'\r\n'.repeat(60)}Two.\n\n${NOTE}`, { words: `One.${'\r\n'.repeat(60)}Two.`, note: NOTE }], // many blank lines
     ];
     for (const [text, read] of cases) expect(voiceMessage(text)).toEqual(read);
   });
@@ -193,6 +194,13 @@ describe('words said to the owner', () => {
     expect(machine.ran.length).toBe(asked);
     expect(machine.writes).toEqual(['tells t_7', 'tells t_7']);
     expect(machine.ran[0]).toEqual(['tell', '--json', '--status', 't_7']);
+    await ui.unmount();
+    const old = await mountTell($, { output: kept('t_8', 'waiting', 'muted') });
+    await old.drawn();
+    machine.status = [{ exitCode: 1, stdout: `${JSON.stringify({ id: '', state: 'refused', why: 'no message t_8' })}\n` }]; // kept no longer
+    await clock.advance(3_600_000);
+    expect(linesOf(await old.drawn()).at(-1)).toBe(' ○ waiting: muted ');
+    expect(machine.ran.length).toBe(asked + 1);
   });
 
   test('the offer fits the budget of a tool description', () => {

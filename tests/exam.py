@@ -7,7 +7,7 @@ after a change to voice.md, voice_tools.md, a tool or the adapter. Chats are inv
 reaches a real one. Exits 1 when a line fails, printing what the voice did instead, or when no sentence holds WORDS.
 
 The exam shares the key's quota with the owner's own engine and can break his call. `--respect FOLDER` names that
-engine's journal folder: the exam does not start, and no further sentence is typed, while the last call there has not
+engine's journal folder (default: this machine's, when it has one): the exam does not start, and no further sentence is typed, while the last call there has not
 ended.
 """
 
@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from owner_call import respect
+from owner_call import owners_journal, respect
 from test_fleet import FakeChats, chat as row
 
 from citadel import adapter as adapters
@@ -261,7 +261,7 @@ async def sit(lines: list[tuple], respected: Path | None) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Types to Citadel's voice and judges the tools it runs.")
     parser.add_argument("words", nargs="*", help="only the lines whose sentence holds these words; none: all")
-    parser.add_argument("--respect", type=Path, help="the journal folder of the owner's engine: no live run while a call is open there")
+    parser.add_argument("--respect", type=Path, default=owners_journal(), help="the journal folder of the owner's engine (default: this machine's, when it has one): no live run while a call is open there")
     asked = parser.parse_args(argv)
     words = " ".join(asked.words)
     lines = [line for line in LINES if words.lower() in line[0].lower()]

@@ -1,4 +1,4 @@
-"""The Spotlight app: `citadel app` installs Citadel.app, whose launcher runs the latest develop build from the main checkout.
+"""The Spotlight app: `citadel app` installs Citadel.app, whose launcher starts Citadel on the code `citadel install` keeps.
 
 - install: Info.plist, the icon, the launcher
 - launch_steps: the build decision, from what changed between the engine's commit and HEAD
@@ -17,6 +17,7 @@ from pathlib import Path
 ICON = Path(__file__).parent / "assets" / "icon-1024.png"
 ICON_SIZES = (16, 32, 128, 256, 512)  # each also at 2x
 NAME = "Citadel"
+EVERYTHING = ["uv.lock", "page/package.json", "page/src/"]  # as if all of it had changed: every build step
 PAGE_SOURCES = ("page/src/", "page/index.html", "page/package.json", "page/bun.lock", "page/fixtures/")
 
 
@@ -49,7 +50,7 @@ def launch_steps(changed: list[str], uv: str, bun: str) -> list[list[str]]:
 def changed_files(repo: Path, old: str, new: str) -> list[str]:
     done = subprocess.run(["git", "-C", str(repo), "diff", "--name-only", old, new], capture_output=True, text=True)
     if done.returncode != 0:  # an unknown old commit: build everything
-        return ["uv.lock", "page/src/"]
+        return EVERYTHING
     return done.stdout.split()
 
 

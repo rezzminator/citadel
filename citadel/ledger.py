@@ -22,6 +22,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from citadel.state import write_private
 from citadel.told import quoted
 
 SENT_KEPT, ANSWERED_KEPT, TURNS_KEPT = 20, 10, 12
@@ -233,9 +234,7 @@ class Ledger:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_name(self.path.name + f".{os.getpid()}.tmp")
-        temp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
-        os.replace(temp, self.path)
+        write_private(self.path, json.dumps(self.state, ensure_ascii=False))
 
     # -- the wake ----------------------------------------------------------------------------------
 
@@ -359,7 +358,7 @@ def _link_lines(links: dict[str, Any] | None, names: dict[str, str], now: float,
     if links is None:
         return []
     if links["fault"]:
-        return [f"Messages between chats unknown: {links['fault']}"]
+        return ["Messages between chats unknown: pfm's record of them could not be read."]
     shown = [link for link in [*links["links"], *links.get("gone", ())] if link["last"] >= now - LINKS_SHOWN]
     if not shown:
         return []

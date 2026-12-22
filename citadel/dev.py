@@ -17,10 +17,10 @@ from typing import Any
 
 from loguru import logger
 
-from citadel import keeper
+from citadel import app, keeper
 
 REPO = Path(__file__).parents[1]
-WATCHED = ("citadel/**/*.py", "citadel/**/*.md", "page/src/**/*", "page/index.html")
+WATCHED = ("citadel/**/*.py", "citadel/**/*.md", *(f"{name}**/*" if name.endswith("/") else name for name in app.PAGE_SOURCES))
 SETTLE = 10  # seconds without another change before the tests run
 UNSPOKEN = 30  # seconds neither side has spoken before a restart
 LOOK = 1.0  # seconds between looks
@@ -42,6 +42,8 @@ def checks(repo: Path, changed: set[str]) -> list[tuple[list[str], Path]]:
         steps.append(([sys.executable, "-m", "ruff", "check", "-q", "citadel", "tests"], repo))
         steps.append(([sys.executable, "-m", "pytest", "-q", "-x"], repo))
     if any(name.startswith("page/") for name in changed):
+        if changed & {"page/package.json", "page/bun.lock"}:
+            steps.append((["bun", "install"], repo / "page"))
         steps.append((["bun", "test"], repo / "page"))
     return steps
 
@@ -74,6 +76,7 @@ def watch(state: Path, restart: Callable[[Path], None], repo: Path = REPO, kept:
         raise keeper.Failed("a hot reload already runs here; it writes to dev.log beside engine.log")
     since = engine_since(state)
     live = {name: at for name, at in stamps(repo).items() if at <= since}  # what the running engine is taken to run
+    owed: set[str] = set()  # changed and not live yet: a later change is tested with them, since a restart takes both
     say(f"watching {repo}")
     while True:
         time.sleep(LOOK)
@@ -85,7 +88,8 @@ def watch(state: Path, restart: Callable[[Path], None], repo: Path = REPO, kept:
             continue
         say(f"changed: {', '.join(sorted(changed))}")
         live = now  # a change that fails its tests waits for the next one
-        if not passes(repo, changed):
+        owed |= changed
+        if not passes(repo, owed):
             continue
         try:
             while stamps(repo) == now and spoken_lately(request(state, "GET", "/api/state")["call"]):
@@ -97,12 +101,14 @@ def watch(state: Path, restart: Callable[[Path], None], repo: Path = REPO, kept:
         if keeper.stopped(state):
             say("the engine is stopped: this goes live when it is started")
             continue
+        own_code = any(name.endswith(".py") for name in owed)
         for last in (False, True):  # a restart that failed halfway may have left no engine: the second one starts it
             try:
                 restart(state)
                 say("live")
+                owed.clear()
                 break
             except keeper.Failed as error:
                 say(f"the restart failed{'' if last else ', trying once more'}: {error}")
-        if kept is not None and any(name.endswith(".py") for name in changed):
+        if kept is not None and own_code:
             return

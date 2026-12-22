@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { arrange, heartBlocks, messageOf, onWall, OUTER, quartersOf, roadOf, rowsOf, STAR } from './layout.js';
+import { arrange, heartBlocks, kindOf, messageOf, onWall, OUTER, quartersOf, roadOf, rowsOf, STAR } from './layout.js';
 import { blank, fold } from './store.js';
 
 const NOW = 2_000_000_000;
@@ -177,4 +177,8 @@ test('a chat that ended leaves the picture', () => {
   const state = fold(blank(), { seq: 1, t: NOW, kind: 'fleet.snapshot', chats: [row('m:1'), row('m:2')], failures: [] });
   fold(state, { seq: 2, t: NOW, kind: 'fleet.change', chat: 'm:1', row: null });
   expect(quartersOf(state.rows, NOW).flatMap((q) => q.chats.map((c) => c.id))).toEqual(['m:2']);
+});
+
+test('each state of a chat has its light, one that stopped on an error is not drawn as idle', () => {
+  expect(['working', 'waiting', 'blocked', 'dead', 'quiet', 'error', 'idle'].map(kindOf)).toEqual([1, 2, 2, 3, 4, 4, 0]);
 });

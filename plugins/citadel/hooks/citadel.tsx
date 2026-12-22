@@ -84,6 +84,7 @@ async function askAll(st: State, $: EngineInterface): Promise<void> {
     try {
       const ran = await engineRun($, statusArgs(id), TELL_TIMEOUT_MS), now = tellRead(ran);
       if (now === undefined) throw new Error(ran.exitCode === MISSING_CODE ? MISSING : commandFailure(ran));
+      if (now.id === '') { st.unsaid.delete(id); continue; } // the engine keeps this id no longer: the row stays as last known
       if (now.state !== held.tell.state || now.why !== held.tell.why) await $.state.set({ ...TELLS, id }, { ...now, id });
       if (isOpen(now)) held.tell = now;
       else st.unsaid.delete(id);

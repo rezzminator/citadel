@@ -6,7 +6,8 @@ export function bounds(win) {
   return { x: win.screenX, y: win.screenY, w: win.outerWidth, h: win.outerHeight, fullscreen: full };
 }
 
-/** Reports on resize (debounced), every 2 s when the bounds changed (a move fires no event), and on pagehide. */
+/** Reports on resize (debounced), every 2 s when the bounds changed (a move fires no event), and on pagehide.
+ * `send(body, leaving)` resolves to false when it did not arrive: the same bounds are then sent again. */
 export function report(win, send) {
   let sent = '';
   const now = (always) => {
@@ -14,7 +15,9 @@ export function report(win, send) {
     const text = JSON.stringify(body);
     if (text === sent && !always) return;
     sent = text;
-    send(body);
+    Promise.resolve(send(body, always === true)).then((ok) => {
+      if (ok === false && sent === text) sent = '';
+    });
   };
   let timer = 0;
   win.addEventListener('resize', () => {

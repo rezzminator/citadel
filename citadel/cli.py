@@ -215,7 +215,7 @@ def launch(state: Path, repo: Path) -> None:
             page_open(f"http://127.0.0.1:{found['port']}/#k={found['key']}", page_place(state))
             print(f"{stamp} engine runs {now[:9]}: no window was open, opened one")
         return
-    changed = app.changed_files(repo, found["commit"], now) if found and found.get("commit") and now else ["uv.lock", "page/src/"]
+    changed = app.changed_files(repo, found["commit"], now) if found and found.get("commit") and now else app.EVERYTHING
     for step in app.launch_steps(changed, shutil.which("uv") or "uv", shutil.which("bun") or "bun"):
         print(f"{stamp} build: {' '.join(step)}")
         if subprocess.run(step, cwd=repo / "page" if Path(step[0]).name == "bun" else repo).returncode != 0:
@@ -229,7 +229,7 @@ def install_app(directory: Path | None) -> None:
         bundle = app.install(directory or Path.home() / "Applications", app.main_checkout(Path(__file__).parent), state_dir(), state_pinned="CITADEL_STATE" in os.environ)
     except (ValueError, subprocess.CalledProcessError) as error:
         raise Failed(str(error)) from None
-    print(f"installed {bundle}; its launcher runs the develop build of {app.main_checkout(Path(__file__).parent)}")
+    print(f"installed {bundle}; it starts Citadel from {repo_served(state_dir())}")
 
 
 def restart(state: Path, window_too: bool = True) -> None:
@@ -433,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     serve_verb = verbs.add_parser("serve", help="the engine in the foreground")
     verbs.add_parser("install", help="macOS keeps the engine and the hot reload of this checkout running, from login on; run it in another checkout to move there")
     verbs.add_parser("uninstall", help="undo install; the engine runs on until it is stopped")
-    app_verb = verbs.add_parser("app", help="install Citadel.app (Spotlight finds it); its launcher runs the latest develop build")
+    app_verb = verbs.add_parser("app", help="install Citadel.app (Spotlight finds it): it starts Citadel on the newest code of the checkout `install` keeps")
     app_verb.add_argument("--dir", type=Path, help="where to install it, default ~/Applications")
     verbs.add_parser("launch", help="what the Citadel.app launcher runs: raise the window, or build what changed and restart")
     for name, what in (("ask", "type a line and print what the voice answered"), ("say", "type a line into the call")):

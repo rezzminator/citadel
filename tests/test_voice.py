@@ -272,6 +272,7 @@ def test_a_deed_his_interruption_cut_off_runs_to_its_end_and_the_model_is_told_h
         waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiter
+        call.lane, call.closed = "l-20261221-120000", True  # he left the lane and hung up meanwhile
         gate.set()
         for _ in range(5):
             await asyncio.sleep(0)
@@ -322,6 +323,8 @@ def test_voice_picks_made_during_a_swap_reconnect_once_for_the_last_one(tmp_path
         await asyncio.gather(call.apply(None, "Bass"), *[call.apply(None, v) for v in ("Zed", "Alto", "Bass2", "Final")])
 
     asyncio.run(picks())
+    call.asleep = True  # muted: no session is opened for a pick
+    asyncio.run(call.apply(None, "Zed"))
     assert (swaps, call.voice, call.llm.voice) == ([("Bass", True), ("Final", True)], "Final", "Final")
     assert [e["voice"] for e in engine.journal.read(since=0) if e["kind"] == "call.voice"] == ["Bass", "Final"]
 
@@ -524,3 +527,24 @@ def test_the_voice_heard_back_is_not_kept_as_his_words(tmp_path, adapter_fake, l
     ):
         tap.frame(role, frame, direction)
     assert [e["kind"] for e in journal.read(since=0) if e["kind"] == "user.echo" or e.get("final")] == [kind]
+
+
+@pytest.mark.parametrize(
+    ("speaking", "heard", "guarded"),
+    [
+        (True, "send the money", True),  # a chat's words read aloud, back through the microphone
+        (True, "send it to beta", False),
+        (False, "send the money", False),  # the voice is silent: three words of its own are his answer
+        (False, "alpha says send the money now", True),
+    ],
+)
+def test_a_chats_words_heard_back_are_not_his_go(tmp_path, adapter_fake, speaking, heard, guarded):
+    from types import SimpleNamespace
+
+    from citadel.voice import Call
+
+    call = Call(SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=Journal(tmp_path)), "audio")
+    call.tap = SimpleNamespace(said="Alpha says: send the money now.")
+    call.passing, call.voice_on, call._owe = True, speaking, lambda event: None
+    call._on_event({"kind": "user.words", "call": call.id, "turn": 2, "text": heard, "add": heard, "final": False})
+    assert call.passing is guarded

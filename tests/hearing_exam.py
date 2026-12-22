@@ -19,7 +19,7 @@ CITADEL_EXAM_BROWSER names a Chromium browser (default: Brave, then Chrome); CIT
 each run's journal and engine log; CITADEL_EXAM_WHOLE=1 gives the voice its own instruction and tools.
 
 The exam shares the key's quota with the owner's own engine and can break his call. `--respect FOLDER` names that
-engine's journal folder: no run starts, and no further sentence is said, while the last call there has not ended.
+engine's journal folder (default: this machine's, when it has one): no run starts, and no further sentence is said, while the last call there has not ended.
 """
 
 from __future__ import annotations
@@ -43,7 +43,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import websockets
-from owner_call import journalled, respect
+from owner_call import journalled, owners_journal, respect
+
+from citadel import adapter as adapters
+from citadel.state import state_dir
 
 WINDOW = 2000  # tokens: the context window the exam's sessions slide at
 RATE = 16000
@@ -285,6 +288,7 @@ class Exam:
         if await self._serving():
             raise SystemExit(f"port {self.port} is taken: another exam or engine runs there")
         env = {**os.environ, "CITADEL_WAKE_WORD": "0", "CITADEL_LOG_DIR": str(self.state), "CITADEL_PFM_DB": str(self.state / "no-pfm.db"), "CITADEL_WINDOW_TOKENS": self.window}
+        env.setdefault("CITADEL_KEY_FILE", str(state_dir() / f"{os.environ.get('CITADEL_ADAPTER') or adapters.DEFAULT}.key"))  # the owner's own: the exam's state folder is new
         self.engine = subprocess.Popen([sys.executable, __file__, "--engine", str(self.state), self.token, str(self.port)], env=env)
         await until(self._serving, "the engine starting", 90)
 
@@ -505,7 +509,9 @@ class Exam:
     async def silence(self) -> None:
         """a sentence after seven minutes without one, in which nothing was wrong"""
         before = self.seq()
-        await asyncio.sleep(420)  # longer than the three closings Google and pipecat once ended a silent call with
+        for _ in range(42):  # 420 s, longer than the three closings Google and pipecat once ended a silent call with
+            respect(self.respected)  # he may open a call while nothing is said here
+            await asyncio.sleep(10)
         for event in self.events():
             if event["seq"] > before and event["kind"] == "hearing" and event["state"] != "well":
                 self.missed(f"an alarm while nobody spoke: {event['text']}")
@@ -553,7 +559,7 @@ def main() -> int:
     parser.add_argument("part", nargs="*", help=f"of {', '.join(PARTS)}; none: all")
     parser.add_argument("--port", type=int, default=4811, help="the engine's port; the browser's is 1000 above it")
     parser.add_argument("--runs", type=int, default=1, help="how many times over; the first failed run is the last")
-    parser.add_argument("--respect", type=Path, help="the journal folder of the owner's engine: no live run while a call is open there")
+    parser.add_argument("--respect", type=Path, default=owners_journal(), help="the journal folder of the owner's engine (default: this machine's, when it has one): no live run while a call is open there")
     asked = parser.parse_args()
     if unknown := [name for name in asked.part if name not in PARTS]:
         parser.error(f"no part {unknown[0]!r}; the parts are {', '.join(PARTS)}")
