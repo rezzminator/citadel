@@ -188,6 +188,8 @@ minute, requests a day) from the usage the model reports, and shows what is
 used, what is left, and when it comes back. `citadel status` prints the same
 line, and the voice answers "how much is left" with its `limit` tool. When the
 provider refuses for a limit, the meter learns the real line from the refusal.
+"Left" counts from the published figure; a minute that passed above it is shown
+as that, never as a limit.
 
 ## Memory
 

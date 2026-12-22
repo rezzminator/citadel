@@ -122,6 +122,7 @@ export function fold(state, ev) {
       state.speaking = { user: false, voice: false };
       state.usage = null;
       state.usages = [];
+      state.readings = [];
       state.touched = new Set();
       line(state, `c:${c}`, { kind: 'call', t: ev.t, on: true, mode: ev.mode, model: ev.model, voice: ev.voice });
       break;
@@ -206,8 +207,11 @@ export function fold(state, ev) {
       break;
     }
     case 'usage':
-      state.usage = { prompt: ev.prompt, completion: ev.completion, reasoning: ev.reasoning, audio_in: ev.audio_in, audio_out: ev.audio_out, window: ev.window };
-      state.usages.push({ t: ev.t, window: ev.window });
+      // one reading spikes after a tool read and falls back: the gauge holds the lowest of the last three, as compaction does
+      state.readings = [...(state.readings ?? []), ev.window].slice(-3);
+      const held = Math.min(...state.readings);
+      state.usage = { prompt: ev.prompt, completion: ev.completion, reasoning: ev.reasoning, audio_in: ev.audio_in, audio_out: ev.audio_out, window: held };
+      state.usages.push({ t: ev.t, window: held });
       break;
     case 'lanes':
       state.lanes = { lanes: ev.lanes, focused: ev.focused, muted: ev.muted };
@@ -240,6 +244,7 @@ export function fold(state, ev) {
       line(state, `k:${ev.seq}`, { kind: 'compact', t: ev.t, lane: ev.lane, add: ev.add, edit: ev.edit, remove: ev.remove, window: ev.window, chars: ev.chars });
       break;
     case 'memory.anchor':
+      if (ev.reason === 'fresh') state.readings = []; // a new session: the old readings say nothing of it
       state.anchors += 1;
       line(state, `a:${ev.seq}`, { kind: 'anchor', t: ev.t, reason: ev.reason, chars: ev.chars, window: ev.window });
       break;

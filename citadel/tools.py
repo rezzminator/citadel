@@ -280,7 +280,7 @@ async def chat_send(ctx: Ctx, chat: str = "", prompt: str = "", tell_me: bool = 
         return _failed(f"NOT delivered to {_name(chat_id)}: {error}", chat_id)
     if tell_me:
         ctx.journal.append("watch", chat=chat_id, on=True, by="voice")
-    return Result(f"Sent to {_name(chat_id)}.", chat=chat_id)
+    return Result(f"Sent to {_name(chat_id)}: delivered; nothing shows yet that the chat acted on it.", chat=chat_id)
 
 
 async def _folder(ctx: Ctx, folder: str) -> str | Result:
@@ -363,12 +363,23 @@ async def chat_rename(ctx: Ctx, chat: str = "", name: str = "") -> Result:
 @_safe
 async def chat_status(ctx: Ctx, chat: str = "") -> Result:
     chat_id = await resolve(ctx, chat)
-    status = await ctx.chats.status(chat_id)
     row = ctx.fleet.rows().get(chat_id) or {}
-    seconds = time.time() - row["since"] if "since" in row else status.get("idle_seconds") or 0
+    # a chat without a name has no handle to read its status by: the listing's row is what is known
+    status = {"state": row.get("state")} if chat_door.unnamed(chat_id) else await ctx.chats.status(chat_id)
+    state = status.get("state")
+    since = row.get("since")
+    if since is None:
+        if state == "working":
+            since = chat_door.turn_started(status.get("turn_started_at"))
+        elif isinstance(status.get("idle_seconds"), (int, float)):
+            since = time.time() - status["idle_seconds"]
+    if since is not None:
+        how_long = f"{state} for {ago(time.time() - since)}"
+    else:
+        how_long = state if state == "working" else f"{state}, since when unknown"
     prompt = (row.get("last_prompt") or "")[:120]
     return Result(
-        f"{_name(chat_id)} is {status.get('state')} for {ago(seconds)}. Model: {status.get('model')}. "
+        f"{_name(chat_id)} is {how_long}. Model: {status.get('model') or 'unknown'}. "
         f"Folder: {status.get('cwd') or row.get('dir')}. Last prompt: \"{prompt}\"",
         chat=chat_id,
     )

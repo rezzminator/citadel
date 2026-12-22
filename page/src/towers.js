@@ -412,8 +412,8 @@ export class Towers {
       const footAt = view.project(this.v.set(it.pos.x, 0, it.pos.z));
       it.screen = topAt;
       if (replace) {
-        const ago = age(clock - it.row.since);
-        it.el.children[2].textContent = it.kind === 0 ? ago : it.kind === 3 ? it.row.state : `${it.row.state} ${ago}`;
+        const ago = it.row.since == null ? '' : age(clock - it.row.since);
+        it.el.children[2].textContent = it.kind === 0 ? ago : it.kind === 3 ? it.row.state : `${it.row.state} ${ago}`.trim();
         if (!it.w) it.w = it.el.offsetWidth || 60;
         const w = it.w;
         const fits = (x, y) => {

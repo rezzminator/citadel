@@ -160,9 +160,9 @@ export class Hud {
     const sentence = (m) => {
       const clockAt = m.basis_t ? clock(m.basis_t) : '';
       const by = `${q.provider} publishes ${count(m.published)} ${m.label}.`;
-      if (m.basis === 'passed') return `${by} At ${clockAt} it let ${count(m.line)} through, so Citadel measures against that until ${q.provider} refuses once.`;
       if (m.basis === 'refused') return `${by} At ${clockAt} it refused at ${count(m.line)}, so Citadel measures against that until it lets more through.`;
-      return `${by} Citadel measures against that until ${q.provider} refuses or lets more through.`;
+      if (m.highest) return `${by} Citadel measures against that; the most that ever passed is ${count(m.highest)}, which is not a limit.`;
+      return `${by} Citadel measures against that until ${q.provider} refuses below it.`;
     };
     const each = (q?.meters ?? []).map((m) => {
       const v = meter(m, now);
@@ -399,7 +399,7 @@ export class Hud {
     const kids = [
       h('button', { class: 'close', onclick: () => this.act.pick(null), title: 'Let go (Esc)' }, '×'),
       h('h2', {}, name),
-      h('p', { class: `state k${kindOf(row.state)}` }, h('i', { class: 'dot' }), `${row.state} for ${span(Math.max(0, now - row.since))} · ${machine}`),
+      h('p', { class: `state k${kindOf(row.state)}` }, h('i', { class: 'dot' }), `${row.since != null ? `${row.state} for ${span(Math.max(0, now - row.since))}` : row.state === 'working' ? row.state : `${row.state}, since when unknown`} · ${machine}`),
       h('p', { class: 'note' }, [row.dir, row.engine, row.model, row.work != null ? `${count(Math.round(row.work / 1024))} KB of transcript` : 'transcript size not readable from here'].filter(Boolean).join(' · ')),
       h('p', { class: 'note' }, 'While this chat is held, “this chat” means it when you speak.'),
       this.mode === 'live' && !gone(row.state) ? h('button', { class: watched ? 'on' : '', onclick: () => this.act.watch(chat, !watched) }, watched ? 'The voice will tell you its next answer · stop' : 'Tell me its next answer') : null,

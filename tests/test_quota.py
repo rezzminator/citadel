@@ -67,7 +67,7 @@ def test_the_view_live_and_the_view_replayed_from_the_journal_agree(journal, ada
                 "published": 5000,
                 "line": 5000,
                 "basis": "published",
-                "basis_t": None,
+                "basis_t": None, "highest": None, "highest_t": None,
                 "used": 2480,
                 "steps": [[T0 + 60, 1240], [T0 + 70, 0]],
                 "hold": None,
@@ -81,7 +81,7 @@ def test_the_view_live_and_the_view_replayed_from_the_journal_agree(journal, ada
                 "published": 3,
                 "line": 3,
                 "basis": "published",
-                "basis_t": None,
+                "basis_t": None, "highest": None, "highest_t": None,
                 "used": 1,
                 "steps": [[T0 + 86400, 0]],
                 "hold": None,
@@ -100,7 +100,7 @@ def test_the_line_rises_when_the_provider_serves_past_it_and_settles_where_it_re
     spend(journal, 3000)
     spend(journal, 3000, at=T0 + 10)
     passed = meters(quota.view(T0 + 11))["tokens-minute"]
-    assert (passed["line"], passed["basis"], passed["basis_t"]) == (6000, "passed", T0 + 10)
+    assert (passed["line"], passed["basis"], passed["highest"], passed["highest_t"]) == (5000, "published", 6000, T0 + 10)
     journal.clock.now = T0 + 65  # the turn at T0 has left the window: 3,000 still count
     journal.append("error", where="voice", text=REFUSED)
     refused = meters(quota.view(T0 + 66))["tokens-minute"]
@@ -176,7 +176,7 @@ def meter(**changed):
         "published": 5000,
         "line": 5000,
         "basis": "published",
-        "basis_t": None,
+        "basis_t": None, "highest": None, "highest_t": None,
         "used": 1240,
         "steps": [[T0 + 60, 0]],
         "hold": None,
@@ -192,30 +192,30 @@ def meter(**changed):
         (
             {"provider": "Fakery", "meters": [meter()]},
             T0 + 20,
-            "Tokens a minute: 1,240 used, 3,760 left under a line of 5,000. Fakery publishes 5,000. All of it comes back in 40 s.",
+            "Tokens a minute: 1,240 used, 3,760 left of 5,000. Fakery publishes 5,000. All of it comes back in 40 s.",
         ),
         (
-            {"provider": "Fakery", "meters": [meter(used=2480, line=6000, basis="passed", basis_t=T0 + 10, steps=[[T0 + 60, 1240], [T0 + 70, 0]], hold=T0 + 77)]},
+            {"provider": "Fakery", "meters": [meter(used=2480, highest=6000, highest_t=T0 + 10, steps=[[T0 + 60, 1240], [T0 + 70, 0]], hold=T0 + 77)]},
             T0 + 20,
-            "Tokens a minute: 2,480 used, 3,520 left under a line of 6,000. Fakery publishes 5,000, and let 6,000 through at 17:30. "
+            "Tokens a minute: 2,480 used, 2,520 left of 5,000. Fakery publishes 5,000. The most that ever passed is 6,000, at 17:30: not a limit. "
             "Fakery said to wait until 17:31, 57 s from now. The next 1,240 tokens come back in 40 s; all of it in 50 s.",
         ),
         (  # the view was made before its first step came back: that step counts as back
             {"provider": "Fakery", "meters": [meter(used=2480, line=2480, basis="refused", basis_t=T0 + 65, steps=[[T0 + 60, 1240], [T0 + 70, 0]])]},
             T0 + 65,
-            "Tokens a minute: 1,240 used, 1,240 left under a line of 2,480. Fakery publishes 5,000, and refused at 2,480 at 17:31. "
+            "Tokens a minute: 1,240 used, 1,240 left of 2,480. Fakery publishes 5,000, and refused at 2,480 at 17:31. "
             "All of it comes back in 5 s.",
         ),
         (
             {"provider": "Fakery", "meters": [meter(), meter(limit="sessions-day", label="sessions a day", counts="sessions", published=3, line=3, used=0, steps=[])]},
             T0 + 20,
-            "Tokens a minute: 1,240 used, 3,760 left under a line of 5,000. Fakery publishes 5,000. All of it comes back in 40 s.\n"
-            "Sessions a day: 0 used, 3 left under a line of 3. Fakery publishes 3.",
+            "Tokens a minute: 1,240 used, 3,760 left of 5,000. Fakery publishes 5,000. All of it comes back in 40 s.\n"
+            "Sessions a day: 0 used, 3 left of 3. Fakery publishes 3.",
         ),
         (
             {"provider": "Fakery", "meters": [meter(limit="sessions-day", label="sessions a day", counts="sessions", seconds=86400, published=3, line=3, used=2, steps=[[T0 + 60, 1], [T0 + 70, 0]])]},
             T0 + 20,
-            "Sessions a day: 2 used, 1 left under a line of 3. Fakery publishes 3. The next 1 session comes back in 40 s; all of it in 50 s.",
+            "Sessions a day: 2 used, 1 left of 3. Fakery publishes 3. The next 1 session comes back in 40 s; all of it in 50 s.",
         ),
     ],
 )

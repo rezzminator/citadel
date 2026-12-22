@@ -278,7 +278,7 @@ WAKE = """CITADEL WAKE, Sunday 2025-12-21 07:00
 Standing orders, his words, binding:
 [1] Answer in one or two short sentences.
 [2] Say names first.
-The fleet map now (2 chats in 2 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
+The fleet map now (2 chats in 1 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
 machine-two could not be listed: timed out
 exporter
   alpha · machine-one · working since 06:56 · You last said: "Alpha finished the export and waits."
@@ -296,7 +296,7 @@ NO_FLEET_TAIL = """CITADEL WAKE, Sunday 2025-12-21 07:00
 Standing orders, his words, binding:
 [1] Answer in one or two short sentences.
 [2] Say names first.
-The fleet map now (2 chats in 2 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
+The fleet map now (2 chats in 1 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
 machine-two could not be listed: timed out
 exporter
   alpha · machine-one · working since 06:56 · You last said: "Alpha finished the export and waits."
@@ -384,7 +384,7 @@ def test_a_fresh_wake_holds_no_past_call(journal, ledger, clock):
 Standing orders, his words, binding:
 [1] Answer in one or two short sentences.
 [2] Say names first.
-The fleet map now (2 chats in 2 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
+The fleet map now (2 chats in 1 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
 machine-two could not be listed: timed out
 exporter
   alpha · machine-one · working since 06:56
@@ -402,7 +402,7 @@ def test_a_wake_after_a_restart_carries_on_only_the_last_calls_closing_turns(jou
 Standing orders, his words, binding:
 [1] Answer in one or two short sentences.
 [2] Say names first.
-The fleet map now (2 chats in 2 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
+The fleet map now (2 chats in 1 projects on 2 machines; liveliest project first; a chat is name · machine · state since when):
 machine-two could not be listed: timed out
 exporter
   alpha · machine-one · working since 06:56
@@ -416,7 +416,7 @@ You: Alpha finished the export and waits.""", text
 
 def fleet_links(*links, hour=(), unplaced=0, fault=None):
     held = [{"from": f, "to": to, "kind": kind, "count": n, "last": int(last), "text": text} for f, to, kind, n, last, text in links]
-    return {"links": held, "hour": dict(hour), "unplaced": unplaced, "fault": fault}
+    return {"links": held, "hour": dict(hour), "unplaced": unplaced, "gone": [], "fault": fault}
 
 
 def test_the_fleet_map_puts_the_liveliest_project_first_and_says_who_messaged_whom_in_the_last_hour(journal, ledger):

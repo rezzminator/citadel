@@ -8,6 +8,7 @@ import pytest
 from citadel import links
 from citadel.chats import ChatError
 from citadel.journal import Journal
+from citadel.ledger import Ledger
 from citadel.links import Links, join, read_ledger
 
 NOW = 1766300000.0
@@ -73,7 +74,9 @@ def link(sender, to, count, ago, text, kind="call"):
     ],
 )  # fmt: skip
 def test_the_links_join_the_ledger_and_citadels_own_sends(ledger, sends, wanted, hour, unplaced):
-    assert join(ledger, sends, ROWS, {"5e55": "mac:gamma"}, "mac", NOW, None) == {"links": wanted, "hour": hour, "unplaced": unplaced, "fault": None}
+    view = join(ledger, sends, ROWS, {"5e55": "mac:gamma"}, "mac", NOW, None)
+    view.pop("gone")  # its own test
+    assert view == {"links": wanted, "hour": hour, "unplaced": unplaced, "fault": None}
 
 
 def ledger_make(path, *rows):
@@ -203,4 +206,19 @@ def test_a_ledger_that_cannot_be_read_is_a_fault_beside_citadels_own_sends(tmp_p
         await until(lambda: seen(journal), "the first links")
 
     found = watch(tmp_path, monkeypatch, scene, here)
-    assert found == [{"links": [link("citadel", "mac:beta", 1, 0, "hello")], "hour": {"site": 1}, "unplaced": 0, "fault": fault.format(tmp_path / "pfm.db")}]
+    assert found == [{"links": [link("citadel", "mac:beta", 1, 0, "hello")], "hour": {"site": 1}, "unplaced": 0, "gone": [], "fault": fault.format(tmp_path / "pfm.db")}]
+
+
+def test_a_message_whose_one_end_is_no_longer_listed_is_counted_and_told_as_such(tmp_path):
+    view = join([said(9, "alpha", "news-one", "go"), said(8, "alpha", "news-one", "again"), said(7, "old-boss", "beta", "x")], [], ROWS, {}, "mac", NOW, None)
+    assert [(g["from"], g["from_name"], g["to"], g["to_name"], g["count"], g["text"]) for g in view["gone"]] == [
+        (None, "old-boss", "mac:beta", "", 1, "x"),
+        ("mac:alpha", "", None, "news-one", 2, "again"),
+    ]
+    assert view["unplaced"] == 3
+    ledger = Ledger(Journal(tmp_path / "journal"), tmp_path / "ledger.json")
+    ledger.apply({"kind": "fleet.links", **view})
+    rows = {chat: {"id": chat, "state": "idle", "since": None, **row} for chat, row in ROWS.items()}
+    told = ledger.fleet_map(rows, now=NOW, history=False)
+    assert "alpha sent news-one (no longer listed) 2 messages" in told
+    assert "old-boss (no longer listed) sent beta 1 message" in told

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import time
 from collections import deque
 from collections.abc import Callable
@@ -78,6 +79,7 @@ def env_int(name: str, default: int | None) -> int | None:
 VOCABULARY_MAX = 100
 ROLES = ("gitter", "foreman", "lander", "speccer", "pcm", "documenter", "tracer", "reviewer")
 COMPACT_SHARE = 0.7  # CITADEL_COMPACT_AT's default: this share of the model's context
+ECHO_WORDS = 5  # a shorter line that repeats the voice may well be his
 COMPACT_RUNS = 3  # usage reports in a row at or past the line: one turn's figure spikes after a tool read and falls back
 COMPACT_RETRY = 60  # seconds after a failed compaction before the next try
 QUIET_WAIT = 30  # seconds a compaction or a switch waits for neither side to speak
@@ -87,6 +89,12 @@ MAP_AGAIN = "The fleet changed. Take this in silently; it replaces every earlier
 STOP, MUTE = "stop_talking", "mute"
 BABBLE_SECONDS = 60  # the least time between two sessions started afresh for cut words
 SPOKEN = (TTSStartedFrame, TTSAudioRawFrame, TTSTextFrame, TTSStoppedFrame)
+
+
+def heard_back(line: str, said: str) -> bool:
+    """Whether a line taken as his is the voice's own words, word for word: ECHO_WORDS or more, in its order."""
+    his, its = (" ".join(re.findall(r"[\w']+", text.casefold())) for text in (line, said))
+    return len(his.split()) >= ECHO_WORDS and f" {his} " in f" {its} "
 
 
 def quota_said(adapter: Any) -> str:
@@ -127,6 +135,7 @@ class Tap(BaseObserver):
         self.turn = 0
         self.user: str | None = None  # the open utterance's words, None when none is open
         self.voice: str | None = None  # the open voice turn's words
+        self.said = ""  # the last voice turn's words, whole
         self._seen: deque[int] = deque(maxlen=256)
         if mode == "audio":  # the voice is heard when the transport plays it
             opening: Callable[[Any], None] = self._voice_turn
@@ -186,7 +195,10 @@ class Tap(BaseObserver):
 
     def _user_final(self) -> None:
         if self.user is not None:
-            self._append("user.words", turn=self.turn, text=self.user, add="", final=True)
+            if heard_back(self.user, self.said):
+                self._append("user.echo", turn=self.turn, text=self.user)
+            else:
+                self._append("user.words", turn=self.turn, text=self.user, add="", final=True)
             self.user = None
 
     def _voice_turn(self, frame: Frame) -> None:
@@ -197,7 +209,7 @@ class Tap(BaseObserver):
     def _voice_words(self, frame: TTSTextFrame) -> None:
         if self.voice is None:
             self._voice_turn(frame)
-        self.voice = (self.voice or "") + frame.text
+        self.voice = self.said = (self.voice or "") + frame.text
         self._append("voice.words", turn=self.turn, text=self.voice, add=frame.text)
 
     def _speaking(self, on: bool) -> None:

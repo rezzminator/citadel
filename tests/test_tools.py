@@ -289,9 +289,9 @@ def test_chat_search_of_all_chats_ranks_chats_by_hits_and_names_a_chat_it_could_
 FAILURES = [
     ("chat_read", {"chat": "alpha", "what": "tail"}, "what must be last, entries or outline, not 'tail'."),
     ("chat_search", {"chat": "alpha", "words": " "}, "A search needs its words."),
-    ("chat_read", {"chat": "nobody"}, "No chat is called “nobody”."),
+    ("chat_read", {"chat": "nobody"}, "No chat is called “nobody”. Closest: machine-one:beta, machine-two:beta, machine-one:alpha."),
     ("chat_read", {"chat": "beta"}, "More than one chat fits “beta”: machine-one:beta, machine-two:beta. Name the machine or point at one."),
-    ("chat_send", {"chat": "nobody", "prompt": "x"}, "No chat is called “nobody”."),
+    ("chat_send", {"chat": "nobody", "prompt": "x"}, "No chat is called “nobody”. Closest: machine-one:beta, machine-two:beta, machine-one:alpha."),
     ("chat_status", {"chat": "this"}, "No chat is pointed at: say which chat you mean."),
     ("order", {"op": "swap", "text": "x"}, "op must be add, edit or remove, not 'swap'."),
     ("memory_write", {"name": "Demo", "line": "The demo is on Friday."}, "Not written: a memory's name is 2 to 5 words."),
@@ -299,8 +299,8 @@ FAILURES = [
     ("memory_forget", {"name": "zebra stripes"}, "No memory is called “zebra stripes”: nothing forgotten."),
     ("order", {"op": "remove", "n": 5}, "There is no order [5]."),
     ("order", {"op": "add", "text": ""}, "An order needs its words."),
-    ("watch", {"chat": "nobody", "on": True}, "No chat is called “nobody”."),
-    ("news", {"level": "none", "chat": "nobody"}, "No chat is called “nobody”."),
+    ("watch", {"chat": "nobody", "on": True}, "No chat is called “nobody”. Closest: machine-one:beta, machine-two:beta, machine-one:alpha."),
+    ("news", {"level": "none", "chat": "nobody"}, "No chat is called “nobody”. Closest: machine-one:beta, machine-two:beta, machine-one:alpha."),
     ("news", {"level": "loud"}, "level is one of all, needs, none: nothing changed."),
     ("limit", {}, "No limit is tracked: the engine holds no quota."),
 ]
@@ -337,10 +337,10 @@ def test_an_unforeseen_failure_still_comes_back_as_a_result(ctx, monkeypatch):
 
 def test_chat_send_goes_in_at_once_and_with_tell_me_asks_to_hear_the_answer(ctx):
     plain = call(ctx, "chat_send", chat="machine-one:beta", prompt="Pick a date format.")
-    assert (plain.text, plain.chat, plain.ok) == ("Sent to beta.", "machine-one:beta", True)
+    assert (plain.text, plain.chat, plain.ok) == ("Sent to beta: delivered; nothing shows yet that the chat acted on it.", "machine-one:beta", True)
     assert appended(ctx, "watch") == []
     told = call(ctx, "chat_send", chat="alpha", prompt="Go on.", tell_me=True)
-    assert told.text == "Sent to alpha."
+    assert told.text == "Sent to alpha: delivered; nothing shows yet that the chat acted on it."
     empty = call(ctx, "chat_send", chat="alpha", prompt=" ")
     assert (empty.text, empty.ok) == ("There is nothing to send: the prompt is empty.", False)
     assert ctx.chats.sent == [("machine-one:beta", signed("Pick a date format.", "beta", HERE)), ("machine-one:alpha", signed("Go on.", "alpha", HERE))]
@@ -473,7 +473,7 @@ def test_a_name_no_row_carries_is_looked_for_in_one_fresh_listing(ctx):
 
     ctx.fleet.refresh = refresh
     sent = call(ctx, "chat_send", chat="newborn", prompt="go")
-    assert (sent.text, sent.ok, ctx.fleet.refreshed) == ("Sent to newborn.", True, 1)
+    assert (sent.text, sent.ok, ctx.fleet.refreshed) == ("Sent to newborn: delivered; nothing shows yet that the chat acted on it.", True, 1)
 
 
 def test_limit_tells_what_this_citadel_spent_against_the_provider_line(ctx, adapter_fake, monkeypatch):
@@ -485,8 +485,8 @@ def test_limit_tells_what_this_citadel_spent_against_the_provider_line(ctx, adap
     ctx.quota = Quota(ctx.journal, adapter_fake, "fake-1")
     monkeypatch.setattr(tools.time, "time", lambda: T0 + 30)  # the journal's clock stands at T0
     assert call(ctx, "limit").text == (
-        "Tokens a minute: 1,240 used, 3,760 left under a line of 5,000. Fakery publishes 5,000. All of it comes back in 30 s.\n"
-        "Sessions a day: 1 used, 2 left under a line of 3. Fakery publishes 3. All of it comes back in 23 h."
+        "Tokens a minute: 1,240 used, 3,760 left of 5,000. Fakery publishes 5,000. All of it comes back in 30 s.\n"
+        "Sessions a day: 1 used, 2 left of 3. Fakery publishes 3. All of it comes back in 23 h."
     )
 
 
@@ -596,3 +596,16 @@ def test_its_memories_storyline_and_watch_follow_a_renamed_chat(ctx):
     state = ctx.ledger.state
     assert (ctx.memories.get("Alpha demo").about, [w["chat"] for w in state["watches"]], list(state["storylines"])) == ("exports", ["machine-one:exports"], ["machine-one:exports"])
     assert state["storylines"]["machine-one:exports"]["answered"][0]["head"] == "half done"
+
+
+def test_chat_status_says_an_unknown_time_as_unknown(ctx):
+    held = ctx.fleet.held["machine-one:alpha"]
+    held["since"] = None
+    assert call(ctx, "chat_status", chat="alpha").text.startswith("alpha is working. Model: m1.")
+    held["state"], ctx.chats.state = "idle", "idle"
+
+    async def status(chat):
+        return {"state": "idle", "model": "m1"}
+
+    ctx.chats.status = status
+    assert call(ctx, "chat_status", chat="alpha").text.startswith("alpha is idle, since when unknown. Model: m1.")

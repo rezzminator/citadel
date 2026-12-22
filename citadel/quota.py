@@ -4,8 +4,8 @@
   the window and the line. view(now) is the `quota` event's body; say(now) its sentences.
 - words: the sentences of a view, for the voice's `limit` tool and `citadel status`.
 
-The line starts at the published number. A turn the provider served above it raises it (basis
-`passed`); a refusal sets it to what was spent when it came (basis `refused`). The newest evidence wins.
+The line is the published number; a refusal below it sets it to what was spent when it came (basis `refused`)
+until more is served. The most one window served past the published number is kept as `highest`, never as a limit.
 Every window is rolling.
 shortcut: every window is rolling; a provider that resets on the clock (a daily limit at midnight) is
 counted as the stricter rolling window, upgrade when an adapter needs it.
@@ -30,6 +30,7 @@ class _Meter:
         self.line = limit.amount
         self.basis, self.basis_t = "published", None
         self.hold: float | None = None
+        self.highest: tuple[int, float] | None = None  # the most one window served past the published figure, and when
 
     def inside(self, now: float) -> list[list[float]]:
         """The entries that still count at `now`: an entry counts while now - t < seconds."""
@@ -44,12 +45,14 @@ class _Meter:
             return
         self.entries.append([t, n])
         spent = self.used(t)
-        if spent > self.line:  # the provider served more than the line: it is no ceiling
-            self.line, self.basis, self.basis_t = spent, "passed", t
+        if spent > self.limit.amount and spent > (self.highest or (0, 0))[0]:
+            self.highest = (spent, t)
+        if self.basis == "refused" and spent > self.line:  # it served more than it once refused: the published figure again
+            self.line, self.basis, self.basis_t = self.limit.amount, "published", None
 
     def refused(self, t: float, retry: float | None) -> None:
         spent = self.used(t)
-        if spent > 0:
+        if 0 < spent < self.limit.amount:  # a refusal above the published figure lifts nothing
             self.line, self.basis, self.basis_t = spent, "refused", t
         self.hold = t + retry if retry else None
 
@@ -75,6 +78,8 @@ class _Meter:
             "line": self.line,
             "basis": self.basis,
             "basis_t": self.basis_t,
+            "highest": self.highest[0] if self.highest else None,
+            "highest_t": self.highest[1] if self.highest else None,
             "used": used,
             "steps": steps,
             "hold": self.hold if self.hold and self.hold > now else None,
@@ -201,13 +206,13 @@ def words(view: dict[str, Any] | None, now: float) -> str:
                 used = after
         left = max(0, m["line"] - used)
         label = m["label"][0].upper() + m["label"][1:]
-        line = [f"{label}: {_n(used)} used, {_n(left)} left under a line of {_n(m['line'])}."]
-        if m["basis"] == "passed":
-            line.append(f"{provider} publishes {_n(m['published'])}, and let {_n(m['line'])} through at {_clock(m['basis_t'])}.")
-        elif m["basis"] == "refused":
+        line = [f"{label}: {_n(used)} used, {_n(left)} left of {_n(m['line'])}."]
+        if m["basis"] == "refused":
             line.append(f"{provider} publishes {_n(m['published'])}, and refused at {_n(m['line'])} at {_clock(m['basis_t'])}.")
         else:
             line.append(f"{provider} publishes {_n(m['published'])}.")
+        if m.get("highest"):
+            line.append(f"The most that ever passed is {_n(m['highest'])}, at {_clock(m['highest_t'])}: not a limit.")
         if m["hold"] and m["hold"] > now:
             line.append(f"{provider} said to wait until {_clock(m['hold'])}, {ago(m['hold'] - now)} from now.")
         if steps:

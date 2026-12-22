@@ -26,7 +26,7 @@ test('the invented call folds to its chronicle, fleet and memory', () => {
   expect([...state.gists.keys()]).toEqual(['here:beta', 'here:zeta']);
   expect([...state.sent.keys()]).toEqual(['here:beta']);
   expect(state.call).toMatchObject({ id: 'c-20261221-173000', voice: 'Ember', adapter: 'some-adapter', context: 131072, trigger: 104857, end: 1766338332.646, reason: 'hangup' });
-  expect(state.usage.window).toBe(8800);
+  expect(state.usage.window).toBe(7100); // the lowest of the last readings
   expect(state.running.size).toBe(0);
 });
 
@@ -333,4 +333,14 @@ test('the lag after him runs from when he stopped, and speech nobody asked for s
   say('user.typed', 140, { turn: 5, text: 'and?' });
   say('voice.words', 141, { turn: 6, text: 'Yes.' });
   expect(lags()).toEqual([0.5, null, null, 1]);
+});
+
+test('the memory gauge holds the lowest of the last three readings, so one spike after a tool read is not drawn', () => {
+  const state = blank();
+  let seq = 0;
+  const read = (window) => {
+    fold(state, { kind: 'usage', seq: ++seq, t: 100 + seq, call: 'c', prompt: 1, completion: 1, window });
+    return state.usage.window;
+  };
+  expect([24327, 90948, 28924, 30000, 31000, 32000].map(read)).toEqual([24327, 24327, 24327, 28924, 28924, 30000]);
 });
