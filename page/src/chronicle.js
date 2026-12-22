@@ -193,7 +193,7 @@ export class Chronicle {
     switch (it.kind) {
       case 'user':
       case 'voice': {
-        const el = h('div', { class: `line said ${it.kind}`, title: clock(it.t) }, h('header', {}, h('i', {}, it.kind === 'user' ? (it.typed ? 'You, typed' : 'You') : 'Power agent'), at, h('span', { class: 'lag' })), h('p', {}));
+        const el = h('div', { class: `line said ${it.kind}`, title: clock(it.t) }, h('header', {}, h('i', {}, it.kind === 'user' ? (it.typed ? 'You, typed' : 'You') : 'Citadel'), at, h('span', { class: 'lag' })), h('p', {}));
         el.text = '';
         this.words(el, it, false);
         return el;
@@ -208,7 +208,7 @@ export class Chronicle {
       case 'answered':
         return h('div', { class: `line answered${it.watched ? ' watched' : ''}`, onclick: () => this.onChat(it.chat) }, h('header', {}, h('i', {}, '◆'), this.name(it.chat), ' answered', h('span', { class: 'meta' }, `${parts(it.chat)[0]} · ${count(it.chars)} characters${it.seconds ? ` · worked ${span(it.seconds)}` : ''}`), at), h('p', {}, it.head));
       case 'told':
-        return h('div', { class: 'line told' }, h('header', {}, h('i', {}, '✉'), h('b', {}, it.sender), ' asks Power Agent to tell you', at), h('p', {}, it.text));
+        return h('div', { class: 'line told' }, h('header', {}, h('i', {}, '✉'), h('b', {}, it.sender), ' asks Citadel to tell you', at), h('p', {}, it.text));
       case 'error':
         return h('div', { class: 'line error' }, h('header', {}, h('i', {}, '!'), 'a problem', at), h('p', {}, it.text));
       case 'fault':

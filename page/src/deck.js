@@ -262,7 +262,7 @@ export class Deck {
     s.el.classList.toggle('focused', on);
     s.el.setAttribute('aria-label', lane.name);
     fill(s.spine, lane.waiting ? h('em', {}, String(lane.waiting)) : null, h('span', {}, lane.name));
-    s.spine.title = said ? `${lane.name} · ${said.who === 'user' ? 'You said' : 'Power agent said'}: ${said.text}` : lane.name;
+    s.spine.title = said ? `${lane.name} · ${said.who === 'user' ? 'You said' : 'Citadel said'}: ${said.text}` : lane.name;
 
     const name = h('h2', { title: this.live ? 'Double-click to rename' : lane.name, ondblclick: (ev) => this.live && (ev.stopPropagation(), this.rename(s, name, lane)) }, lane.name);
     fill(s.title,
@@ -291,7 +291,7 @@ export class Deck {
     } else {
       fill(s.body, h('div', { class: 'preview' },
         h('p', { class: lane.waiting ? 'news on' : 'news' }, lane.waiting ? `${lane.waiting} new ${lane.waiting === 1 ? 'thing' : 'things'} waiting here` : 'Nothing new waiting'),
-        said ? h('blockquote', { class: said.who }, h('span', {}, said.who === 'user' ? 'You said' : 'Power agent said'), h('p', {}, said.text)) : h('p', { class: 'quiet' }, 'No words from this conversation on this page yet.'),
+        said ? h('blockquote', { class: said.who }, h('span', {}, said.who === 'user' ? 'You said' : 'Citadel said'), h('p', {}, said.text)) : h('p', { class: 'quiet' }, 'No words from this conversation on this page yet.'),
         h('p', { class: 'hint' }, on ? 'Opening…' : 'Bring it to the centre to open it')));
     }
   }
