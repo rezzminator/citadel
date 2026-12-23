@@ -161,12 +161,13 @@ export class Chronicle {
         this.clear();
       }
       const el = this.make(it);
+      if (it.kind === 'error') el.dataset.line = it.id;
       if (live) el.classList.add('fresh');
       this.els.set(it.id, el);
       this.add(it, el);
     }
     for (const [id, el] of this.problems) this.problem(el, state.byId.get(id));
-    if (!this.list.querySelector('.line:not(.empty)') && !this.list.querySelector('.empty')) this.list.append(h('div', { class: 'line empty' }, 'Nothing said in this conversation yet. Speak once the call opens (Unmute first when muted), or type below.'));
+    if (!this.list.querySelector('.line:not(.empty)') && !this.list.querySelector('.empty')) this.list.append(h('div', { class: 'line empty' }, 'Nothing said in this conversation yet. Speak once the call opens (Unmute first when muted), or type here.'));
     else if (this.list.querySelector('.line:not(.empty)')) this.list.querySelector('.empty')?.remove();
     this.now?.classList.remove('now');
     const last = [...state.lines].reverse().find((l) => l.kind === 'user' || l.kind === 'voice');

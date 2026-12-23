@@ -4,13 +4,13 @@
 //   /?replay={call}#k=…    a recorded call, played back
 //   /?fixture=1            the invented call shipped with the page; needs no engine
 
-import { scaleOf } from './layout.js';
 import './style.css';
 import { Store, seed } from './store.js';
 import { Api, live, leftOver, lineHeard, Outage, Player, lines } from './feed.js';
-import { Citadel } from './citadel.js';
+import { Spire } from './spire.js';
 import { Chronicle } from './chronicle.js';
-import { Deck } from './deck.js';
+import { Talk } from './talk.js';
+import { sceneOf } from './realm.js';
 import { Hud } from './hud.js';
 import { Sound } from './sound.js';
 import { Meter, reading } from './hearing.js';
@@ -43,6 +43,7 @@ let hearing = null; // what the engine hears of his microphone; its level is nul
 let unheard = null; // when that began
 let mutedWas = null; // lanes.muted as the last event left it: true -> false chimes
 const SAID_KEY = 'citadel.said';
+const PLACES_KEY = 'citadel.places';
 
 const act = {
   // Mute puts the call to sleep and keeps it asleep, across a reload and a restart: nothing goes to Google, and the
@@ -55,6 +56,14 @@ const act = {
   },
   focus: (lane) => send('/api/focus', { lane }),
   reset: (lane) => send(`/api/lanes/${encodeURIComponent(lane)}/reset`),
+  // The words and a panel share the free sky: calling up the one lets the other go.
+  talk(open = document.body.classList.contains('reading') || !talk.open) {
+    if (open) {
+      hud.pop(null);
+      if (held) act.pick(null);
+    }
+    talk.show(open);
+  },
   add: () => send('/api/lanes', { name: `Lane ${store.state.lanes.lanes.length + 1}` }),
   rename: (lane, name) => send(`/api/lanes/${encodeURIComponent(lane)}`, { name }, 'PATCH'),
   close: (lane) => send(`/api/lanes/${encodeURIComponent(lane)}`, undefined, 'DELETE'),
@@ -119,7 +128,6 @@ const act = {
     held = chat;
     hud.select(chat, now());
     scene?.select(chat);
-    layout();
     if (mode === 'live') send('/api/point', { chat });
     else store.push({ kind: 'point', chat, seq: store.state.seq, t: store.state.t });
   },
@@ -147,42 +155,51 @@ async function send(path, body, method = 'POST') {
 }
 
 const hud = new Hud({ store, api, mode, act });
-const chronicle = new Chronicle($('convo'), { onChat: (chat) => act.pick(chat) });
-const deck = new Deck($('deck'), {
+const chronicle = new Chronicle($('talk'), { onChat: (chat) => act.pick(chat) });
+const talk = new Talk($('talk'), {
   live: mode === 'live',
-  calm,
-  // the ring came to rest on a card: that lane is the focus, said to the engine once
-  async onSettle(lane) {
-    if (mode !== 'live' || lane === store.state.lanes.focused) return;
-    deck.sent(lane);
-    if (!(await act.focus(lane))) {
-      deck.pending = null;
-      deck.go(store.state.lanes.lanes.findIndex((l) => l.id === store.state.lanes.focused));
-    }
-  },
+  onFocus: (lane) => mode === 'live' && act.focus(lane),
   onAdd: () => act.add(),
   onRename: (lane, name) => act.rename(lane, name),
   onClose: (lane) => act.close(lane),
   onReset: (lane) => act.reset(lane),
-  onHosted: () => chronicle.bottom(true),
+  onOpen: () => chronicle.bottom(true),
 });
-// the last line spoken in each lane, kept for the cards at the sides
+// the last line spoken in each lane, kept for the lanes' names
 if (mode === 'live') {
   try {
-    for (const [lane, said] of Object.entries(JSON.parse(localStorage.getItem(SAID_KEY) ?? '{}'))) deck.said.set(lane, said);
+    for (const [lane, said] of Object.entries(JSON.parse(localStorage.getItem(SAID_KEY) ?? '{}'))) talk.said.set(lane, said);
   } catch (err) {
     console.warn('the kept last lines could not be read:', err);
   }
 }
 function remember(lane, said) {
-  const was = deck.said.get(lane);
+  const was = talk.said.get(lane);
   if (was?.who === said?.who && was?.text === said?.text) return;
-  if (said) deck.said.set(lane, said);
-  else deck.said.delete(lane);
-  if (mode === 'live') localStorage.setItem(SAID_KEY, JSON.stringify(Object.fromEntries(deck.said)));
+  if (said) talk.said.set(lane, said);
+  else talk.said.delete(lane);
+  if (mode === 'live') localStorage.setItem(SAID_KEY, JSON.stringify(Object.fromEntries(talk.said)));
 }
+// where the projects and chats stand, kept so a reload moves nobody
+const places = {
+  read() {
+    try {
+      return JSON.parse(localStorage.getItem(PLACES_KEY) ?? 'null');
+    } catch (err) {
+      console.warn('the kept places could not be read:', err);
+      return null;
+    }
+  },
+  write(what) {
+    try {
+      localStorage.setItem(PLACES_KEY, JSON.stringify(what));
+    } catch (err) {
+      console.warn('the places could not be kept:', err);
+    }
+  },
+};
 try {
-  scene = new Citadel($('stage'), $('tags'), { calm, onPick: (chat) => act.pick(chat), onFault: (words) => {
+  scene = new Spire($('stage'), $('tags'), { calm, places: mode === 'live' ? places : null, onPick: (chat) => (chat || held) && act.pick(chat === held ? null : chat), onFault: (words) => {
     hud.standing = words;
     hud.banner(words);
   } });
@@ -206,7 +223,7 @@ store.on((ev, state, isLive) => {
   if (ev.kind === 'reset' || arrived) shown = state.call && state.call.end === null ? state.call.lane : state.lanes.focused;
   chronicle.lane = shown;
   chronicle.handle(ev, state, isLive);
-  if (ev.kind === 'reset' || arrived) deck.host(shown);
+  if (isLive) talk.handle(ev, state);
   scene?.handle(ev, state, isLive);
   if (isLive) sound.handle(ev, state, (chat) => scene?.pan(chat) ?? 0);
   if (ev.kind === 'reset' && state.call?.end === null && !line?.open) hud.line = 'closed';
@@ -219,7 +236,6 @@ store.on((ev, state, isLive) => {
     }
     mutedWas = ev.muted;
   }
-  if (ev.kind === 'lanes') paintDeck();
   if (ev.kind === 'memory.reset') remember(ev.lane, null);
   else if (shown && (ev.kind === 'reset' || ev.kind === 'user.words' || ev.kind === 'user.typed' || ev.kind === 'voice.words')) {
     const last = state.lines.findLast((l) => (l.kind === 'user' || l.kind === 'voice') && l.text);
@@ -234,24 +250,15 @@ store.on((ev, state, isLive) => {
   if (held && touches) hud.select(held, now());
 });
 
+// The words keep to the free sky beside the tower; realm.js knows where that is.
 function layout() {
-  const w = innerWidth;
-  const h = innerHeight;
-  const tall = w / h < 0.8;
-  document.documentElement.style.setProperty('--z', String(scaleOf(w, h)));
-  document.body.classList.toggle('tall', tall);
-  const top = $('top').getBoundingClientRect().bottom;
-  const chron = $('deck').getBoundingClientRect();
-  const foot = $('foot').getBoundingClientRect();
-  const read = $('readout').hidden ? 0 : $('readout').getBoundingClientRect().width;
-  // the readout lies over the citadel rather than squeezing it: nothing is placed again when a chat is opened
-  const free = tall ? { x: 0, y: top, w, h: chron.top - top } : { x: chron.right, y: top, w: w - chron.right, h: foot.top - top };
-  scene?.resize(w, h, free, tall ? 0 : read);
+  const { world, talk: sky, controls } = sceneOf(innerWidth, innerHeight);
+  document.body.classList.toggle('up', world === 'up');
+  const root = document.documentElement.style;
+  for (const [name, px] of Object.entries({ x: sky.x, y: sky.y, w: sky.w, h: sky.h, controls: controls.w })) root.setProperty(`--sky-${name}`, `${px}px`);
+  scene?.resize(innerWidth, innerHeight);
 }
 addEventListener('resize', layout);
-// on a tall screen the header takes a second row once its buttons have their words
-const edges = new ResizeObserver(layout);
-for (const id of ['top', 'foot']) edges.observe($(id));
 
 addEventListener('keydown', (ev) => {
   sound.wake();
@@ -260,33 +267,33 @@ addEventListener('keydown', (ev) => {
     if (typing) ev.target.blur();
     else if ($('menu').classList.contains('open')) hud.unfold(false);
     else if (hud.popped) hud.pop(null);
-    else {
-      if (held) act.pick(null);
-      scene?.home();
-    }
+    else if (held) act.pick(null);
+    else talk.show(false);
     return;
   }
   // Alt+1…9 focuses a tab; on a Mac, Option turns the key into another character, so the physical key is read.
   const digit = ev.altKey && !ev.metaKey && !ev.ctrlKey ? /^Digit([1-9])$/.exec(ev.code)?.[1] : null;
   if (digit && mode === 'live') {
     ev.preventDefault();
-    if (store.state.lanes.lanes[Number(digit) - 1]) deck.go(Number(digit) - 1);
+    if (talk.go(Number(digit) - 1)) act.talk(true); // which conversation hears him now is shown
     return;
   }
   if (typing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
   if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
     ev.preventDefault();
-    deck.step(ev.key === 'ArrowLeft' ? -1 : 1);
+    if (talk.step(ev.key === 'ArrowLeft' ? -1 : 1)) act.talk(true);
     return;
   }
   if (ev.key === '/') {
     ev.preventDefault();
+    act.talk(true);
     $('say').querySelector('input').focus();
   } else if (ev.key === ' ' && player) {
     ev.preventDefault();
     player.toggle();
   } else if (ev.key === 'm' || ev.key === 'M') act.mute();
   else if (ev.key === 's' || ev.key === 'S') act.sound();
+  else if (ev.key === 't' || ev.key === 'T') act.talk();
   else if (ev.key === '?') hud.pop('key');
 });
 addEventListener('pointerdown', () => sound.wake(), { once: true });
@@ -303,7 +310,10 @@ function keepLine() {
 
 const meter = new Meter($('hearing'));
 function meterPaint() {
-  meter.show(reading(hearing, { live: mode === 'live' && hud.conn.word === 'live', muted: store.state.lanes.muted, denied: !!line?.denied, gone: line?.open || unheard === null ? 0 : (Date.now() - unheard) / 1000 }));
+  const read = reading(hearing, { live: mode === 'live' && hud.conn.word === 'live', muted: store.state.lanes.muted, denied: !!line?.denied, gone: line?.open || unheard === null ? 0 : (Date.now() - unheard) / 1000 });
+  meter.show(read);
+  hud.deaf = Boolean(read?.warning);
+  $('talk').classList.toggle('deaf', hud.deaf); // not being heard is said even while the talk is away
 }
 
 async function start() {
@@ -360,37 +370,55 @@ async function start() {
   }
 }
 
-// No card before the engine's state is in: a hand on the blank one's cards would be thrown away when the real
-// ones arrive (or worse, land as a focus nobody chose), and the ring would visibly turn from the wrong card.
 // the engine is known not to answer: what it last said of the call holds no more
 const away = () => mode === 'live' && (outage.since !== null || hud.conn.word === 'refused');
-function paintDeck() {
-  if (!store.loaded) return;
-  const call = store.state.call;
-  deck.render(store.state, { callLane: call && call.end === null && !store.state.lanes.muted ? call.lane : null, wake: store.state.wake, away: away() });
-}
-paintDeck();
 
 let before = performance.now();
 let painted = 0;
+let asked = 0;
 function frame(at) {
+  asked = 0;
   const dt = Math.min(0.1, (at - before) / 1000);
   before = at;
   player?.tick(dt);
-  scene?.draw(dt, signal.read(dt), now(), away());
+  picture(dt);
   signal.hush = mode === 'live' && store.state.lanes.muted;
   if (at - painted > 250) {
     painted = at;
+    document.body.classList.toggle('away', away());
     hud.render(store.state, now(), signal, sound, player, away());
-    paintDeck();
+    if (store.loaded) talk.render(store.state);
+    talk.tick(store.state);
   }
-  requestAnimationFrame(frame);
+  go();
 }
+// A fault in the picture takes the paintings away, and at worst the names' movement: never the words and controls.
+function picture(dt) {
+  const heard = signal.read(dt);
+  try {
+    scene?.draw(dt, heard, now(), away());
+  } catch (err) {
+    console.error('the picture failed:', err);
+    if (document.body.classList.contains('bare')) scene = null;
+    else scene.bare('The picture stopped. Every chat and control still works; reload the page to bring it back.');
+  }
+}
+// nothing is drawn while the window is hidden
+function go() {
+  if (!asked && !document.hidden) asked = requestAnimationFrame(frame);
+}
+document.addEventListener('visibilitychange', () => {
+  cancelAnimationFrame(asked);
+  asked = 0;
+  before = performance.now();
+  go();
+});
 
 layout();
 start().then(() => {
   layout();
-  requestAnimationFrame(frame);
+  if (mode === 'replay') talk.show(true); // a past call is its words
+  go();
 });
 if (mode === 'live' && key) report(window, (body, leaving) => api.request('POST', '/api/window', body, leaving).then(() => true, () => false)); // the next start opens the window here
-window.citadel = { store, scene, deck, player: () => player }; // for looking inside from the console
+window.citadel = { store, scene, talk, player: () => player }; // for looking inside from the console

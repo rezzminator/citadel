@@ -1,7 +1,7 @@
 """Writes journal.jsonl: one invented call, every event built by the contract's own constructor.
 
 Run from the repository root: uv run python page/fixtures/make.py
-The page plays it with ?fixture=1, so the view can be built and looked at without an engine.
+The page's tests read it; the call the page itself shows with ?fixture=1 is spire.js's.
 """
 
 from __future__ import annotations

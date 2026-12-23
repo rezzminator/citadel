@@ -66,7 +66,8 @@ function problem(state, ev, where, text, over) {
   const key = `${where} ${text}`;
   const said = state.byId.get(state.problems.get(key));
   if (over) {
-    if (said) said.over = true;
+    // its line too when the conversation was started over meanwhile
+    for (const one of state.lines) if (one.kind === 'error' && one.where === where && one.text === plain(text)) one.over = true;
   } else if (said) {
     if (said.over) state.lines.push(...state.lines.splice(state.lines.indexOf(said), 1));
     Object.assign(said, { count: said.count + 1, last: ev.t, over: false });

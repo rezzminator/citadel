@@ -57,7 +57,7 @@ In the page:
   says "Click anywhere to hear Citadel".
 - Tabs are separate conversations, each with its own memory; only the focused
   tab hears the mic and speaks. `Alt+1`…`9` focus a tab, `+` adds one, a
-  double-click renames it, `×` closes it (its calls stay under Past calls).
+  double-click renames it, `close it` closes it (its calls stay under Past calls).
   What lands for another tab waits under its badge and is spoken when you
   return to it. `/api/ask` takes a `lane` to type into one tab.
   `POST /api/lanes/{id}/reset` starts a tab over: its conversation, memory and
@@ -67,10 +67,10 @@ In the page:
 - The page shows only the focused tab's open call; earlier calls are under
   Past calls, by tab.
 - The text box types to the voice.
-- A click on a chat's name or its light holds that chat ("this chat"); a click on
-  a project goes to it, Escape comes back, drag moves and the wheel zooms.
-- A project keeps its side and place around the heart across a reload; the page
-  remembers them in the browser.
+- A click on a chat's house or name holds that chat ("this chat") and opens what
+  is known of it; Escape lets go.
+- A project keeps its place across a reload; the page remembers it in the
+  browser.
 - Space plays or pauses a replay.
 - Past calls replays any earlier call: words and deeds only, no audio is
   recorded.
@@ -81,30 +81,27 @@ In the page:
 
 ## The citadel
 
-One citadel holds the whole fleet: a low eight-sided machine in red lacquer,
-gold and gunmetal, seen from above. `?` on the page (also under More, as What
-the picture shows) says what each part is.
+One citadel stands over the whole fleet: a painted gothic tower at dusk, high
+above a dark sea. `?` on the page (also under More, as What the picture shows)
+says what each part is.
 
-- The core in the middle is the voice: it burns teal while the voice speaks and
-  amber while you do, and the light round its foot moves with the live sound;
-  muted, it rests warm and closed; with no call it is pale. The lit segments on
-  its crown are the voice's memory in use, with the figure under it.
-- A project is one panel with its name, a chat one line on it with a light and
-  how long it has been idle: teal working, gold waiting on you, red stopped on
-  an error, slate at work without a word for a while, unlit idle, a small square
-  dead. A crowded fleet on a small screen shows some panels as fields of lights;
-  a click on a project opens its names.
-- The eight-sided lines are times: a panel stands by its freshest chat's last
-  activity, the freshest nearest; the outermost line is the longest any chat has
-  been idle and says it.
-- A message is a beam from the keep to that chat, and back when the chat speaks.
-- The panels at the edges: the fleet by state, who needs you, how long chats
-  have been idle, the limit; a very wide screen adds who is at work, the
-  machines, the latest answers, what you sent and the models in use.
-- Mute and the call's state stay in the top bar; voice, sound, memory, past
+- The tower is the voice: its violet windows brighten with the live sound while
+  the voice speaks.
+- A project is an island with its name, a chat a house on it with its name and
+  how long it has been idle. Lit windows and sparks: working; a tall flame:
+  waiting on you; a teal lantern: finished and not looked at yet; one or two
+  windows: idle; red failing light: stalled or stopped on an error; a ruin:
+  ended. A chat keeps its seat while others come and go.
+- A way of light joins each island to the tower. A chat that finishes, waits,
+  stalls or ends sends its light up with its name, about seven seconds, also
+  while muted; a message from the voice travels down to that chat.
+- The talk appears beside the tower while there is talk or a problem and then
+  withdraws; `T` or `/` opens it whole, with the tabs, the text box and the
+  call's time.
+- Mute and the call's state stay at the top right; voice, sound, memory, past
   calls and the key are under More.
-- With no 3D graphics the same names stand on a drawn plan and every control
-  still works.
+- With no graphics the same names stand in the same places with a small sign
+  for their state, and every control still works.
 
 ## Mute and the wake word
 
@@ -343,5 +340,5 @@ settings. The tests ship a fake adapter as an example.
   150,000 tokens on the key, so pytest does not run it: run it after a change to
   `citadel/voice.md`, `citadel/voice_tools.md`, a tool or an adapter.
 - Page: `cd page && bun test && bun run build`
-- `page/?fixture=1` shows an invented demo call built by `uv run python
-  page/fixtures/make.py`.
+- `page/?fixture=1` shows an invented demo call built by `bun
+  page/fixtures/spire.js`; `make.py` there writes the journal the tests read.

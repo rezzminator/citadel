@@ -3,16 +3,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "rm -rf dist && bun build ./index.html --outdir dist --minify && cp fixtures/journal.jsonl dist/fixture.jsonl && cat node_modules/@fontsource/michroma/LICENSE node_modules/@fontsource/saira-condensed/LICENSE node_modules/@fontsource/saira-semi-condensed/LICENSE > dist/fonts-license.txt",
+    "build": "rm -rf dist && bun build ./index.html --outdir dist --minify && cp fixtures/spire.jsonl dist/fixture.jsonl",
     "dev": "bun ./index.html",
     "test": "bun test"
   },
   "dependencies": {
-    "@fontsource/michroma": "^5.3.1",
-    "@fontsource/saira-condensed": "^5.3.1",
-    "@fontsource/saira-semi-condensed": "^5.3.1",
     "@pipecat-ai/client-js": "1.20.0",
-    "@pipecat-ai/small-webrtc-transport": "1.12.1",
-    "three": "0.188.0"
+    "@pipecat-ai/small-webrtc-transport": "1.12.1"
   }
 }

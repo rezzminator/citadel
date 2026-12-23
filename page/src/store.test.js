@@ -1,5 +1,6 @@
 // The page's state is a fold of the journal: the invented call must fold to what it says,
 // looking back must equal folding only that far, and every chat must get a place on the wall.
+import { lostOf } from './realm.js';
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { Store, blank, fold, context, frontierOf, gone, heeded, meter, seed, tightest, laneChain, byLane, plain } from './store.js';
@@ -269,7 +270,7 @@ test('looking back keeps the tabs and Mute as they are now, not as they stood th
   expect([store.state.lanes, store.state.lines.map((l) => l.text)]).toEqual([lanes(false, 1), ['hi']]);
 });
 
-test('a store holds no real state until it is loaded: the deck draws no card before that', () => {
+test('a store holds no real state until it is loaded: the talk names no conversation before that', () => {
   const store = new Store();
   expect(store.loaded).toBe(false);
   store.load([]);
@@ -351,6 +352,15 @@ test('a machine that cannot be reached is one problem line until it answers', ()
   });
   const text = 'attic cannot be reached. I keep trying.';
   expect(seen).toEqual([[[text, 1, false]], [[text, 1, true]], [[text, 2, false]], [[text, 2, true]]]);
+});
+
+test('a machine that answers after the conversation was started over is reachable again', () => {
+  const { state } = new Store();
+  fold(state, { kind: 'fleet.fault', seq: 1, t: 1, machine: 'attic', error: 'timed out' });
+  fold(state, { kind: 'memory.reset', seq: 2, t: 2, lane: state.lanes.focused });
+  expect([...lostOf(state)]).toEqual(['attic']);
+  fold(state, { kind: 'fleet.fault', seq: 3, t: 3, machine: 'attic', error: null });
+  expect([...lostOf(state)]).toEqual([]);
 });
 
 test('a problem said again stays one line, and one that is over is no longer open', () => {

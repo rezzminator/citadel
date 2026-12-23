@@ -8,50 +8,42 @@
 <link rel="stylesheet" href="./src/style.css">
 </head>
 <body>
-<canvas id="stage" aria-label="The citadel: the voice’s keep in the middle, a plate per project, a line per chat"></canvas>
-<div id="keepbox" aria-hidden="true"><canvas id="keep"></canvas></div>
-<canvas id="links" aria-hidden="true"></canvas>
+<canvas id="stage" aria-label="The citadel above a dark sea: an island for every project, a house for every chat"></canvas>
 <div id="tags"></div>
 <header id="top">
-  <div class="brand"><h1>Citadel</h1><span id="engine"></span></div>
   <button id="pill" class="idle"></button>
-  <div id="banner" hidden></div>
   <nav>
+    <button id="b-note" hidden></button>
     <button id="b-mute" title="Mute: the call sleeps and nothing goes to Google; this Mac listens for the wake word alone. M">Mute</button>
-    <button id="b-limit" hidden>Limit</button>
-    <div id="more">
-      <button id="b-more" aria-haspopup="true" aria-expanded="false" title="Voice, sound, memory, past calls and the key">More</button>
-      <div id="menu">
-        <button id="b-voice">Voice</button>
-        <button id="b-sound">Sound on</button>
-        <button id="b-memory">Memory</button>
-        <button id="b-calls">Past calls</button>
-        <button id="b-key" title="What the citadel shows">What the picture shows &nbsp;?</button>
-      </div>
-    </div>
+    <button id="b-more" aria-haspopup="true" aria-expanded="false" title="The talk, the voice, sound, memory, past calls and the key">More</button>
   </nav>
-</header>
-<section id="deck" aria-roledescription="carousel" aria-label="Conversations">
-  <div class="ring"></div>
-  <div class="steer">
-    <button class="prev" title="The conversation before (←)" aria-label="The conversation before">‹</button>
-    <div class="dots" role="group" aria-label="Conversations"></div>
-    <button class="next" title="The next conversation (→)" aria-label="The next conversation">›</button>
+  <div id="menu">
+    <button id="b-talk">The talk</button>
+    <button id="b-voice">Voice</button>
+    <button id="b-sound">Sound on</button>
+    <button id="b-memory">Memory</button>
+    <button id="b-calls">Past calls</button>
+    <button id="b-limit" hidden>Limit</button>
+    <button id="b-key">What the picture shows</button>
+    <p id="engine"></p>
   </div>
-  <div id="convo">
+  <div id="banner" role="alert" hidden></div>
+</header>
+<main id="sky">
+  <section id="talk" aria-label="The talk">
+    <header id="lanes"></header>
     <div id="lines"></div>
     <button id="newer" hidden>↓ newer lines</button>
     <div id="hearing" hidden><span class="name"></span><span class="bar"><i></i></span><span class="level"></span><p class="warning" role="alert"></p></div>
-    <form id="say"><input type="text" name="say" autocomplete="off" placeholder="Type to the voice… ( / )" aria-label="Type to the voice"><button>Send</button></form>
-  </div>
-</section>
-<aside id="readout" hidden></aside>
-<div id="pop" hidden></div>
-<footer id="foot">
-  <div class="lanes"><span>you</span><span>citadel</span><span>deeds</span></div>
-  <canvas id="timeline"></canvas>
-  <div class="under"><span id="timeinfo"></span><span id="signal"></span></div>
-</footer>
+    <form id="say"><input type="text" name="say" autocomplete="off" placeholder="Type to the voice ( / )" aria-label="Type to the voice"><button>Send</button></form>
+    <footer id="foot">
+      <canvas id="timeline" title="The call so far: you, Citadel, its deeds. Press to look back."></canvas>
+      <span id="timeinfo"></span>
+    </footer>
+  </section>
+  <aside id="readout" hidden></aside>
+  <div id="pop" hidden></div>
+</main>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>
