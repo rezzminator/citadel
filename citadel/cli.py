@@ -159,8 +159,9 @@ def up(state: Path, again: bool = False, window_too: bool = True) -> None:
         ready(state)
         if not again:
             page_fresh(state)
-        keeping, child, asked = keeper.kept(state), None, time.time()
+        keeping, child = keeper.kept(state), None
         keeper.wish_write(state, "up")
+        asked = keeper.wish(state)[1]
         if not keeping:
             child = subprocess.Popen(
                 [sys.executable, "-m", "citadel.cli", "serve"],
@@ -181,7 +182,7 @@ def up(state: Path, again: bool = False, window_too: bool = True) -> None:
             elif child and child.poll() is not None:
                 raise Failed(f"the engine stopped while starting; see {log_file()}")
             fault = (keeper.kept(state) or {}).get("fault")
-            if fault and fault["at"] > asked:
+            if fault and fault.get("wish") == asked:  # an older wish's fault is what this one asks to try again
                 raise Failed(f"{fault['text']} It keeps trying.")
             if time.monotonic() > deadline:
                 raise Failed(f"the engine did not answer within {START_SECONDS} seconds; see {log_file()}")

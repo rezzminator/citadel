@@ -8,10 +8,12 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -122,6 +124,72 @@ def test_a_stopped_engine_stays_stopped_until_up_and_a_new_keeper_takes_over_the
     assert (journal(state).count("engine.start"), cli.engine_found(state)) == (2, None)
     cli.up(state)
     assert (answering(state) is not None, journal(state).count("engine.start")) == (True, 3)
+
+
+@pytest.mark.parametrize("ended", ["on the wish before", "on the new wish"])
+def test_up_reports_only_an_end_the_keeper_saw_on_the_wish_up_wrote(state, monkeypatch, ended):  # noqa: F811
+    """A restart: the keeper has read the old wish and is still looking when the engine ends and `up` writes the new one.
+    What it concludes then is no failure of this start; an end it sees once it has read the new wish is."""
+    looking, asked, told, over = (threading.Event() for _ in range(4))
+    engine = {"pid": 1, "port": 1, "key": "invented"}
+    stale = ended == "on the wish before"
+    keeper_looks, up_looks = [], []
+
+    def keeper_look(_):
+        keeper_looks.append(None)
+        look = len(keeper_looks)
+        if look == 1:
+            return engine
+        if look == 2:
+            looking.set()
+            assert asked.wait(BACK), "up wrote no wish"
+            return None if stale else engine
+        if not stale and look < 5:  # reads the new wish and starts one, then sees that it ended
+            return None
+        told.set()  # what the looks before concluded is written
+        over.wait(BACK)
+        raise SystemExit  # ends the keeper's thread
+
+    def start(held):
+        if held.verb == "serve":
+            held.output.write_text("citadel serve: no voice")
+            held.child, held.since = SimpleNamespace(poll=lambda: 1, returncode=1), time.time()
+
+    def up_look(_):
+        up_looks.append(None)
+        if len(up_looks) == 1:
+            return None
+        if len(up_looks) == 2:
+            asked.set()
+            assert told.wait(BACK), "the keeper said nothing"
+            return None
+        return engine
+
+    monkeypatch.setattr(cli.keeper, "engine_found", keeper_look)
+    monkeypatch.setattr(cli.keeper.Held, "start", start)
+    monkeypatch.setattr(cli, "engine_found", up_look)
+    monkeypatch.setattr(cli, "ready", lambda _: None)
+    monkeypatch.setattr(cli, "request", lambda *_, **__: {})
+    def keep():
+        with contextlib.suppress(SystemExit):
+            cli.keeper.keep(state, Path(cli.__file__).parents[1])
+
+    thread = threading.Thread(target=keep, daemon=True)
+    thread.start()
+    try:
+        assert looking.wait(BACK), "the keeper did not look"
+        if stale:
+            cli.up(state, again=True, window_too=False)
+            why = "it ended with code 0"
+        else:
+            with pytest.raises(cli.Failed, match="^Citadel cannot stay up: no voice. It keeps trying.$"):
+                cli.up(state, again=True, window_too=False)
+            why = "no voice."
+        fault = cli.keeper.kept(state)["fault"]
+        assert fault["text"].startswith(f"Citadel cannot stay up: {why}"), fault
+    finally:
+        over.set()
+        thread.join(BACK)
 
 
 @pytest.mark.parametrize("lacking", ["key", "port"])
