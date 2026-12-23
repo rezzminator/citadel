@@ -135,7 +135,6 @@ export async function live(store, api, status, renewed = () => {}, heard = () =>
     const past = (await Promise.all(ids.map((one) => api.call(one)))).flat().filter((ev) => ev.seq <= base.seq && !seen.has(ev.seq) && seen.add(ev.seq));
     const newer = again ? store.events.filter((ev) => ev.seq > base.seq) : [];
     if (again && store.base?.seq > base.seq) return base; // a later look is shown already
-    store.at = null;
     store.load([...past, ...newer], base);
     last = Math.max(last, base.seq);
     return base;
@@ -208,7 +207,6 @@ export class Player {
     this.end = events.at(-1)?.t ?? 0;
     this.now = this.start;
     this.onchange = () => {};
-    store.at = null;
     store.load([], null);
   }
 
@@ -248,7 +246,6 @@ export class Player {
     this.now = Math.min(Math.max(t, this.start), this.end);
     this.i = this.events.findIndex((ev) => ev.t > this.now);
     if (this.i < 0) this.i = this.events.length;
-    this.store.at = null;
     this.store.load(this.events.slice(0, this.i), null);
     this.onchange();
   }

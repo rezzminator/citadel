@@ -33,6 +33,7 @@ from citadel import adapter as adapters, faults
 from citadel import compaction, ear, key, voice, window
 from citadel.app import head as build_commit
 from citadel.hearing import Hearing
+from citadel.history import History
 from citadel.journal import Journal
 from citadel.keeper import lock, port
 from citadel.lanes import LaneError, Lanes
@@ -45,7 +46,7 @@ ASK_SECONDS = 180
 CHAT_CACHE_SECONDS = 5
 SAMPLE = "Good evening, my friend. I am {voice}, and the citadel is listening."
 NOT_BUILT = """<!doctype html><title>Citadel</title>
-<body style="font-family: sans-serif; padding: 2em">
+<body style="font-family: sans-serif; padding: 2em; background: #0c0a09; color: #f3ede2">
 <h1>Citadel</h1><p>The view is not built.</p>
 <p>Build it with <code>bun install &amp;&amp; bun run build</code> in <code>page/</code>, or run <code>citadel up</code>.</p>
 </body>"""
@@ -76,6 +77,7 @@ class Engine:
         self.adapter = adapters.load(self.settings["adapter"])
         self.key = key.load(state, self.adapter)
         self.journal = Journal(state / "journal")
+        self.history = History(self.journal)
         self.quota = Quota(self.journal, self.adapter, self.settings["model"])
         self.ledger = ledger or Ledger(self.journal, state / "ledger.json")
         self.memory = Memory(self.journal, state / "memory")
@@ -481,6 +483,10 @@ def app_make(engine: Engine) -> FastAPI:
             "wake": {"word": engine.word, "fault": engine.word_fault},
             "seq": engine.journal.last_seq,
         }
+
+    @app.get("/api/history", dependencies=api)
+    async def history() -> dict[str, Any]:
+        return await asyncio.to_thread(engine.history.view)
 
     @app.get("/api/calls", dependencies=api)
     async def calls() -> list[dict[str, Any]]:

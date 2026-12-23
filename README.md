@@ -10,7 +10,7 @@ voice and the chats.
 
 A local engine journals everything it hears, says and does. A page in the
 browser shows the call word by word, every tool call with its full text, and the
-fleet as one citadel with sound (see The citadel).
+fleet as one lit cut through the ground, with sound (see The page's picture).
 
 ## Requirements
 
@@ -67,41 +67,56 @@ In the page:
 - The page shows only the focused tab's open call; earlier calls are under
   Past calls, by tab.
 - The text box types to the voice.
-- A click on a chat's house or name holds that chat ("this chat") and opens what
-  is known of it; Escape lets go.
+- A click on a chat holds it ("this chat") and opens what is known of it: its
+  last answer, what it was asked, what Citadel sent it, whom it wrote with, and
+  when it worked; Escape lets go.
 - A project keeps its place across a reload; the page remembers it in the
   browser.
-- Space plays or pauses a replay.
+- The bars at the foot are every day on record: how many chats worked. Drag
+  along them, or press Space to play them, and the whole page shows that moment;
+  Now, or Escape, comes back. In a replay the same bar moves through the call.
 - Past calls replays any earlier call: words and deeds only, no audio is
   recorded.
-- The voice panel lists every voice the model offers; clicking one plays a short
-  sample of it, made on first click and then kept on disk under
+- The voice panel lists every voice the model offers; clicking one takes
+  it, Hear plays a short sample, made on first click and then kept on disk under
   `{state}/voices/{adapter}/`.
-- The Limit button opens the limit meter (see The limit meter).
+- Limits, under More, opens the limit meter (see The limit meter).
 
-## The citadel
+## The page's picture
 
-One citadel stands over the whole fleet: a painted gothic tower at dusk, high
-above a dark sea. `?` on the page (also under More, as What the picture shows)
-says what each part is.
+The page is one cut through the ground. Citadel stands on the high ground, a
+shaft runs down under it, and beside the shaft every project is a hall and every
+chat a name in its hall. Whatever glows is a light that stands for something,
+and the sky is that of your own clock. `?` (also under More, as How to read this
+page) says what each light means.
 
-- The tower is the voice: its violet windows brighten with the live sound while
-  the voice speaks.
-- A project is an island with its name, a chat a house on it with its name and
-  how long it has been idle. Lit windows and sparks: working; a tall flame:
-  waiting on you; a teal lantern: finished and not looked at yet; one or two
-  windows: idle; red failing light: stalled or stopped on an error; a ruin:
-  ended. A chat keeps its seat while others come and go.
-- A way of light joins each island to the tower. A chat that finishes, waits,
-  stalls or ends sends its light up with its name, about seven seconds, also
-  while muted; a message from the voice travels down to that chat.
-- The talk appears beside the tower while there is talk or a problem and then
-  withdraws; `T` or `/` opens it whole, with the tabs, the text box and the
-  call's time.
-- Mute and the call's state stay at the top right; voice, sound, memory, past
-  calls and the key are under More.
-- With no graphics the same names stand in the same places with a small sign
-  for their state, and every control still works.
+- Left of the tower: whether anything needs you, and which chats, the most
+  pressing first. Right of it: what was said last, how the call stands, a
+  limit nearly spent and what went wrong.
+- The tower is the voice. Its stones part while it speaks and the light between
+  them is the live sound; a thin line means it listens; muted, the stones stand
+  closed on an ember. The light above the tower is you, as loud as you are
+  heard. A click on the tower mutes, wakes or opens a call.
+- The strip under a name is when that chat worked: now at the left, two weeks
+  ago at the right, the first hours taking the most room. Beside the name stands
+  how long its state has lasted.
+- A pale strip: it works. Amber: longer than nine in ten turns of its kind. A
+  red lamp: it waits for you. A broken crimson lamp: it failed or went quiet. A
+  green lamp: it finished and you have not looked. A dim name: it ended, or its
+  machine is out of reach.
+- Lights travel. Down from the tower: an order or a question to a chat. Up: a
+  chat that finished, waits, failed or ended, its way staying lit for a while.
+  From name to name: one chat wrote to another. A line sinking through every
+  hall: Citadel looks over the whole fleet.
+- A chat keeps its seat and a project its hall while others come and go, and
+  across a reload.
+- Where the browser cannot work the light out (it needs WebGL 2), the same
+  picture is painted plainly; with reduced motion asked for, nothing travels and
+  the chat it concerns lights up instead.
+
+The days on record come from the journal (`GET /api/history`, the last two
+weeks): who worked when, kept from the fleet events the engine writes anyway.
+Where the engine did not run, nothing is known, and the page shows a gap.
 
 ## Mute and the wake word
 
@@ -166,14 +181,15 @@ says what each part is.
   running Brave). A display that is gone means Brave's default placement.
   macOS asks once to let the terminal control System Events.
 - `uv run citadel app` writes `Citadel.app` with its icon (drawn by
-  `citadel/assets/icon.py`). Its launcher runs the `citadel` command of the main
-  checkout, not of the checkout `app` was run from. The checkout it builds and
-  starts is that one too, until `citadel install` ran: from then on it is the one
-  `install` was run from. When the engine already runs that checkout's HEAD
-  commit (recorded in `engine.json`) it raises the window; otherwise it runs
-  `uv sync` if `uv.lock` or `pyproject.toml` changed, `bun install` if the
-  page's dependencies changed and `bun run build` if the page changed since the engine's commit, then restarts the engine
-  (a call carries on) or starts one. The launcher logs to `{state}/app.log`.
+  `page/fixtures/icon.html`, see Develop). Its launcher runs the `citadel`
+  command of the main checkout, not of the checkout `app` was run from. The
+  checkout it builds and starts is that one too, until `citadel install` ran:
+  from then on it is the one `install` was run from. When the engine already
+  runs that checkout's HEAD commit (recorded in `engine.json`) it raises the
+  window; otherwise it runs `uv sync` if `uv.lock` or `pyproject.toml` changed,
+  `bun install` if the page's dependencies changed and `bun run build` if the
+  page changed since the engine's commit, then restarts the engine (a call
+  carries on) or starts one. The launcher logs to `{state}/app.log`.
 
 ## What the voice can do
 
@@ -340,5 +356,10 @@ settings. The tests ship a fake adapter as an example.
   150,000 tokens on the key, so pytest does not run it: run it after a change to
   `citadel/voice.md`, `citadel/voice_tools.md`, a tool or an adapter.
 - Page: `cd page && bun test && bun run build`
-- `page/?fixture=1` shows an invented demo call built by `bun
-  page/fixtures/spire.js`; `make.py` there writes the journal the tests read.
+- `page/?fixture=1` shows an invented fleet and call built by `bun
+  page/fixtures/fleet.js`; `&at=30` starts it 30 seconds in. `make.py` there
+  writes the journal the tests read.
+- The app's icon is drawn by the page's own light: `cd page && bun build
+  fixtures/icon.html --outdir dist/icon`, open it from a local server, and save
+  a 1024 by 1024 screenshot with a transparent ground as
+  `citadel/assets/icon-1024.png`.

@@ -2,48 +2,54 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0c0a09">
 <title>Citadel</title>
-<link rel="icon" href="data:,">
-<link rel="stylesheet" href="./src/style.css">
+<link rel="icon" type="image/svg+xml" href="./src/icon.svg">
 </head>
 <body>
-<canvas id="stage" aria-label="The citadel above a dark sea: an island for every project, a house for every chat"></canvas>
-<div id="tags"></div>
-<header id="top">
-  <button id="pill" class="idle"></button>
-  <nav>
-    <button id="b-note" hidden></button>
-    <button id="b-mute" title="Mute: the call sleeps and nothing goes to Google; this Mac listens for the wake word alone. M">Mute</button>
-    <button id="b-more" aria-haspopup="true" aria-expanded="false" title="The talk, the voice, sound, memory, past calls and the key">More</button>
-  </nav>
-  <div id="menu">
-    <button id="b-talk">The talk</button>
-    <button id="b-voice">Voice</button>
-    <button id="b-sound">Sound on</button>
-    <button id="b-memory">Memory</button>
-    <button id="b-calls">Past calls</button>
-    <button id="b-limit" hidden>Limit</button>
-    <button id="b-key">What the picture shows</button>
-    <p id="engine"></p>
-  </div>
-  <div id="banner" role="alert" hidden></div>
-</header>
-<main id="sky">
-  <section id="talk" aria-label="The talk">
-    <header id="lanes"></header>
+<canvas id="stage" aria-hidden="true"></canvas>
+<div id="world">
+  <header id="bar">
+    <nav id="lanes" aria-label="Conversations"></nav>
+    <div id="controls">
+      <button id="talk-key" title="The conversation (T)">Talk</button>
+      <button id="mute-key" title="Mute (M)">Mute</button>
+      <button id="more-key" title="Past calls, memory, voice, limits, sound and how to read this page">More</button>
+    </div>
+  </header>
+  <main>
+    <section id="state">
+      <h1 id="headline" aria-live="polite"></h1>
+      <p id="rest"></p>
+      <ol id="needs"></ol>
+    </section>
+    <button id="tower"></button>
+    <section id="words">
+      <p id="his"></p>
+      <p id="said" aria-live="polite"></p>
+      <p id="trouble" role="status"></p>
+      <p id="call"></p>
+      <div id="hearing" hidden><span class="name"></span><span class="bar"><i></i></span><span class="level"></span><p class="warning" role="status"></p></div>
+    </section>
+    <div id="seats" role="group" aria-label="The chats, by project"></div>
+    <button id="below" hidden></button>
+  </main>
+  <footer id="record">
+    <button id="play">Play</button>
+    <div id="days"><input type="range" name="moment" aria-label="The days on record" step="60"><div id="marks" aria-hidden="true"></div><output id="moment"></output></div>
+    <button id="back">Now</button>
+  </footer>
+  <aside id="talk" class="sheet" tabindex="-1" aria-label="The conversation" hidden>
+    <header id="acts"></header>
     <div id="lines"></div>
-    <button id="newer" hidden>↓ newer lines</button>
-    <div id="hearing" hidden><span class="name"></span><span class="bar"><i></i></span><span class="level"></span><p class="warning" role="alert"></p></div>
-    <form id="say"><input type="text" name="say" autocomplete="off" placeholder="Type to the voice ( / )" aria-label="Type to the voice"><button>Send</button></form>
-    <footer id="foot">
-      <canvas id="timeline" title="The call so far: you, Citadel, its deeds. Press to look back."></canvas>
-      <span id="timeinfo"></span>
-    </footer>
-  </section>
-  <aside id="readout" hidden></aside>
-  <div id="pop" hidden></div>
-</main>
+    <button id="newer" hidden>Newer words below</button>
+    <form id="say"><input type="text" name="words" placeholder="Type to Citadel" aria-label="Type to Citadel" autocomplete="off"><button>Send</button></form>
+  </aside>
+  <aside id="sheet" class="sheet" tabindex="-1" hidden></aside>
+  <p id="banner" role="alert" hidden></p>
+</div>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

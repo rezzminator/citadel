@@ -1,10 +1,10 @@
 // The page's state is a fold of the journal: the invented call must fold to what it says,
-// looking back must equal folding only that far, and every chat must get a place on the wall.
-import { lostOf } from './realm.js';
+// and the engine's own state is laid under what came after it.
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { Store, blank, fold, context, frontierOf, gone, heeded, meter, seed, tightest, laneChain, byLane, plain } from './store.js';
 import { called } from './dom.js';
+import { lostOf } from './fleet.js';
 import { memoriesOf } from './memories.js';
 
 const path = new URL('../fixtures/journal.jsonl', import.meta.url).pathname;
@@ -38,33 +38,7 @@ test('events pushed one by one show what the same events loaded at once show', (
   expect(shown(store.state)).toBe(shown(loaded(events).state));
 });
 
-test('looking back shows the fold of the events up to that moment, and returning shows them all', () => {
-  const store = loaded(events);
-  store.seek(120);
-  expect(store.state.seq).toBe(120);
-  expect(store.state.lines.length).toBe(14);
-  expect(shown(store.state)).toBe(shown(loaded(events.filter((ev) => ev.seq <= 120)).state));
-  store.push({ ...events[309], seq: 311 }); // an event arriving while looking back is kept, not shown
-  expect(store.state.seq).toBe(120);
-  store.seek(null);
-  expect(store.state.seq).toBe(311);
-});
-
-test('looking back at a call written before calls carried their context reads it from the settings', () => {
-  const older = events.map((ev) => {
-    if (ev.kind !== 'call.start') return ev;
-    const { context: _c, trigger: _t, ...rest } = ev;
-    return rest;
-  });
-  const store = new Store();
-  store.load(older, { settings: { models: [{ id: 'models/some-live', label: 'Some Live', context: 4242, trigger: 3000 }] } });
-  store.seek(120);
-  expect(store.state.call.context).toBeUndefined();
-  expect(store.state.rows.size).toBeGreaterThan(0); // its own fleet folded, so the engine's is not laid over it
-  expect(context(store.state)).toBe(4242);
-});
-
-test('returning to now lays the engine state at its own moment and folds the newer events on top', () => {
+test('the engine state is laid at its own moment and the newer events fold on top', () => {
   const base = {
     seq: 200,
     fleet: { rows: [{ id: 'here:beta', machine: 'here', name: 'beta', state: 'working' }], failures: [] },
@@ -72,8 +46,6 @@ test('returning to now lays the engine state at its own moment and folds the new
   };
   const store = new Store();
   store.load(events, base);
-  store.seek(120);
-  store.seek(null);
   const { state } = store;
   expect([...state.rows.keys()]).toEqual(['here:beta', 'machine-two:xi', 'here:alpha']);
   expect(state.rows.get('here:beta').state).toBe('idle');
@@ -256,18 +228,6 @@ test('past calls group by tab in tab order, a closed tab’s calls last', () => 
     ['Citadel', ['c-6', 'c-4', 'c-2', 'c-1']],
     ['gone (closed)', ['c-0']],
   ]);
-});
-
-test('looking back keeps the tabs and Mute as they are now, not as they stood then', () => {
-  const lanes = (muted, waiting) => ({ lanes: [{ id: 'main', name: 'Citadel', waiting, memory: 0 }, { id: 'l-1', name: 'Builds', waiting: 0, memory: 0 }], focused: 'l-1', muted });
-  const store = new Store();
-  store.load([{ seq: 4, t: 90, kind: 'lanes', ...lanes(false, 7) }, { seq: 5, t: 100, kind: 'user.typed', call: 'c-1', turn: 1, text: 'hi' }], { seq: 6, lanes: lanes(true, 0) });
-  store.seek(4);
-  expect(store.state.lanes).toEqual(lanes(true, 0));
-  store.push({ seq: 7, t: 110, kind: 'lanes', ...lanes(false, 1) });
-  expect(store.state.lanes).toEqual(lanes(false, 1));
-  store.seek(5);
-  expect([store.state.lanes, store.state.lines.map((l) => l.text)]).toEqual([lanes(false, 1), ['hi']]);
 });
 
 test('a store holds no real state until it is loaded: the talk names no conversation before that', () => {

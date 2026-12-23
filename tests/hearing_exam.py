@@ -484,7 +484,7 @@ class Exam:
         async def reads() -> bool:
             return await self.browser.run("citadel.store.state.lanes.muted") is muted  # the button itself is not drawn in a hidden tab
 
-        await self.browser.run("document.getElementById('b-mute').click()")
+        await self.browser.run("document.getElementById('mute-key').click()")
         await until(reads, "the mute button working", 15)
 
     async def mute(self) -> None:

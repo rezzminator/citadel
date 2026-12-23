@@ -92,6 +92,15 @@ def test_a_route_needs_the_page_token(engine, headers, status, field):
     assert (answer.status_code, answer.json()[name]) == (status, value)
 
 
+def test_the_days_on_record_are_the_page_keys_alone_and_go_on_with_the_journal(engine):
+    with TestClient(app_make(engine)) as client:
+        refused = client.get("/api/history").status_code
+        before = client.get("/api/history", headers={"X-Citadel-Key": TOKEN}).json()
+        said = engine.journal.append("chat.answered", chat="here:map", head="done", chars=4, seconds=1.0, watched=False)
+        after = client.get("/api/history", headers={"X-Citadel-Key": TOKEN}).json()
+    assert (refused, before["answers"], after["answers"], after["seq"]) == (403, [], [[said["t"], "here:map", "done"]], said["seq"])
+
+
 def test_the_events_socket_needs_the_page_token(engine):
     with TestClient(app_make(engine)) as client:
         with pytest.raises(WebSocketDisconnect) as refused, client.websocket_connect("/api/events?since=0"):

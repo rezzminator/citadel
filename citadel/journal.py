@@ -2,7 +2,7 @@
 
 - Journal.append: the only way an event comes to exist; assigns seq and t, writes, tells subscribers.
 - Journal.subscribe: a callback for every later event, in order.
-- Journal.read: events by seq range.
+- Journal.read: events by seq range; Journal.before: where the last days begin.
 - Journal.calls, Journal.call: the calls on record, and one call's events for replay.
 - Journal.deeds: the tools the voice ran, newest first.
 - Journal.search: recall, the events whose words hold the most of a query.
@@ -116,6 +116,11 @@ class Journal:
                 return
             if event["seq"] > since:
                 yield event
+
+    def before(self, days: int) -> int:
+        """The seq just before the first event of the newest `days` files."""
+        first = next(self._lines(self._files()[-days:]), None)
+        return first["seq"] - 1 if first else 0
 
     def calls(self) -> list[Event]:
         """Every call on record, newest first: its span, mode and how much happened in it."""

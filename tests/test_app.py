@@ -36,7 +36,7 @@ def checkout(tmp_path):
         (["README.md", "citadel/voice.py"], []),
         (["uv.lock"], [["uv", "sync"]]),
         (["pyproject.toml"], [["uv", "sync"]]),
-        (["page/src/hud.js"], [["bun", "run", "build"]]),
+        (["page/src/scene.js"], [["bun", "run", "build"]]),
         (["page/package.json"], [["bun", "install"], ["bun", "run", "build"]]),
         (["uv.lock", "page/src/main.js"], [["uv", "sync"], ["bun", "run", "build"]]),
         (["page/README.md"], []),

@@ -5,6 +5,7 @@
     "": {
       "name": "citadel-page",
       "dependencies": {
+        "@fontsource-variable/ysabeau-office": "^5.3.1",
         "@pipecat-ai/client-js": "1.20.0",
         "@pipecat-ai/small-webrtc-transport": "1.12.1",
       },
@@ -14,6 +15,8 @@
     "@babel/runtime": ["@babel/runtime@7.29.20", "", {}, "sha512-Q7uQeXR2XfuvErVZpkPQR71QDIuQ7jNCDgERD8JWLWyREcNj3MGHnt8DMstJPlCnwx5SwNcDsg7ZB/5GqcW+LQ=="],
 
     "@daily-co/daily-js": ["@daily-co/daily-js@0.96.0", "", { "dependencies": { "@babel/runtime": "^7.12.5", "@sentry/browser": "^8.33.1", "bowser": "^2.8.1", "dequal": "^2.0.3", "events": "^3.1.0" } }, "sha512-rwaWvs2OMHo1fbOfVPqcEp6qBNAVDfmb/8LuWJhLVCsMA0R75O1hDSgDubqvtj9ra2Yfp/Qz79NdzaEIJdneyg=="],
+
+    "@fontsource-variable/ysabeau-office": ["@fontsource-variable/ysabeau-office@5.3.1", "", {}, "sha512-e29UGn+ZQblGFaZYQPMtODObQ7p3EsNAm2x3B9lQ/8XDM3QbP0rYRfLlXLrv572XeplMxAE6AKEqL7ar/T5oHQ=="],
 
     "@pipecat-ai/client-js": ["@pipecat-ai/client-js@1.20.0", "", { "dependencies": { "@types/events": "^3.0.3", "bowser": "^2.11.0", "clone-deep": "^4.0.1", "events": "^3.3.0", "typed-emitter": "^2.1.0", "uuid": "^11.1.1" } }, "sha512-6f/zQCETJ9/SbQFcFaNd8grMMHDto7UTMlYZMfPBgUaxsYmR4iyeVHN+dLyvNXk0RaLnAfpN5Lu7Mpv+AnwqGg=="],
 

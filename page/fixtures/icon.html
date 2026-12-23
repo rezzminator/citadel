@@ -1,0 +1,8 @@
+<!doctype html>
+<!-- Draws citadel/assets/icon-1024.png, the app's icon, with the page's own light. In page/:
+     build this file with bun, serve it, and take it 1024 by 1024 on a transparent ground (README, Develop).
+     The app build (citadel/app.py) turns the PNG into the .icns. -->
+<meta charset="utf-8">
+<style>html, body { margin: 0; background: transparent; } canvas { position: fixed; left: 100px; top: 100px; width: 824px; height: 824px; border-radius: 185px; }</style>
+<canvas></canvas>
+<script type="module" src="./icon.js"></script>

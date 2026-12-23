@@ -1,7 +1,7 @@
 // The page's state: the journal's events folded into one object. No DOM, no network.
 //
 // - Store: holds every event of the view, the state they fold to, and the listeners.
-//   push(event) for a live event, load(events) for history, seek(seq) to look at an earlier moment.
+//   push(event) for a live event, load(events) for history.
 // - fold(state, event): the one place an event changes the state.
 // - seed(state, api): the engine's GET /api/state laid over the state (fleet, memory, limits and settings as they are now).
 // - context(state), meter(m, now), tightest(quota, now), heeded(state, ev): what the page reads out of the state.
@@ -399,7 +399,6 @@ export class Store {
     this.state = blank();
     this.base = null; // the /api/state the view started from
     this.loaded = false; // nothing of the engine or the recording is in yet
-    this.at = null; // null = following the newest event; else the seq being looked at
     this.listeners = new Set();
   }
 
@@ -423,27 +422,16 @@ export class Store {
   // One event as it happens.
   push(ev) {
     this.events.push(ev);
-    if (this.at !== null) {
-      if (ev.kind === 'lanes') this.state.lanes = { lanes: ev.lanes, focused: ev.focused, muted: ev.muted };
-      return; // looking at an earlier moment: kept, shown on return
-    }
     fold(this.state, ev);
     this.emit(ev, true);
-  }
-
-  // Look at the view as it was after `seq`; null returns to the newest event.
-  seek(seq) {
-    this.at = seq;
-    this.rebuild();
   }
 
   rebuild() {
     const state = blank();
     // live, the engine's state is laid at the moment it was taken, so newer events fold on top of it
-    const at = this.at === null && this.base && typeof this.base.seq === 'number' ? this.base.seq : null;
-    let seeded = this.at !== null || !this.base;
+    const at = this.base && typeof this.base.seq === 'number' ? this.base.seq : null;
+    let seeded = !this.base;
     for (const ev of this.events) {
-      if (this.at !== null && ev.seq > this.at) break;
       if (!seeded && at !== null && ev.seq > at) {
         seed(state, this.base);
         seeded = true;
@@ -451,27 +439,7 @@ export class Store {
       fold(state, ev);
     }
     if (!seeded) seed(state, this.base);
-    // an earlier moment keeps its folded fleet; the settings always come, as a call written before `context` needs its model's
-    if (this.at !== null && this.base) seed(state, { settings: this.base.settings, ...(state.rows.size === 0 ? { fleet: this.base.fleet } : {}) });
-    // the tabs and Mute are controls, not history: they stay as they are now
-    if (this.at !== null && this.base?.lanes) {
-      state.lanes = this.base.lanes;
-      const newest = this.events.findLast((ev) => ev.kind === 'lanes' && ev.seq > this.base.seq);
-      if (newest) fold(state, { kind: 'lanes', lanes: newest.lanes, focused: newest.focused, muted: newest.muted });
-    }
     this.state = state;
     this.emit({ kind: 'reset' }, false);
-  }
-
-  // The events of the call on show: from its call.start to its call.end or the newest event.
-  callEvents() {
-    let from = 0;
-    for (let i = this.events.length - 1; i >= 0; i -= 1) {
-      if (this.events[i].kind === 'call.start') {
-        from = i;
-        break;
-      }
-    }
-    return this.events.slice(from);
   }
 }

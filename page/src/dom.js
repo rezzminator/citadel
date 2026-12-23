@@ -10,13 +10,13 @@ export function h(tag, props = {}, ...kids) {
     else if (name === 'class') el.className = value;
     else el.setAttribute(name, value === true ? '' : value);
   }
-  el.append(...kids.flat().filter((k) => k != null && k !== false));
+  el.append(...kids.flat(Infinity).filter((k) => k != null && k !== false));
   return el;
 }
 
 // Replaces what `el` holds; a part that is null or false is left out, like h()'s.
 export function fill(el, ...kids) {
-  el.replaceChildren(...kids.flat().filter((k) => k != null && k !== false));
+  el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 }
 
 const two = (n) => String(n).padStart(2, '0');
