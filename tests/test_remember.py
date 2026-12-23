@@ -42,7 +42,7 @@ def item(**changed):
 
 
 def errors(engine):
-    return [(e["where"], e["text"]) for e in engine.journal.read() if e["kind"] == "error"]
+    return [(e["where"], e["text"], e.get("over", False)) for e in engine.journal.read() if e["kind"] == "error"]
 
 
 def looked(engine):
@@ -96,10 +96,12 @@ def test_a_look_that_fails_is_journaled_never_stops_the_compaction_and_reads_the
     say(engine, SAID)
     engine.answers["memories"] = RuntimeError("429 quota")
     assert "CITADEL WAKE" in asyncio.run(compaction.run(engine, "main"))
-    assert errors(engine) == [("memories", "My notes of this talk are not updated yet: something went wrong. I try again by myself.")]
+    failed = ("memories", "My notes of this talk are not updated yet: something went wrong. I try again by myself.")
+    assert errors(engine) == [(*failed, False)]
     engine.answers["memories"] = {"write": []}
     say(engine, "And by year.")
     asyncio.run(compaction.run(engine, "main"))
+    assert errors(engine) == [(*failed, False), (*failed, True)]
     say(engine, "Thanks.")
     asyncio.run(compaction.run(engine, "main"))
     assert [user.partition("The transcript:\n")[2] for user in looked(engine)[1:]] == [f"He: {SAID}\nHe: And by year.", "He: Thanks."]

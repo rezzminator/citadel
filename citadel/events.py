@@ -264,7 +264,8 @@ EXAMPLES: dict[str, dict[str, Any]] = {
 
 
 # Fields an event may leave out. `refusal`: {"limit", "retry"} of a provider's refusal, for the limit meter.
-OPTIONAL: dict[str, dict[str, tuple[type, ...]]] = {"error": {"refusal": (dict,)}}
+# `over`: the trouble this sentence told of has ended.
+OPTIONAL: dict[str, dict[str, tuple[type, ...]]] = {"error": {"refusal": (dict,), "over": (bool,)}}
 
 
 def _fits(value: Any, types: tuple[type, ...]) -> bool:
@@ -316,6 +317,8 @@ def text_of(event: dict[str, Any]) -> str | None:
     kind = event["kind"]
     if kind == "user.words":
         return event["text"] if event["final"] else None
+    if kind == "error" and event.get("over"):
+        return None
     if kind in ("user.typed", "voice.words", "voice.thought", "chat.told", "chat.halted", "news", "error", "memory.gist"):
         return event["text"]
     if kind in ("memory.order", "memory.note"):  # notes: journals from before the memories hold them

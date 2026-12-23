@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -33,6 +34,14 @@ JUDGED = [  # (each 0.2 s level that comes, or an act), the states journaled
     ([-25.1] * 15, []),
     (["spoke -52.1"], ["quiet"]),
     (["spoke -52"], []),
+    (["spoke -53.9 0.8"], []),  # one soft moment
+    (["spoke -60 2", "spoke -60 1.8"], []),
+    (["spoke -60 2", "spoke -60 2"], ["quiet"]),
+    (["spoke -60 2", "spoke -40", "spoke -60 2"], []),
+    (["spoke -60 2", "later 31", "spoke -60 2"], []),  # old soft words do not add up
+    (["spoke -40", "spoke -53.9", "no call"], []),  # loud speech, one soft moment, then mute
+    (["spoke -40", "later 59", "spoke -60"], []),
+    (["spoke -40", "later 61", "spoke -60"], ["quiet"]),
     (["spoke -60", "spoke -61", "spoke -40"], ["quiet", "well"]),
     ([-120] * 15 + ["spoke -60"], ["silent"]),
     (["deaf", -66, "answered", "answered"], ["deaf", "well"]),
@@ -41,7 +50,9 @@ JUDGED = [  # (each 0.2 s level that comes, or an act), the states journaled
 
 
 @pytest.mark.parametrize(("comes", "states"), JUDGED)
-def test_the_microphone_is_judged_by_its_level_and_each_change_is_said_once(tmp_path, comes, states):
+def test_the_microphone_is_judged_by_its_level_and_each_change_is_said_once(tmp_path, monkeypatch, comes, states):
+    now = [1000.0]
+    monkeypatch.setattr(hearing, "time", SimpleNamespace(monotonic=lambda: now[0]))
     journal = Journal(tmp_path)
     call = ["c-1"]
     judge = hearing.Hearing(journal, lambda: call[0])
@@ -50,11 +61,31 @@ def test_the_microphone_is_judged_by_its_level_and_each_change_is_said_once(tmp_
         if one == "no call":
             call[0] = None
         elif isinstance(one, str):
-            name, _, level = one.partition(" ")
-            getattr(judge, name)(*([float(level)] if level else []))
+            name, *given = one.split()
+            if name == "later":
+                now[0] += float(given[0])
+            elif name == "spoke":
+                judge.spoke(float(given[0]), float(given[1]) if len(given) > 1 else 5.0)
+            else:
+                getattr(judge, name)()
         else:
             judge.heard(one)
     assert [(e["state"], e["text"]) for e in journal.read() if e["kind"] == "hearing"] == [(state, NAMES[state]) for state in states]
+
+
+@pytest.mark.parametrize("ends", ["mute", "another call"])
+def test_a_judgement_ends_with_its_call(tmp_path, ends):
+    call = ["c-1"]
+    judge = hearing.Hearing(Journal(tmp_path), lambda: call[0])
+    judge.named("Desk Microphone")
+    judge.heard(-60)
+    judge.spoke(-60, 5.0)
+    assert judge.view() == {"microphone": "Desk Microphone", "level": -60, "state": "quiet", "text": NAMES["quiet"]}
+    call[0] = None if ends == "mute" else "c-2"
+    clean = {"microphone": "Desk Microphone", "level": -60, "state": "well", "text": ""}
+    assert judge.view() == clean  # before the next sound too
+    judge.heard(-60)
+    assert judge.view() == clean
 
 
 MINUTES = [  # (each level that comes, or an act), the (call, microphone, quietest, loudest) journaled

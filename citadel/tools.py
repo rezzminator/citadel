@@ -147,6 +147,7 @@ async def chat_read(ctx: Ctx, chat: str = "", what: str = "last", start: int = 0
     chat_id = await resolve(ctx, chat)
     if what == "last":
         answer = await ctx.chats.last(chat_id)
+        faults.over(ctx.journal, "fleet", chat_door.unread(chat_id))
         row = ctx.fleet.rows().get(chat_id)
         prefix = STILL_WORKING + "\n\n" if row and row["state"] in ("working", "quiet") else ""
         return cut(prefix + quoted(answer), chat_id)

@@ -7,7 +7,7 @@ import { plain } from './store.js';
 const GLYPH = { fleet: '◎', chat_read: '↙', chat_search: '⌕', chat_send: '↗', chat_status: '◔', chat_rename: '✐', memory_write: '✎', order: '§', watch: '◉', recall: '↺', tool_search: '⌕', stop_talking: '∅', mute: '⊘', chat_new: '✚', frontier: '✎', news: '◉', limit: '◔' };
 
 // System lines: quiet, and folded into one when two or more follow each other.
-export const quiet = (it) => it.kind === 'call' || it.kind === 'anchor' || it.kind === 'compact' || it.kind === 'remembered' || (it.kind === 'session' && it.state !== 'lost') || (it.kind === 'fault' && !it.error);
+export const quiet = (it) => it.kind === 'call' || it.kind === 'anchor' || it.kind === 'compact' || it.kind === 'remembered' || (it.kind === 'session' && it.state !== 'lost');
 
 // The chronicle's lines as the page shows them: each id alone, or a run of quiet lines folded together.
 export function groupLines(lines) {
@@ -20,6 +20,9 @@ export function groupLines(lines) {
   }
   return out;
 }
+
+/** The head of a problem's one line: how often and when last, and whether it is over. */
+export const problemHead = (it) => ['a problem', it.count > 1 ? `${it.count} times, last ${clock(it.last).slice(0, 5)}` : null, it.over ? 'over' : null].filter(Boolean).join(' · ');
 
 // A time is shown when two minutes or more passed since the last one shown (every line carries its time on hover).
 /** What a failed tool's card says: one plain sentence; an older journal's raw error is cut to its first. */
@@ -110,6 +113,7 @@ export class Chronicle {
     this.onChat = onChat;
     this.lane = null;
     this.els = new Map();
+    this.problems = new Map(); // line id -> its element: a problem's line changes as it recurs and ends
     this.done = 0;
     this.stick = true;
     this.tail = null; // the last thing appended: {el, quiet, fold}
@@ -133,6 +137,7 @@ export class Chronicle {
 
   clear() {
     this.list.replaceChildren();
+    this.problems.clear();
     this.tail = null;
     this.stampAt = null;
   }
@@ -160,6 +165,7 @@ export class Chronicle {
       this.els.set(it.id, el);
       this.add(it, el);
     }
+    for (const [id, el] of this.problems) this.problem(el, state.byId.get(id));
     if (!this.list.querySelector('.line:not(.empty)') && !this.list.querySelector('.empty')) this.list.append(h('div', { class: 'line empty' }, 'Nothing said in this conversation yet. Speak once the call opens (Unmute first when muted), or type below.'));
     else if (this.list.querySelector('.line:not(.empty)')) this.list.querySelector('.empty')?.remove();
     this.now?.classList.remove('now');
@@ -225,10 +231,12 @@ export class Chronicle {
         return h('div', { class: `line answered${it.watched ? ' watched' : ''}`, onclick: () => this.onChat(it.chat) }, h('header', {}, h('i', {}, '◆'), this.name(it.chat), ' answered', h('span', { class: 'meta' }, `${parts(it.chat)[0]} · ${count(it.chars)} characters${it.seconds ? ` · worked ${span(it.seconds)}` : ''}`), at), h('p', {}, it.head));
       case 'told':
         return h('div', { class: 'line told' }, h('header', {}, h('i', {}, '✉'), h('b', {}, it.sender), ' asks Citadel to tell you', at), h('p', {}, it.text));
-      case 'error':
-        return h('div', { class: 'line error' }, h('header', {}, h('i', {}, '!'), 'a problem', at), h('p', {}, it.text));
-      case 'fault':
-        return quietly(h('div', { class: `line small${it.error ? ' bad' : ''}` }, it.error ? `${it.machine} cannot be reached. I keep trying.` : `${it.machine} answers again`, at), `${it.machine} answers again`);
+      case 'error': {
+        const el = h('div', { class: 'line error' }, h('header', {}, h('i', {}, '!'), h('span', { class: 'what' }), at), h('p', {}, it.text));
+        this.problem(el, it);
+        this.problems.set(it.id, el);
+        return el;
+      }
       case 'order': {
         const did = { add: 'standing order', edit: 'order changed', remove: 'order dropped' }[it.op];
         return h('div', { class: 'line memory' }, h('header', {}, h('i', {}, '§'), `${did} [${it.n}]`, at), it.text ? h('p', {}, it.text) : null);
@@ -250,6 +258,16 @@ export class Chronicle {
       default:
         return h('div', { class: 'line small' }, it.kind);
     }
+  }
+
+  problem(el, it) {
+    if (!it) return;
+    el.querySelector('.what').textContent = problemHead(it);
+    if (el.classList.contains('over') && !it.over && el.isConnected) { // it came back: the store moved it to the end too
+      this.list.append(el);
+      this.tail = { el, quiet: false, fold: null };
+    }
+    el.classList.toggle('over', it.over);
   }
 
   patch(it, live) {

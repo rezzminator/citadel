@@ -18,7 +18,7 @@ const shown = (state) => JSON.stringify([state.lines, [...state.rows], [...state
 test('the invented call folds to its chronicle, fleet and memory', () => {
   const { state } = loaded(events);
   expect(state.seq).toBe(312);
-  expect(state.lines.length).toBe(40);
+  expect(state.lines.length).toBe(39);
   expect(state.lines[4]).toMatchObject({ id: 'u:c-20261221-173000:1', kind: 'user', typed: false, text: 'Which chats are working right now?', final: true });
   expect(state.lines[5]).toMatchObject({ id: 'd:c-20261221-173000:1', kind: 'deed', tool: 'fleet', running: false, ok: true, seconds: 0.9 });
   expect(state.rows.size).toBe(30);
@@ -33,7 +33,7 @@ test('the invented call folds to its chronicle, fleet and memory', () => {
 test('events pushed one by one show what the same events loaded at once show', () => {
   const store = new Store();
   for (const ev of events) store.push(ev);
-  expect(store.state.lines.length).toBe(40);
+  expect(store.state.lines.length).toBe(39);
   expect(shown(store.state)).toBe(shown(loaded(events).state));
 });
 
@@ -338,4 +338,52 @@ test('a nameless chat is called by its label, gone too, and its row moves when i
   fold(state, { seq: 2, t: 2, kind: 'chat.renamed', chat: id, now: 'attic:shop' });
   expect([...state.rows.keys()]).toEqual([]);
   expect(called(id)).toBe('unnamed chat in shop');
+});
+
+test('a machine that cannot be reached is one problem line until it answers', () => {
+  const state = blank();
+  const faults = [['timed out', 1], [null, 2], ['raw {"x"}', 3], [null, 4]];
+  fold(state, { kind: 'fleet.fault', seq: 9, t: 0, machine: 'attic', error: null }); // never told of: no line
+  expect(state.lines).toEqual([]);
+  const seen = faults.map(([error, t]) => {
+    fold(state, { kind: 'fleet.fault', seq: t, t, machine: 'attic', error });
+    return state.lines.map((l) => [l.text, l.count, l.over]);
+  });
+  const text = 'attic cannot be reached. I keep trying.';
+  expect(seen).toEqual([[[text, 1, false]], [[text, 1, true]], [[text, 2, false]], [[text, 2, true]]]);
+});
+
+test('a problem said again stays one line, and one that is over is no longer open', () => {
+  let seq = 0;
+  const state = blank();
+  const come = (kind, t, more = {}) => fold(state, { kind, seq: ++seq, t, call: 'c', ...more });
+  const problems = () => state.lines.filter((l) => l.kind === 'error').map((l) => [l.where, l.count, l.last, l.over]);
+  const say = (where, t, over) => come('error', t, { where, text: `${where} trouble`, ...(over ? { over } : {}) });
+  say('fleet', 1);
+  say('fleet', 2);
+  expect(problems()).toEqual([['fleet', 2, 2, false]]);
+  say('fleet', 3, true);
+  expect(problems()).toEqual([['fleet', 2, 2, true]]);
+  come('news', 3, { text: 'n', aloud: false });
+  come('chat.told', 3, { sender: 's', text: 'between' });
+  say('fleet', 4);
+  expect(state.lines.map((l) => l.kind)).toEqual(['told', 'error']); // back again: at the end
+  expect(problems()).toEqual([['fleet', 3, 4, false]]);
+  for (const [where, kind, more] of [
+    ['voice', 'call.start', {}],
+    ['voice', 'voice.words', { turn: 1, text: 'hi' }],
+    ['words', 'voice.words', { turn: 2, text: 'hi' }],
+    ['engine', 'lanes', { lanes: [], focused: 'main', muted: false }],
+    ['compaction', 'memory.compact', { lane: 'main', add: 0, edit: 0, remove: 0 }],
+    ['memories', 'engine.start', {}],
+  ]) {
+    say(where, 5);
+    const open = () => state.lines.findLast((l) => l.kind === 'error' && l.where === where).over;
+    expect([where, kind, open()]).toEqual([where, kind, false]);
+    come(kind, 6, more);
+    expect([where, kind, open()]).toEqual([where, kind, true]);
+  }
+  say('engine', 7);
+  come('lanes', 8, { lanes: [], focused: 'main', muted: true });
+  expect(state.lines.findLast((l) => l.where === 'engine').over).toBe(false);
 });

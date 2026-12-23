@@ -249,7 +249,7 @@ export class Hud {
       } else if (ev.kind === 'user.typed') bar(ev.t, ev.t, ROWS[0], '#ffa347');
       else if (ev.kind === 'deed.start') deeds.set(ev.deed, ev.t);
       else if (ev.kind === 'deed.end') bar(deeds.get(ev.deed) ?? ev.t, ev.t, ROWS[2], ev.ok ? '#c9d3e0' : '#ff6a5e');
-      else if (ev.kind === 'chat.answered' || ev.kind === 'error' || ev.kind === 'memory.anchor') {
+      else if (ev.kind === 'chat.answered' || (ev.kind === 'error' && !ev.over) || ev.kind === 'memory.anchor') {
         g.fillStyle = ev.kind === 'error' ? '#ff6a5e' : ev.kind === 'chat.answered' ? '#ffd386' : '#6e87a6';
         g.fillRect(x(ev.t) - 0.75, 2, 1.5, hgt - 4);
       }

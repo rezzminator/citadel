@@ -1,8 +1,9 @@
 """Whether he is heard: what the engine receives from his microphone, judged, and the turns his voice makes in it.
 
 - Hearing: the engine's one judgement of the microphone: its name, its level now, and its state (well, silent, roaring,
-  quiet, deaf) with the words that say it. The page's meter and `citadel status` show it; each change is journaled, and
-  so is every minute's quietest and loudest level, which tells afterwards whether a voice arrived at all.
+  quiet, deaf) with the words that say it, only while a call is open: a call's end clears it. Quiet takes several
+  seconds of his speech below the line with no normal speech lately. The page's meter and `citadel status` show it; each
+  change is journaled, and so is every minute's quietest and loudest level, which tells afterwards whether a voice arrived at all.
 - Listener: the first stage of a call's pipeline. It measures what arrives, holds it while the session cannot take it,
   and says again to a new session what the old one did not react to.
 - Louder: a quiet voice raised to where the voice model understands it.
@@ -48,7 +49,9 @@ NOTHING = -120.0  # the level of no audio at all
 SILENT = -90.0  # never louder than this: no microphone in a room is so still
 ROAR = -25.0  # never quieter than this: nobody speaks without a pause
 QUIET = -52.0  # a voice below this is near the edge of what is understood
-QUIET_SECONDS = 30  # how long that is said after his last quiet words
+QUIET_SECONDS = 30  # how long that is said after his last quiet words, and quiet speech older than that adds up no more
+QUIET_SPEECH = 4.0  # seconds of speech below QUIET before it is said
+LATELY = 60.0  # seconds after speech at a normal level in which soft words mean nothing
 FLOOR = -60.0  # a voice below this is not understood: measured with tests/hearing_exam.py's voices
 ABOVE = 5.0  # dB his voice rises over the steady noise around it
 NOISE_SECONDS = 5.0  # what the noise is judged by
@@ -85,13 +88,15 @@ class Hearing:
         self.level: float | None = None  # None while no line is open
         self.state, self.text = "well", ""
         self._levels: deque[float] = deque(maxlen=round(LAST / STEP))
-        self._quiet_t = 0.0
+        self._quiet_t, self._quiet_speech, self._loud_t = 0.0, 0.0, float("-inf")
+        self._judged_call: str | None = None  # the call the state is of
         self._minute: list[float] = []  # the levels since the last hearing.minute, all of one call and one microphone
         self._minute_call: str | None = None
         self._watchers: list[Callable[[dict[str, Any]], None]] = []
 
     def view(self) -> dict[str, Any]:
-        return {"microphone": self.microphone, "level": self.level, "state": self.state, "text": self.text}
+        over = self._call() is None or self._call() != self._judged_call
+        return {"microphone": self.microphone, "level": self.level, "state": "well" if over else self.state, "text": "" if over else self.text}
 
     def subscribe(self, watcher: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
         """`watcher` is given the view at every level (five a second); returns what ends it. None of it is journaled."""
@@ -101,6 +106,8 @@ class Hearing:
     def named(self, microphone: str | None) -> None:
         """The page opened a microphone. What was wrong with the one before stands until this one's sound says otherwise."""
         self._minute_end()
+        if microphone != self.microphone:
+            self._quiet_speech, self._loud_t = 0.0, float("-inf")
         self.microphone = microphone
         self._levels.clear()
         self.text = self._words()
@@ -114,7 +121,7 @@ class Hearing:
     def heard(self, level: float) -> None:
         """The level of the last STEP seconds."""
         self.level = round(level, 1)
-        call = self._call()
+        call = self._current()
         if call != self._minute_call or len(self._minute) >= round(MINUTE / STEP):
             self._minute_end()
         if call is None:
@@ -133,17 +140,35 @@ class Hearing:
                 self._judge("well")
         self._tell()
 
-    def spoke(self, level: float) -> None:
-        """He said something, at this level."""
-        if self._call() is None or self.state in ("silent", "roaring"):
+    def spoke(self, level: float, seconds: float) -> None:
+        """He said something for `seconds`, at this level."""
+        if self._current() is None or self.state in ("silent", "roaring"):
             return
-        if level < QUIET:
-            self._quiet_t = time.monotonic()
+        now = time.monotonic()
+        if level >= QUIET:
+            self._loud_t, self._quiet_speech = now, 0.0
+            if self.state == "quiet":
+                self._judge("well")
+            return
+        if now - self._quiet_t > QUIET_SECONDS:
+            self._quiet_speech = 0.0
+        self._quiet_t = now
+        if now - self._loud_t < LATELY:
+            return
+        self._quiet_speech += seconds
+        if self._quiet_speech >= QUIET_SPEECH:
             self._judge("quiet", level)
-        elif self.state == "quiet":
-            self._judge("well")
+
+    def _current(self) -> str | None:
+        """The call that listens now; what was judged in another one is forgotten."""
+        call = self._call()
+        if call != self._judged_call:
+            self._judged_call, self.state, self.text, self._quiet_speech = call, "well", "", 0.0
+            self._levels.clear()
+        return call
 
     def deaf(self) -> None:
+        self._current()
         self._judge("deaf")
 
     def answered(self) -> None:
@@ -303,7 +328,7 @@ class Listener(FrameProcessor):
     def _spoke(self) -> None:
         if len(self._levels) * STEP < SPEECH:
             return
-        self._hearing.spoke(level_loud(self._levels))
+        self._hearing.spoke(level_loud(self._levels), max(0.0, len(self._levels) * STEP - silence_seconds()))  # the turn ends in that silence
         self._forgive()
         self._owed = asyncio.ensure_future(self._unanswered())
 

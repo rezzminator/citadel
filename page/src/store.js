@@ -26,6 +26,7 @@ export function blank() {
     touched: new Set(), // chats the voice read, checked or sent to on this call
     speaking: { user: false, voice: false },
     lines: [], // the chronicle, oldest first
+    problems: new Map(), // where + sentence of a problem -> its one line's id
     byId: new Map(), // line id -> line
     running: new Map(), // deed line id -> line, while the deed runs
     usage: null,
@@ -49,6 +50,39 @@ function line(state, id, fields) {
   state.lines.push(made);
   state.byId.set(id, made);
   return made;
+}
+
+// What shows that a problem is over, besides the engine saying so: event kind -> whether it ends one of `where`.
+const ENDS = {
+  'engine.start': () => true, // the engine that had it is gone
+  'call.start': (where) => where === 'voice',
+  'voice.words': (where) => where === 'voice' || where === 'words', // the voice speaks again
+  lanes: (where, ev) => where === 'engine' && !ev.muted, // the engine's one problem: the wake word cannot unmute
+  'memory.compact': (where) => where === 'compaction',
+};
+
+// A problem is one line, however often it comes; one that comes back after it was over moves to the end.
+function problem(state, ev, where, text, over) {
+  const key = `${where} ${text}`;
+  const said = state.byId.get(state.problems.get(key));
+  if (over) {
+    if (said) said.over = true;
+  } else if (said) {
+    if (said.over) state.lines.push(...state.lines.splice(state.lines.indexOf(said), 1));
+    Object.assign(said, { count: said.count + 1, last: ev.t, over: false });
+  } else {
+    line(state, `x:${ev.seq}`, { kind: 'error', t: ev.t, where, text: plain(text), count: 1, last: ev.t, over: false });
+    state.problems.set(key, `x:${ev.seq}`);
+  }
+}
+
+function endProblems(state, ev) {
+  const ends = ENDS[ev.kind];
+  if (!ends) return;
+  for (const id of state.problems.values()) {
+    const it = state.byId.get(id);
+    if (ends(it.where, ev)) it.over = true;
+  }
 }
 
 export const SECTIONS = ['goals', 'decisions', 'findings', 'done', 'waiting'];
@@ -105,6 +139,7 @@ export function fold(state, ev) {
   state.seq = ev.seq ?? state.seq;
   state.t = ev.t ?? state.t;
   const c = ev.call;
+  endProblems(state, ev);
   switch (ev.kind) {
     case 'engine.start':
       state.engine = { version: ev.version, pid: ev.pid, port: ev.port };
@@ -242,6 +277,7 @@ export function fold(state, ev) {
       break;
     case 'memory.reset': {
       state.frontier.delete(ev.lane);
+      if (ev.lane === state.lanes.focused) state.problems.clear(); // the chronicle drops their lines
       line(state, `z:${ev.seq}`, { kind: 'reset', t: ev.t, lane: ev.lane });
       break;
     }
@@ -270,7 +306,7 @@ export function fold(state, ev) {
       else state.rows.delete(ev.chat);
       break;
     case 'fleet.fault':
-      line(state, `f:${ev.seq}`, { kind: 'fault', t: ev.t, machine: ev.machine, error: ev.error });
+      problem(state, ev, 'machine', `${ev.machine} cannot be reached. I keep trying.`, ev.error === null);
       break;
     case 'chat.answered':
       state.answers.set(ev.chat, { t: ev.t, head: ev.head, chars: ev.chars, seconds: ev.seconds });
@@ -286,7 +322,7 @@ export function fold(state, ev) {
       line(state, `o:${ev.seq}`, { kind: 'told', t: ev.t, sender: ev.sender, text: ev.text });
       break;
     case 'error':
-      line(state, `x:${ev.seq}`, { kind: 'error', t: ev.t, where: ev.where, text: plain(ev.text) });
+      problem(state, ev, ev.where, ev.text, ev.over);
       break;
     default: // a kind this page does not know is kept in the list and changes nothing
   }

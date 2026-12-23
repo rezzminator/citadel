@@ -381,6 +381,8 @@ pre { margin: 0; font: 400 max(13px, 0.86em)/1.6 var(--mono); white-space: pre-w
 .told header i, .error header i, .memory header i { font-style: normal; }
 .error { border-left: 1px solid var(--red); padding-left: 0.85em; margin-left: 0.85em; }
 .error header, .error header i { color: #ff8f85; }
+.error.over { border-left-color: currentColor; opacity: 0.55; }
+.error.over header, .error.over header i { color: inherit; }
 .memory { border-left: 1px solid #8fa3bd; padding-left: 0.85em; margin-left: 0.85em; }
 .memory header i { color: #a9bbd4; }
 .memory p { color: #aab4c1; font-size: 0.94em; }

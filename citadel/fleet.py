@@ -24,11 +24,12 @@ import sqlite3
 import time
 from collections import Counter
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from citadel import faults
-from citadel.chats import ChatError, Unanswered, called, turn_started, unnamed
+from citadel.chats import ChatError, Unanswered, turn_started, unnamed, unread
 from citadel.watcher import Herdsman, Watcher
 
 log = logging.getLogger("citadel.fleet")
@@ -56,6 +57,18 @@ def crosschat_db() -> Path:
     return Path(state) / "crosschat.db"
 
 
+LIST_OUTAGE = 180.0  # seconds without a good listing, of all machines or of one, before he is told
+LIST_TROUBLE = "I cannot read the list of your chats right now. I keep trying."
+WATCH_TROUBLE = "Watching your chats hit a problem. I keep trying."
+LATE_TROUBLE = "I may notice changes in your chats a little later than usual."
+DB_AGAIN = 60.0  # seconds before crosschat's database is tried again
+
+
+def _cause(error: str) -> str:
+    """The cause in a failure's words, without what pfm printed: that holds the chats themselves."""
+    return re.split(r"\{|\[\s*[\[{\"]|(?<=in JSON):", error.strip().partition("\n")[0])[0].rstrip(" :'")[:200] or "no reason given"
+
+
 class Fleet:
     def __init__(self, chats: Any, journal: Any, ledger: Any, clock: Callable[[], float] = time.time):
         self.chats, self.journal, self.ledger, self._clock = chats, journal, ledger, clock
@@ -64,7 +77,12 @@ class Fleet:
         self._started = False
         self._prompted: dict[str, float] = {}  # chat -> when a new prompt showed on a chat listed idle
         self._last_snapshot = 0.0
-        self._listing_error: str | None = None
+        self._listed_at = time.monotonic()  # the last good listing, the start before there is one
+        self._listing_told = False  # this outage
+        self._listing_causes: set[str] = set()  # logged already
+        self._down: dict[str, float] = {}  # machine that cannot be listed -> its last good listing
+        self._down_told: set[str] = set()  # of them, those journaled as a fleet.fault
+        self._down_shown: set[str] = set()  # the machines the last snapshot gives as failed
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
         self._poke = asyncio.Event()
@@ -106,10 +124,11 @@ class Fleet:
         try:
             await self.refresh()
         except ChatError:
-            pass  # journaled once by refresh; the wake says the fleet could not be listed
+            pass  # refresh logs it; the wake says the fleet could not be listed
 
     def snapshot(self) -> None:
         self._last_snapshot = self._clock()
+        self._down_shown = set(self._faults)
         self.journal.append("fleet.snapshot", chats=list(self.rows().values()), failures=self.failures())
 
     async def settle(self) -> None:
@@ -117,26 +136,54 @@ class Fleet:
             await asyncio.gather(*list(self._tasks))
 
     async def refresh(self) -> None:
-        """Lists now; a listing that fails is journaled once and raised, the rows held stay."""
+        """Lists now; a listing that fails is raised and the rows held stay. He is told once, after LIST_OUTAGE without a good one."""
         async with self._lock:
             begun = time.monotonic()
             try:
                 listed, failures = await self.chats.list()
             except ChatError as error:
-                if str(error) != self._listing_error:  # once, not every few seconds
-                    faults.say(self.journal, "fleet", "I cannot read the list of your chats right now. I keep trying.", f"The chat list could not be read: {error}")
-                self._listing_error = str(error)
+                self._unlisted(str(error))
                 raise
-            self._listing_error = None
+            good_at, self._listed_at = self._listed_at, time.monotonic()
+            if self._listing_told:
+                self._listing_told = False
+                self._listing_causes.clear()
+                faults.over(self.journal, "fleet", LIST_TROUBLE)
             self._diff(listed, failures, begun)
+            self._machines(good_at)
+
+    def _unlisted(self, error: str) -> None:
+        raw = f"the chat list could not be read: {_cause(error)}"
+        self._cause_log(raw)
+        if not self._listing_told and time.monotonic() - self._listed_at >= LIST_OUTAGE:
+            self._listing_told = True
+            faults.say(self.journal, "fleet", LIST_TROUBLE, raw)
+
+    def _cause_log(self, raw: str) -> None:
+        kind = re.sub(r"\d+", "#", raw)  # its numbers (seconds, pids) make it no other cause
+        if kind not in self._listing_causes:
+            self._listing_causes.add(kind)
+            faults.log("fleet", LIST_TROUBLE, raw)
+
+    def _machines(self, good_at: float) -> None:
+        """Each machine this listing could not reach is journaled once, after LIST_OUTAGE without a good listing of it, and
+        again when it answers. `good_at`: the good listing before this one."""
+        for machine, error in self._faults.items():
+            self._cause_log(f"{machine} could not be listed: {error}")
+            if self._listed_at - self._down.setdefault(machine, good_at) >= LIST_OUTAGE and machine not in self._down_told:
+                self._down_told.add(machine)
+                self.journal.append("fleet.fault", machine=machine, error=error)
+        for machine in [machine for machine in self._down if machine not in self._faults]:
+            del self._down[machine]
+            if machine in self._down_told | self._down_shown:
+                self.journal.append("fleet.fault", machine=machine, error=None)
+            self._down_told.discard(machine)
+            self._down_shown.discard(machine)
 
     def _diff(self, listed: list[dict[str, Any]], failures: list[dict[str, str]], begun: float) -> None:
         now, first = self._clock(), not self._started
-        down = {f["machine"]: f["error"] for f in failures}
+        down = {f["machine"]: _cause(f["error"]) for f in failures}
         events: list[tuple[str, dict[str, Any]]] = []
-        if not first:
-            events += [("fleet.fault", dict(machine=m, error=e)) for m, e in down.items() if m not in self._faults]
-            events += [("fleet.fault", dict(machine=m, error=None)) for m in self._faults if m not in down]
         self._faults = down
         answered, moved, added = [], [], []
         renamed = self._moved_on(listed)
@@ -204,6 +251,7 @@ class Fleet:
                 self._completed.pop(chat, None)
                 self._ends.pop(chat, None)
                 self._unseen.discard(chat)
+                faults.over(self.journal, "fleet", unread(chat))
                 moved.append((chat, self._heard.pop(chat), "dead", 0.0, None))
                 events.append(("fleet.change", dict(chat=chat, row=None, changed=[])))
         if first:
@@ -582,11 +630,12 @@ class Fleet:
                 try:
                     async with self._reads:
                         text = await self.chats.last(chat)
+                    faults.over(self.journal, "fleet", unread(chat))
                 except Unanswered:  # nothing failed: its transcript may lag
                     how = "unread"
                     continue
                 except ChatError as error:
-                    faults.say(self.journal, "fleet", f"I could not read what {called(chat)} answered. Ask me to read it again.", f"The answer of {chat} could not be read: {error}")
+                    faults.say(self.journal, "fleet", unread(chat), f"The answer of {chat} could not be read: {error}")
                     self._halted(chat, "unread", "")
                     return
             if how not in ("open", "unwritten"):
@@ -638,7 +687,7 @@ class Fleet:
             try:
                 await self.refresh()  # the new name is listed at once
             except ChatError:
-                pass  # journaled once by refresh
+                pass  # refresh says it once it lasts
             while self._filling:  # each ends with its status read or timed out
                 await asyncio.sleep(0.05)
             if chat in self._renamed:
@@ -658,11 +707,12 @@ class Fleet:
                 self._poke.clear()
                 try:
                     await self.refresh()
+                    faults.over(self.journal, "fleet", WATCH_TROUBLE)
                 except ChatError:
-                    pass  # journaled once by refresh
+                    pass  # refresh says it once it lasts
                 except Exception as error:  # the watcher outlives any one listing's surprise
                     log.exception("fleet listing failed")
-                    faults.say(self.journal, "fleet", "Watching your chats hit a problem. I keep trying.", f"The fleet watcher failed: {error}")
+                    faults.say(self.journal, "fleet", WATCH_TROUBLE, f"The fleet watcher failed: {error}")
                 await self._herdsmen_kept()
                 try:
                     await asyncio.wait_for(self._poke.wait(), seconds)
@@ -694,14 +744,21 @@ class Fleet:
         path = crosschat_db()
         if not path.exists():
             return
-        try:
-            connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
-            version = connection.execute("PRAGMA data_version").fetchone()[0]
-            while True:
-                await asyncio.sleep(DB_POLL)
-                now = connection.execute("PRAGMA data_version").fetchone()[0]
-                if now != version:
-                    version = now
-                    self._poke.set()
-        except sqlite3.Error as error:
-            faults.say(self.journal, "fleet", "I may notice changes in your chats a little later than usual.", f"crosschat's database could not be watched: {error}")
+        told = False
+        while True:
+            try:
+                with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)) as connection:
+                    version = connection.execute("PRAGMA data_version").fetchone()[0]
+                    told = False
+                    faults.over(self.journal, "fleet", LATE_TROUBLE)
+                    while True:
+                        await asyncio.sleep(DB_POLL)
+                        now = connection.execute("PRAGMA data_version").fetchone()[0]
+                        if now != version:
+                            version = now
+                            self._poke.set()
+            except sqlite3.Error as error:
+                if not told:  # once, not at every try
+                    told = True
+                    faults.say(self.journal, "fleet", LATE_TROUBLE, f"crosschat's database could not be watched: {error}")
+            await asyncio.sleep(DB_AGAIN)

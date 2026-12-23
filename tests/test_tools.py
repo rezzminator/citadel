@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from citadel import tools
+from citadel import faults, tools
 from citadel.chats import ChatError, Unconfirmed
 from citadel.memories import Memories
 from citadel.memory import Memory
@@ -225,7 +225,10 @@ def test_chat_read_answers_with_the_newest_answer_and_says_when_the_chat_is_stil
         True,
     )
     ctx.fleet.held["machine-one:alpha"]["state"] = "idle"
+    said = "I could not read what alpha answered. Ask me to read it again."
+    faults.say(ctx.journal, "fleet", said, "timed out")
     assert call(ctx, "chat_read", chat="alpha").text == "<<<The export is split by month.>>>"
+    assert appended(ctx, "error")[1:] == [{"kind": "error", "where": "fleet", "text": said, "over": True}]
 
 
 READS = [

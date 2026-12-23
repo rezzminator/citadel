@@ -3,7 +3,7 @@
 - Watcher.run, Herdsman.run: forever; one at a time. One that ends is logged with its reason and started again after a
   wait that doubles up to its `rest_max`; the listing holds the fleet meanwhile.
 - Watcher: one long `pfm chat watch` over every chat of this machine; it ends too when it hangs or prints a line nobody
-  knows, and its loss is journaled.
+  knows; its loss is journaled, and that it is back with the next one's first line.
 - Herdsman: Herdr's readings of one machine's agents. Its loss is the log's alone: what is seen of the chats stays whole.
   It rests a minute at most, so that Herdr is read again soon after a sleep or an outage.
 """
@@ -22,6 +22,7 @@ from citadel.chats import ChatError, parse_watch
 from citadel.state import quiet_seconds
 
 REST = 1.0
+LOST = "I lost sight of your chats for a moment. I am starting to watch them again."
 HANG = 60  # seconds the listing may contradict the watcher; pfm samples every 10
 LOOK = 2.0
 
@@ -85,12 +86,14 @@ class Watcher(_Kept):
     def __init__(self, chats: Any, fleet: Any, journal: Any):
         self.chats, self.fleet, self.journal = chats, fleet, journal
         self.quiet = quiet_seconds()
+        self._reads = False  # a line came since the last loss
         self._known: set[tuple[str, str | None, str]] = set()  # disagreements a fresh watcher repeated: pfm's own two views, no hang
 
     def _lost(self, why: str, told: str | None, rest: float) -> None:
         self.fleet.unheard()
-        if why != told:  # once, not at every try
-            faults.say(self.journal, "fleet", "I lost sight of your chats for a moment. I am starting to watch them again.", f"pfm's chat watcher stopped: {why}; it is started again")
+        if self._reads or why != told:  # once, not at every try
+            self._reads = False
+            faults.say(self.journal, "fleet", LOST, f"pfm's chat watcher stopped: {why}; it is started again")
 
     async def _watch(self) -> str:
         reading = asyncio.ensure_future(self._read())
@@ -121,3 +124,5 @@ class Watcher(_Kept):
                 if state == "working" and float(fields.get("quiet_seconds", 0)) >= self.quiet:
                     state = "quiet"
                 self.fleet.heard(word, name, state, fields)
+                self._reads = True
+                faults.over(self.journal, "fleet", LOST)

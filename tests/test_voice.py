@@ -16,7 +16,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
 
-from citadel import voice
+from citadel import events, faults, voice
 from citadel.journal import Journal
 from citadel.signature import HERE
 from citadel.tools import Result
@@ -113,6 +113,11 @@ def test_tap_reports_an_error_once_and_ends_the_call_on_a_refusal(tmp_path, adap
         {"kind": "error", "where": "voice", "text": "I had to stop: Fakery's free limit is used up for now. Open the call again in a little while.", "refusal": {"limit": "tokens-minute", "retry": None}},
     ]
     assert fatal == ["quota"]
+    seen = journal.last_seq
+    for sentence in ("The voice stumbled: something went wrong. I carry on.", "The voice stumbled: something went wrong. I carry on.", "never said"):
+        faults.over(journal, "voice", sentence)
+    assert [(e["text"], e["over"]) for e in journal.read(since=seen)] == [("The voice stumbled: something went wrong. I carry on.", True)]
+    assert [events.text_of(e) for e in journal.read(since=seen)] == [None]
 
 
 class Tool:

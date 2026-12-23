@@ -110,6 +110,7 @@ async def _run(engine: Any, lane: str, since: int) -> None:
             user, known = _asked(memories, sent)
             apply(memories, await engine.adapter.text(engine.key, SYSTEM, user, SCHEMA), sent, known)
         memories.heard_set(lane, seq)
+        faults.over(engine.journal, "memories")
     except Exception as error:
         raw = key.redact(f"the memories of lane {lane} were not looked over: {type(error).__name__}: {error}")
         faults.say(engine.journal, "memories", faults.notes(engine.adapter, raw), raw)

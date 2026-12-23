@@ -143,6 +143,11 @@ def _number(rows: _list[dict[str, Any]], down: set[str]) -> None:
         row["name"] = _labels[row["id"]] = label(*held[row["id"]])
 
 
+def unread(chat_id: str) -> str:
+    """What he is told when its answer could not be read."""
+    return f"I could not read what {called(chat_id)} answered. Ask me to read it again."
+
+
 def unnamed(chat_id: str) -> bool:
     return chat_id.partition(":")[2].startswith(_UNNAMED)
 
@@ -251,7 +256,7 @@ async def _json(*args: str, timeout: float = TIMEOUT, shape: Callable[[Any], boo
     try:
         return json.loads(out)
     except ValueError as error:
-        raise ChatError(f"pfm chat {args[0]} did not answer in JSON: {_reworded(out)[:200].strip()!r}") from error
+        raise ChatError(f"pfm chat {args[0]} did not answer in JSON: {worded(out)[:200].strip()!r}") from error
 
 
 def _failure(entry: Any) -> dict[str, str]:

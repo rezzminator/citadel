@@ -63,18 +63,22 @@ def test_the_usage_says_hanging_up_mutes(capsys):
     assert "hangup mute: end the current call and keep it ended" in " ".join(capsys.readouterr().out.split())
 
 
+OPEN = {"call": "c-1", "mode": "audio", "adapter": "a", "model": "m", "voice": "v"}
+
+
 @pytest.mark.parametrize(
-    ("hearing", "line"),
+    ("hearing", "line", "call"),
     [
-        ({"microphone": "Desk Microphone", "level": -66.1, "state": "well", "text": ""}, ["hearing Desk Microphone, -66.1 dB now: well"]),
-        ({"microphone": None, "level": -120.0, "state": "silent", "text": "The microphone gives no sound at all."}, ["hearing a microphone, -120 dB now: The microphone gives no sound at all."]),
-        ({"microphone": None, "level": None, "state": "well", "text": ""}, []),  # no page's line is open
-        (None, ["hearing unknown: this engine does not report it"]),  # an engine of older code sends no such field
+        ({"microphone": "Desk Microphone", "level": -66.1, "state": "well", "text": ""}, ["hearing Desk Microphone, -66.1 dB now: well"], OPEN),
+        ({"microphone": None, "level": -120.0, "state": "silent", "text": "The microphone gives no sound at all."}, ["hearing a microphone, -120 dB now: The microphone gives no sound at all."], OPEN),
+        ({"microphone": None, "level": None, "state": "well", "text": ""}, [], None),  # no page's line is open
+        ({"microphone": "Desk Microphone", "level": -66.1, "state": "quiet", "text": "Too quiet."}, ["hearing Desk Microphone, -66.1 dB now"], None),  # no call: no judgement
+        (None, ["hearing unknown: this engine does not report it"], None),  # an engine of older code sends no such field
     ],
 )
-def test_the_status_says_what_the_engine_hears(monkeypatch, capsys, tmp_path, hearing, line):
+def test_the_status_says_what_the_engine_hears(monkeypatch, capsys, tmp_path, hearing, line, call):
     quota = {"adapter": "a", "provider": "P", "model": "m", "meters": []}
-    monkeypatch.setattr(cli, "request", lambda *a: {"engine": {"pid": 1, "port": 2, "version": "3"}, "call": None, **({} if hearing is None else {"hearing": hearing}), "fleet": {"rows": [], "failures": []}, "quota": quota})
+    monkeypatch.setattr(cli, "request", lambda *a: {"engine": {"pid": 1, "port": 2, "version": "3"}, "call": call, **({} if hearing is None else {"hearing": hearing}), "fleet": {"rows": [], "failures": []}, "quota": quota})
     cli.status(tmp_path)
     assert [one for one in capsys.readouterr().out.splitlines() if one.startswith("hearing")] == line
 

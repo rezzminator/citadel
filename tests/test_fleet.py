@@ -3,6 +3,7 @@ import sqlite3
 from types import SimpleNamespace
 
 import pytest
+from loguru import logger
 
 from citadel import chats as chat_door
 from citadel import fleet as fleet_module
@@ -286,6 +287,9 @@ def test_an_answer_that_cannot_be_read_is_an_error_and_not_an_answer(watcher, ch
     assert [e["kind"] for e in events(journal, seen)] == ["fleet.change", "error", "chat.halted"]
     assert events(journal, seen)[1] == {"kind": "error", "where": "fleet", "text": "I could not read what alpha answered. Ask me to read it again."}
     assert events(journal, seen)[2] == {"kind": "chat.halted", "chat": "machine-one:alpha", "how": "unread", "text": ""}
+    seen = journal.last_seq
+    asyncio.run(step(watcher, ([], [])))  # the chat is gone, and with it what could be read again
+    assert [(e["text"], e["over"]) for e in events(journal, seen) if e["kind"] == "error"] == [("I could not read what alpha answered. Ask me to read it again.", True)]
 
 
 def told(journal, since=0):
@@ -727,31 +731,79 @@ def test_an_answer_not_written_yet_is_no_error_and_is_read_again_until_it_is_or_
     assert chats.read.count(("last", "machine-one:alpha")) == reads
 
 
-def test_a_machine_that_cannot_be_listed_is_a_fault_that_keeps_its_chats_until_it_recovers(watcher, journal):
+MACHINE_OUTAGES = [  # (seconds since the step before, whether machine-two is down) and the errors journaled of it
+    ([(179, True), (1, False)], []),
+    ([(180, True), (3, True), (3, False), (3, False)], ["timed out", None]),
+    ([(100, True), (3, False), (177, True), (3, False), (100, True)], []),  # flapping
+    ([(100, True), (80, True), (3, False), (177, True), (3, True)], ["timed out", None, "timed out"]),
+]
+
+
+@pytest.mark.parametrize(("steps", "told"), MACHINE_OUTAGES)
+def test_a_machine_that_cannot_be_listed_keeps_its_chats_and_is_told_once_it_has_lasted(chats, journal, clock, tmp_path, monkeypatch, steps, told):
+    now = [50.0]
+    monkeypatch.setattr(fleet_module, "time", SimpleNamespace(monotonic=lambda: now[0], time=clock))
+    watcher = Fleet(chats, journal, Ledger(journal, tmp_path / "ledger.json"), clock=clock)
     alpha, beta = chat("machine-one", "alpha"), chat("machine-two", "beta")
     asyncio.run(step(watcher, ([alpha, beta], [])))
     seen = journal.last_seq
-    down = [{"machine": "machine-two", "error": "timed out"}]
-    asyncio.run(step(watcher, ([alpha], down)))
-    asyncio.run(step(watcher, ([alpha], down)))  # still down: nothing more
-    assert events(journal, seen) == [{"kind": "fleet.fault", "machine": "machine-two", "error": "timed out"}]
-    assert sorted(watcher.rows()) == ["machine-one:alpha", "machine-two:beta"]
-    assert watcher.failures() == down
-    seen = journal.last_seq
-    asyncio.run(step(watcher, ([alpha, beta], [])))
-    assert events(journal, seen) == [{"kind": "fleet.fault", "machine": "machine-two", "error": None}]
-    assert watcher.failures() == []
+    for seconds, down in steps:
+        now[0] += seconds
+        failures = [{"machine": "machine-two", "error": 'timed out: {"chats": 1}'}] if down else []
+        asyncio.run(step(watcher, ([alpha] if down else [alpha, beta], failures)))
+        assert watcher.failures() == ([{"machine": "machine-two", "error": "timed out"}] if down else [])
+        assert sorted(watcher.rows()) == ["machine-one:alpha", "machine-two:beta"]
+    assert events(journal, seen) == [{"kind": "fleet.fault", "machine": "machine-two", "error": error} for error in told]
 
 
-def test_a_listing_that_fails_is_one_error_until_it_changes_and_the_rows_stay(watcher, chats, journal):
-    asyncio.run(step(watcher, ([chat("machine-one", "alpha")], [])))
+def test_a_machine_the_first_snapshot_gives_as_failed_is_taken_back_when_it_answers(watcher, journal):
+    asyncio.run(step(watcher, ([], [{"machine": "machine-two", "error": "timed out"}])))
+    asyncio.run(step(watcher, ([], [])))
+    assert [e["failures"] for e in events(journal) if e["kind"] == "fleet.snapshot"] == [[{"machine": "machine-two", "error": "timed out"}]]
+    assert [e for e in events(journal) if e["kind"] == "fleet.fault"] == [{"kind": "fleet.fault", "machine": "machine-two", "error": None}]
+
+
+LIST_TROUBLE = "I cannot read the list of your chats right now. I keep trying."
+OUTAGES = [  # (seconds since the step before, the listing's failure or None for a good one), the (text, over) journaled
+    ([(2, "timed out"), (177, "no fleet")], []),
+    ([(2, "timed out"), (178, "timed out")], [(LIST_TROUBLE, None)]),
+    ([(100, "a"), (100, "b"), (500, "c")], [(LIST_TROUBLE, None)]),  # told once an outage
+    ([(100, "a"), (1, None), (100, "b"), (1, None), (100, "c"), (1, None)], []),  # flapping
+    ([(200, "a"), (5, None), (5, None)], [(LIST_TROUBLE, None), (LIST_TROUBLE, True)]),
+    ([(200, "a"), (5, None), (100, "a"), (100, "a")], [(LIST_TROUBLE, None), (LIST_TROUBLE, True), (LIST_TROUBLE, None)]),
+]
+
+
+@pytest.mark.parametrize(("steps", "told"), OUTAGES)
+def test_a_listing_that_fails_is_told_once_it_has_lasted_and_is_over_with_the_next_good_one(chats, journal, clock, tmp_path, monkeypatch, steps, told):
+    now = [50.0]
+    monkeypatch.setattr(fleet_module, "time", SimpleNamespace(monotonic=lambda: now[0], time=clock))
+    watcher = Fleet(chats, journal, Ledger(journal, tmp_path / "ledger.json"), clock=clock)
+    good = ([chat("machine-one", "alpha")], [])
+    asyncio.run(step(watcher, good))
     seen = journal.last_seq
-    for words in ("timed out", "timed out", "no fleet", "timed out"):
-        with pytest.raises(ChatError) as failed:
-            asyncio.run(step(watcher, ChatError(words)))
-        assert str(failed.value) == words
-    assert [e["text"] for e in events(journal, seen)] == ["I cannot read the list of your chats right now. I keep trying."]
+    for seconds, failure in steps:
+        now[0] += seconds
+        if failure is None:
+            asyncio.run(step(watcher, good))
+        else:
+            with pytest.raises(ChatError) as failed:
+                asyncio.run(step(watcher, ChatError(failure)))
+            assert str(failed.value) == failure
+    assert [(e["text"], e.get("over")) for e in events(journal, seen) if e["kind"] == "error"] == told
     assert list(watcher.rows()) == ["machine-one:alpha"]
+
+
+def test_the_log_keeps_each_cause_of_a_listing_failure_once_without_the_chats(watcher):
+    logged = []
+    sink = logger.add(lambda line: logged.append(line.record["message"]), level="WARNING")
+    try:
+        for words in ('unknown shape: {"chats": 1}', 'unknown shape: {"chats": 2}', "timed out after 20 s", "timed out after 30 s", "[Errno 2] no pfm", "pfm chat ls did not answer in JSON: 'alpha Split the export'"):
+            with pytest.raises(ChatError):
+                asyncio.run(step(watcher, ChatError(words)))
+    finally:
+        logger.remove(sink)
+    assert logged == [f"fleet: the chat list could not be read: {one}" for one in ("unknown shape", "timed out after 20 s", "[Errno 2] no pfm", "pfm chat ls did not answer in JSON")]
 
 
 @pytest.mark.parametrize(("gap", "snapshots"), [(599, 1), (600, 2)])
@@ -760,6 +812,40 @@ def test_the_whole_fleet_is_a_snapshot_every_ten_minutes(watcher, journal, clock
     clock.t += gap
     asyncio.run(step(watcher, ([chat("machine-one", "alpha")], [])))
     assert [e["kind"] for e in events(journal)].count("fleet.snapshot") == snapshots
+
+
+def test_a_database_that_could_not_be_watched_is_over_once_it_can(journal, watcher, tmp_path, monkeypatch):
+    database = tmp_path / "crosschat" / "crosschat.db"
+    database.parent.mkdir()
+    database.write_text("no database, whatever its name says")
+    monkeypatch.setenv("CROSSCHAT_STATE", str(database.parent))
+    monkeypatch.setattr(fleet_module, "DB_AGAIN", 0.01)
+    monkeypatch.setattr(fleet_module.faults, "ONCE", 0.0)
+
+    def told():
+        return [(e["text"], e.get("over")) for e in events(journal) if e["kind"] == "error"]
+
+    async def until(count):
+        for _ in range(500):
+            if len(told()) == count:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"{count} errors expected, journaled: {told()}")
+
+    async def scenario():
+        run = asyncio.ensure_future(watcher._watch_db())
+        try:
+            await until(1)
+            database.unlink()
+            sqlite3.connect(database).execute("create table t (x)")
+            await until(2)
+        finally:
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    asyncio.run(scenario())
+    said = "I may notice changes in your chats a little later than usual."
+    assert told() == [(said, None), (said, True)]
 
 
 def test_a_change_of_crosschats_database_lists_at_once(chats, journal, watcher, tmp_path, monkeypatch):

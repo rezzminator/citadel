@@ -79,7 +79,7 @@ LOST_SAID = "I lost sight of your chats for a moment. I am starting to watch the
 
 
 def errors(journal):
-    return [e["text"] for e in journal.read(0) if e["kind"] == "error"]
+    return [(e["text"], e.get("over", False)) for e in journal.read(0) if e["kind"] == "error"]
 
 
 async def watched(pfm, fleet, journal, scene):
@@ -121,7 +121,7 @@ def test_a_watcher_lost_is_told_with_its_reason_and_started_again_alone(pfm, tmp
         assert [alive(pid) for pid in pids] == [False] * (len(pids) - 1) + [True]
 
     asyncio.run(watched(pfm, fleet, journal, scene))
-    assert (errors(journal), [line for line in logged if why in line][:1] != []) == ([LOST_SAID], True)
+    assert (errors(journal), [line for line in logged if why in line][:1] != []) == ([(LOST_SAID, False), (LOST_SAID, True)], True)
     logger.remove(sink)
     assert {args for _, args in runs(pfm)} == {"chat watch * --transitions --quiet-after 900"}
     assert fleet.lines[-1] == after[1]
@@ -145,7 +145,7 @@ def test_the_waits_between_watchers_double_to_their_limit(monkeypatch, tmp_path)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(Watcher(Gone(), Fleet(), journal).run())
     assert rests == [1.0, 2.0, 4.0, 5.0, 5.0]
-    assert errors(journal) == [LOST_SAID]
+    assert errors(journal) == [(LOST_SAID, False)]
 
 
 ORPHAN = """

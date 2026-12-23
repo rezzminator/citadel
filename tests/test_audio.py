@@ -172,6 +172,7 @@ def hearings(engine):
 )
 def test_his_sentence_is_one_turn_heard_and_answered_however_quiet_it_arrives(tmp_path, monkeypatch, adapter_fake, level, stall, frozen, judged):
     monkeypatch.setenv("CITADEL_ADAPTER", "fake")
+    monkeypatch.setattr(hearing, "QUIET_SPEECH", 0.1)  # one faint sentence, of which the detector takes little, stands for the several seconds
 
     async def scene():
         async with served(tmp_path) as (engine, http, _), Microphone(http) as microphone:

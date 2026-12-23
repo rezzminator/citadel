@@ -311,7 +311,8 @@ def status(state: Path) -> None:
     if heard is None:  # an engine of older code, still running
         print("hearing unknown: this engine does not report it")
     elif heard["level"] is not None:
-        print(f"hearing {heard['microphone'] or 'a microphone'}, {heard['level']:g} dB now: {heard['text'] or 'well'}")
+        judged = f": {heard['text'] or 'well'}" if call else ""  # the microphone is judged only in a call
+        print(f"hearing {heard['microphone'] or 'a microphone'}, {heard['level']:g} dB now{judged}")
     states: dict[str, int] = {}
     for row in fleet["rows"]:
         states[row["state"]] = states.get(row["state"], 0) + 1

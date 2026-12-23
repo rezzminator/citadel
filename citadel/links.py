@@ -147,6 +147,9 @@ def join(
     return {"links": ordered, "hour": dict(sorted(hour.items())), "unplaced": unplaced, "gone": sorted(gone.values(), key=lambda g: -g["last"]), "fault": fault}
 
 
+UNSHOWN = "I cannot show who is writing to whom right now. I keep trying."
+
+
 class Links:
     def __init__(self, chats: Any, fleet: Any, journal: Any, clock: Any = time.time):
         self.chats, self.fleet, self.journal, self._clock = chats, fleet, journal, clock
@@ -235,9 +238,10 @@ class Links:
                 self._poke.clear()
                 try:
                     await self.refresh()
+                    faults.over(self.journal, "fleet", UNSHOWN)
                 except Exception as error:  # the watcher outlives any one read's surprise
                     log.exception("links read failed")
-                    faults.say(self.journal, "fleet", "I cannot show who is writing to whom right now. I keep trying.", f"The links of the fleet could not be built: {error}")
+                    faults.say(self.journal, "fleet", UNSHOWN, f"The links of the fleet could not be built: {error}")
                 try:
                     await asyncio.wait_for(self._poke.wait(), RECHECK)
                 except asyncio.TimeoutError:

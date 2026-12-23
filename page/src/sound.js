@@ -175,7 +175,7 @@ export class Sound {
         break;
       case 'error':
       case 'fleet.fault':
-        if (ev.kind === 'error' || ev.error) this.fault();
+        if (ev.kind === 'error' ? !ev.over : ev.error) this.fault();
         break;
       default:
     }
