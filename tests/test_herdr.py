@@ -291,7 +291,7 @@ def test_a_reader_that_ends_takes_the_command_it_waits_for_along(host, monkeypat
 
     async def scene():
         run = asyncio.ensure_future(anext(chats.herd("machine-two")))
-        await until(lambda: (host / "ssh.log").exists(), "the ssh that asks for the sessions")
+        await until(lambda: (host / "ssh.log").exists() and "\n" in (host / "ssh.log").read_text(), "the ssh that asks for the sessions")
         pid = int((host / "ssh.log").read_text().split()[0])
         assert alive(pid)
         run.cancel()

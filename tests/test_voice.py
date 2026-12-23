@@ -7,8 +7,10 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     ErrorFrame,
     InterruptionFrame,
+    LLMFullResponseEndFrame,
     MetricsFrame,
     TranscriptionFrame,
+    TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
@@ -553,3 +555,85 @@ def test_a_chats_words_heard_back_are_not_his_go(tmp_path, adapter_fake, speakin
     call.passing, call.voice_on, call._owe = True, speaking, lambda event: None
     call._on_event({"kind": "user.words", "call": call.id, "turn": 2, "text": heard, "add": heard, "final": False})
     assert call.passing is guarded
+
+
+ENDS = [("llm", TTSStoppedFrame(), DOWN), ("llm", LLMFullResponseEndFrame(), DOWN)]  # an interruption sends the first alone
+CUT = [("llm", TTSStoppedFrame(), DOWN), ("llm", InterruptionFrame(), DOWN)]
+LATE = [("llm", TTSStartedFrame(), DOWN), ("llm", said(" in a week, my friend."), DOWN)]  # after the reply's end: the service opens another
+SPENT = ("llm", MetricsFrame(data=[LLMUsageMetricsData(processor="llm", value=LLMTokenUsage(prompt_tokens=1, completion_tokens=1, total_tokens=2))]), DOWN)
+
+
+def voiced(words, seconds):
+    """A voice turn as the service sends it: `seconds` of audio and `words`."""
+    audio = TTSAudioRawFrame(audio=bytes(int(seconds * 24000) * 2), sample_rate=24000, num_channels=1)
+    return [("llm", TTSStartedFrame(), DOWN), ("llm", audio, DOWN), ("llm", said(words), DOWN), *ENDS]
+
+
+ASKS = [("llm", TranscriptionFrame(text="How many days?", user_id="", timestamp=""), UP)]
+HE_STARTS = [("vad", VADUserStartedSpeakingFrame(), DOWN)]
+WEEK = "There are seven days in a week."  # 31 characters: 0.62 s of audio is the least that can have carried them
+
+
+@pytest.mark.parametrize(
+    ("steps", "asked"),
+    [
+        pytest.param([*ASKS, *voiced(WEEK, 0.03)], 1, id="silent"),
+        pytest.param([*ASKS, *voiced(WEEK, 2.0)], 0, id="good"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.62)], 0, id="as much as the audio can carry"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.6)], 1, id="a little less audio than that"),
+        pytest.param([*ASKS, *voiced("Yes.", 0.5)], 0, id="short"),
+        pytest.param([*ASKS, *voiced("Yes.", 0.04)], 1, id="short and silent"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.03), *HE_STARTS], 0, id="he started speaking"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.03)[:-2], *CUT], 0, id="interrupted"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.03), CUT[1]], 0, id="interrupted right after"),
+        pytest.param([*ASKS, *voiced(WEEK, 2.0)[:-2], *CUT, *voiced(WEEK, 0.03)], 0, id="the rest of an answer he cut off"),
+        pytest.param([*ASKS, *voiced(WEEK, 2.0)[:-2], *CUT, SPENT, *ASKS, *voiced(WEEK, 0.03)], 1, id="the answer after one he cut off"),
+        pytest.param([*ASKS, *voiced(WEEK, 2.0), *LATE, *ENDS], 0, id="words after the end"),
+        pytest.param([*ASKS, *voiced(WEEK, 2.0), *LATE, "typed", *voiced("Yes.", 0.3)[1:]], 0, id="words after the end, then a short answer"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.03)[:-2], "tool", *ENDS], 0, id="a tool in that turn"),
+        pytest.param([*ASKS, "tool", *voiced(WEEK, 0.03)], 0, id="a tool before the answer"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.03), "session lost"], 0, id="the session lost"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.03), "muted"], 0, id="muted"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.03), "hung up"], 0, id="hung up"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.03), "wait", *voiced(WEEK, 0.03)], 1, id="silent a second time"),
+        pytest.param([*ASKS, *voiced(WEEK, 0.03), "wait", *ASKS, *voiced(WEEK, 0.03)], 2, id="silent for his next turn too"),
+    ],
+)
+def test_words_the_voice_never_sounded_are_asked_for_again_once_a_turn_of_his(tmp_path, adapter_fake, steps, asked):
+    from types import SimpleNamespace
+
+    from citadel.voice import Call
+
+    journal = Journal(tmp_path)
+    call = Call(SimpleNamespace(adapter=adapter_fake, settings={"model": "fake-1", "voice": "Alto"}, journal=journal), "audio")
+    call._owe = lambda event: None
+    call.map_give = lambda: asyncio.sleep(0)
+    told = []
+
+    async def tell(text):
+        told.append(text)
+
+    call.tell = tell
+
+    async def scene():
+        journal.subscribe(call._on_event)
+        for step in steps:
+            if step == "tool":
+                journal.append("deed.start", call=call.id, deed=1, tool="chat_list", args={}, chat=None)
+                journal.append("deed.end", call=call.id, deed=1, tool="chat_list", ok=True, seconds=0, result="", full=None, error=None)
+            elif step == "typed":
+                call.tap.typed("Sure?")
+            elif step == "session lost":
+                journal.append("session.state", call=call.id, state="reconnecting", detail=None)
+            elif step == "muted":
+                call.asleep = True
+            elif step == "hung up":
+                call.closed = True
+            elif step == "wait":
+                await asyncio.sleep(0.4)
+            else:
+                call.tap.frame(*step)
+        await asyncio.sleep(0.4)
+
+    asyncio.run(scene())
+    assert told == ["Your last answer reached him without sound. Say the same words again, aloud, now; call no tool for it."] * asked, tmp_path

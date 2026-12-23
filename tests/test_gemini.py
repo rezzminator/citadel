@@ -296,3 +296,52 @@ def test_a_text_call_waits_out_what_passes(monkeypatch, errors, waits, answered)
         with pytest.raises(_Code):
             asyncio.run(call)
     assert slept == waits
+
+
+def test_only_the_end_of_an_uninterrupted_turn_of_google_is_judged_for_its_sound(tmp_path, monkeypatch):
+    """Google's messages through the real service: what pipecat makes of them decides which replies are judged."""
+    from google.genai.types import Blob, Content, LiveServerContent, LiveServerMessage, Part, Transcription, UsageMetadata
+    from pipecat.frames.frames import InterruptionFrame
+    from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+
+    from citadel.journal import Journal
+    from citadel.voice import DOWN, Tap
+
+    service = _settings()
+    service._sample_rate = 24000
+    tap = Tap(Journal(tmp_path), "c-1", "audio", Gemini())
+    unsaid = []
+    tap.on_unsaid = lambda chars, seconds: unsaid.append((chars, round(seconds, 2)))
+
+    async def push(self, frame, direction=DOWN):
+        tap.frame("llm", frame, direction)
+
+    monkeypatch.setattr(GeminiLiveLLMService, "push_frame", push)
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(service, "stop_ttfb_metrics", nothing)
+
+    async def sends(text="", seconds=0.0, done=False):
+        audio = Content(parts=[Part(inline_data=Blob(data=bytes(int(seconds * 24000) * 2), mime_type="audio/pcm;rate=24000"))]) if seconds else None
+        content = LiveServerContent(model_turn=audio, output_transcription=Transcription(text=text) if text else None, turn_complete=done or None)
+        await service._handle_server_message(LiveServerMessage(server_content=content, usage_metadata=UsageMetadata() if done else None))
+
+    async def scene():
+        await sends("There are seven days ", 0.03)
+        await sends("in a week.")
+        await sends(done=True)
+        assert unsaid == [(31, 0.03)], "silent"
+        await sends("There are seven days ", 2.0)
+        await sends(done=True)
+        await sends("in a week.")  # after the end of its turn
+        await sends(done=True)
+        await sends("There are seven days ", 0.5)
+        await service._handle_interruption()
+        await service.push_frame(InterruptionFrame())
+        await sends("in a week.", 0.03)
+        await sends(done=True)
+        assert unsaid == [(31, 0.03)], "words after the end, or the rest of an answer he cut off"
+
+    asyncio.run(scene())

@@ -100,7 +100,7 @@ class Service(LLMService):
             await self.run_function_calls([FunctionCallFromLLM(function_name=tool, tool_call_id="t-1", arguments=json.loads(args), context=None)])
             self.create_task(self._talk_on())
             return
-        await self.push_frame(TTSAudioRawFrame(audio=b"\x10\x00" * 4800, sample_rate=24000, num_channels=1))
+        await self._sound(f"Heard: {text}")
         await self.push_frame(TTSTextFrame(text=f"Heard: {text}", text_type="sentence"))
         await self.start_llm_usage_metrics(
             LLMTokenUsage(prompt_tokens=PROMPT, completion_tokens=COMPLETION, total_tokens=PROMPT + COMPLETION)
@@ -113,9 +113,14 @@ class Service(LLMService):
             self.answered.set()
         await super().push_frame(frame, direction)
 
+    async def _sound(self, words: str) -> None:
+        """Audio long enough to have carried `words`, as a live model's is: 500 samples a character, 0.2 s at least."""
+        await self.push_frame(TTSAudioRawFrame(audio=b"\x10\x00" * max(4800, 500 * len(words)), sample_rate=24000, num_channels=1))
+
     async def _talk_on(self) -> None:
         await self.answered.wait()
         await self.push_frame(TTSStartedFrame())
+        await self._sound("Understood, standing by.")
         await self.push_frame(TTSTextFrame(text="Understood, standing by.", text_type="sentence"))
         await self.push_frame(TTSStoppedFrame())
 

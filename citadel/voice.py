@@ -37,6 +37,7 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     InputTextRawFrame,
     InterruptionFrame,
+    LLMFullResponseEndFrame,
     LLMMessagesAppendFrame,
     LLMRunFrame,
     LLMThoughtTextFrame,
@@ -59,7 +60,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.runner import WorkerRunner
 
 from citadel import adapter as adapters
-from citadel import faults, key
+from citadel import babble, faults, key
 from citadel.ear import Ear
 from citadel.hearing import Listener, Louder, turns
 from citadel.ledger import TOLD, history_on
@@ -85,6 +86,8 @@ COMPACT_RETRY = 60  # seconds after a failed compaction before the next try
 QUIET_WAIT = 30  # seconds a compaction or a switch waits for neither side to speak
 SEED_WAIT = 30  # seconds a new session has to take input
 ANSWER_SECONDS = 8.0  # seconds after his last word before a voice that began nothing is asked again
+UNHEARD_SETTLE = 0.25  # seconds for an interruption or a tool call to show before a silent answer is asked for again
+SAY_AGAIN = "Your last answer reached him without sound. Say the same words again, aloud, now; call no tool for it."
 MAP_AGAIN = "The fleet changed. Take this in silently; it replaces every earlier map.\n"
 STOP, MUTE = "stop_talking", "mute"
 BABBLE_SECONDS = 60  # the least time between two sessions started afresh for cut words
@@ -132,13 +135,17 @@ class Tap(BaseObserver):
         self.journal, self.call, self.mode, self.adapter = journal, call, mode, adapter
         self.roles: dict[Any, str] = {}
         self.on_fatal = on_fatal or (lambda reason: None)
+        self.on_unsaid: Callable[[int, float], None] = lambda chars, seconds: None
+        self._sound, self._chars = 0.0, 0  # seconds of audio and characters of the service's open reply
+        self._open = self._cut = False  # whether a reply is open, and whether it is the rest of one he cut off
+        self.cuts = 0  # interruptions so far
         self.turn = 0
         self.user: str | None = None  # the open utterance's words, None when none is open
         self.voice: str | None = None  # the open voice turn's words
         self.said = ""  # the last voice turn's words, whole
         self._seen: deque[int] = deque(maxlen=256)
         if mode == "audio":  # the voice is heard when the transport plays it
-            opening: Callable[[Any], None] = self._voice_turn
+            opening: Callable[[Any], None] = lambda frame: (self._reply_opens(), self._voice_turn(frame))
             speaking = {("out", BotStartedSpeakingFrame, DOWN): True, ("out", BotStoppedSpeakingFrame, DOWN): False}
         else:  # no transport: the service's own start and stop of a reply
             opening = lambda frame: (self._voice_turn(frame), self._speaking(True))  # noqa: E731
@@ -149,6 +156,7 @@ class Tap(BaseObserver):
             ("llm", TTSTextFrame, DOWN): self._voice_words,
             **{row: (lambda frame, on=on: self._speaking(on)) for row, on in speaking.items()},
             ("llm", InterruptionFrame, DOWN): self._interrupt,
+            **({("llm", TTSAudioRawFrame, DOWN): self._audio, ("llm", LLMFullResponseEndFrame, DOWN): self._reply_ends} if mode == "audio" else {}),
             ("llm", LLMThoughtTextFrame, DOWN): self._thought,
             ("llm", MetricsFrame, DOWN): self._usage,
             ("vad", VADUserStartedSpeakingFrame, DOWN): lambda frame: self._append("user.speaking", on=True),
@@ -172,6 +180,7 @@ class Tap(BaseObserver):
 
     def typed(self, text: str) -> None:
         self._user_final()
+        self.asked()
         self.turn += 1
         self._append("user.typed", turn=self.turn, text=text)
 
@@ -206,10 +215,30 @@ class Tap(BaseObserver):
         self.turn += 1
         self.voice = ""
 
+    def _reply_opens(self) -> None:
+        self._sound, self._chars, self._open = 0.0, 0, True
+
+    def asked(self) -> None:
+        """Something new is asked: words still without audio came after the reply before, and are none of the next one's
+        (the service opens a reply for them and leaves it open)."""
+        if not self._sound:
+            self._chars = 0
+
+    def _audio(self, frame: TTSAudioRawFrame) -> None:
+        self._sound += len(frame.audio) / 2 / frame.num_channels / frame.sample_rate
+
+    def _reply_ends(self, frame: LLMFullResponseEndFrame) -> None:
+        """The service's end of a reply, all its audio in: its words are judged by it. An interruption sends no such
+        frame, and what the service still sends of the reply he cut off is judged by nothing."""
+        if not self._cut and babble.unsaid(self._chars, self._sound):
+            self.on_unsaid(self._chars, self._sound)
+        self._sound, self._chars, self._open, self._cut = 0.0, 0, False, False
+
     def _voice_words(self, frame: TTSTextFrame) -> None:
         if self.voice is None:
             self._voice_turn(frame)
         self.voice = self.said = (self.voice or "") + frame.text
+        self._chars += len(frame.text)
         self._append("voice.words", turn=self.turn, text=self.voice, add=frame.text)
 
     def _speaking(self, on: bool) -> None:
@@ -220,6 +249,8 @@ class Tap(BaseObserver):
     def _interrupt(self, frame: InterruptionFrame) -> None:
         if self.voice is not None:  # every start of his speech interrupts; only one during a voice turn cuts the voice off
             self._append("interrupt", turn=self.turn)
+        self.cuts += 1
+        self._cut, self._open = self._cut or self._open, False
 
     def _thought(self, frame: LLMThoughtTextFrame) -> None:
         self._append("voice.thought", turn=self.turn, text=frame.text)
@@ -227,6 +258,7 @@ class Tap(BaseObserver):
     def _usage(self, frame: MetricsFrame) -> None:
         for data in frame.data:
             if isinstance(data, LLMUsageMetricsData):
+                self._cut = self._cut and self._open  # the service's turn is over: with nothing open, no rest of a cut reply follows
                 spent = self.adapter.spent(data.value)
                 self._append("usage", **spent, tokens=self.adapter.tokens(spent))
 
@@ -388,6 +420,10 @@ class Call:
         self._ended = asyncio.Event()
         self._owed: tuple[int, float] | None = None  # (his turn, when) while no answer to it has begun
         self._user_off = 0.0  # when he last started or stopped speaking
+        self._his = 0  # the turn of his latest words
+        self._asked_again: int | None = None  # the turn of his for which a silent answer was asked for again
+        self._stirred = 0  # counts what makes a silent answer not worth saying again
+        self._tooled = False  # a tool ran since he last began to speak or typed
         self.deeds = 0
         self.running = 0
         self.voice_on = self.user_on = False
@@ -402,6 +438,7 @@ class Call:
         self.quiet = False  # he had it silenced and it has not spoken since: news waits
         self.returned = True  # he is back and nothing that waited for him was said yet: the first news is one summary
         self.tap = Tap(engine.journal, self.id, mode, self.adapter, on_fatal=self._fatal, gate=self.gate)
+        self.tap.on_unsaid = self._unsaid
 
     @classmethod
     async def open_text(cls, engine: Any, lane: str = "main") -> Call:
@@ -695,6 +732,14 @@ class Call:
             return
         kind = event["kind"]
         self._owe(event)
+        his = kind == "user.typed" or (kind == "user.words" and bool(event["add"]))
+        if his:
+            self._his = event["turn"]
+        began = kind == "user.typed" or (kind == "user.speaking" and event["on"])
+        if began or kind in ("deed.start", "deed.end"):
+            self._tooled = not began
+        if his or began or kind in ("deed.start", "call.end", "session.state"):
+            self._stirred += 1
         if self.listener and kind in ("user.words", "voice.words", "voice.speaking", "deed.start"):
             self.listener.reacted()
         if kind == "user.typed" or (kind == "user.words" and event["add"] and not self._echoed(event["text"])):
@@ -748,6 +793,25 @@ class Call:
                 self._owed = None
                 logger.warning(f"no answer came within {ANSWER_SECONDS:g} seconds; the voice was asked again")
                 await self.tell("He spoke and you gave no answer. Answer his last words now, with a tool when they need one.")
+
+    def _unsaid(self, chars: int, seconds: float) -> None:
+        """The voice ended a turn whose words its audio cannot have said."""
+        if self.hears:
+            self._spawn(self._say_again(chars, seconds, (self._stirred, self.tap.cuts)))
+
+    async def _say_again(self, chars: int, seconds: float, before: tuple[int, int]) -> None:
+        """Asks for a silent answer once more, once a turn of his. Not when he spoke, cut it off, muted or hung up, the
+        session was lost or replaced, nor for a turn that called a tool. A chat's words passed on are asked for too: he heard none of them."""
+        await asyncio.sleep(UNHEARD_SETTLE)
+        if self.closed or self.asleep or self.gate.shut or self.user_on or self.running or self._tooled or (self._stirred, self.tap.cuts) != before:
+            return
+        heard = f"{chars} characters with {seconds:.2f} s of audio"
+        if self._asked_again == self._his:
+            logger.warning(f"the answer had no sound again ({heard}); it was not asked for a second time")
+            return
+        self._asked_again = self._his
+        logger.warning(f"the answer had no sound ({heard}); the voice was asked to say it again")
+        await self.tell(SAY_AGAIN)
 
     # -- lanes and compaction ------------------------------------------------------------------------
 
@@ -952,6 +1016,7 @@ class Call:
         await self._tell(text)
 
     async def _tell(self, text: str) -> None:
+        self.tap.asked()
         await self.worker.queue_frames([LLMMessagesAppendFrame(messages=[{"role": "user", "content": TOLD + text}], run_llm=True)])
 
     async def pass_on(self, text: str) -> None:
