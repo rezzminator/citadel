@@ -146,7 +146,7 @@ export class Line {
     } catch (err) {
       if (this.client !== client) return;
       const denied = (this.denied = err?.name === 'NotAllowedError' || /permission|denied/i.test(String(err?.message)));
-      this.ended('failed', denied ? 'The browser refused the microphone. Allow it for this page (the icon left of the address), then reload the page.' : `The call could not be opened: ${err?.message ?? err}`);
+      this.ended('failed', denied ? 'The browser refused the microphone. Open the ⋮ menu in this window’s title bar, go to this page’s site settings, allow Microphone, then reload the page. If Brave asks, choose to allow it on every visit, not “Allow this time”.' : `The call could not be opened: ${err?.message ?? err}`);
     }
   }
 

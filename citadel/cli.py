@@ -75,7 +75,8 @@ def page_build(page: Path) -> None:
 def page_open(url: str, place: dict[str, Any] | None = None) -> None:
     """Opens the page window, at `place` (the saved bounds; None: the browser's default) and in full screen when it was (System Events does the placing: Brave ignores its flags when it is already running)."""
     if sys.platform == "darwin":
-        flags = ["--autoplay-policy=no-user-gesture-required", *window.browser_args(place)]
+        profile = window.profile_pick(url)
+        flags = [*([f"--profile-directory={profile}"] if profile else []), "--autoplay-policy=no-user-gesture-required", *window.browser_args(place)]
         if subprocess.run(["open", "-na", "Brave Browser", "--args", f"--app={url}", *flags], capture_output=True).returncode == 0:
             if place:
                 window.place_set(place)
@@ -93,7 +94,8 @@ PAGE_CLOSE = """tell application "System Events"
     set closed to 0
     repeat with proc in (every process whose name starts with "Brave")
         repeat while closed < 20 and (exists (first window of proc whose name starts with "Citadel"))
-            click (first button of (first window of proc whose name starts with "Citadel") whose subrole is "AXCloseButton")
+            set w to a reference to (first window of proc whose name starts with "Citadel")
+            click (first button of w whose subrole is "AXCloseButton")
             set closed to closed + 1
             delay 0.2
         end repeat
@@ -194,8 +196,9 @@ def up(state: Path, again: bool = False, window_too: bool = True) -> None:
 PAGE_RAISE = """tell application "System Events"
     repeat with proc in (every process whose name starts with "Brave")
         if exists (first window of proc whose name starts with "Citadel") then
+            set w to a reference to (first window of proc whose name starts with "Citadel")
             set frontmost of proc to true
-            perform action "AXRaise" of (first window of proc whose name starts with "Citadel")
+            perform action "AXRaise" of w
             return "raised"
         end if
     end repeat

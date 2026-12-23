@@ -4,6 +4,7 @@
 - placement: the saved bounds when their display is still there, else None (the default placement)
 - live_read, place_set: the real window through macOS System Events
 - browser_args: the Brave flags that place a new window (honoured only when Brave is not yet running)
+- profile_pick: the Brave profile the window should open in, for the microphone permission Brave keeps per profile
 """
 
 from __future__ import annotations
@@ -14,14 +15,21 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 MIN_SIDE = 100  # a window smaller than this was never a page window
 PLACE_SECONDS = 5
+BRAVE = Path.home() / "Library/Application Support/BraveSoftware/Brave-Browser"
+EMBARGO_SECONDS = 7 * 24 * 3600  # how long Chromium refuses without asking after ignored or dismissed prompts
+_CHROME_EPOCH = 11_644_473_600  # seconds from 1601, where Chromium's times start, to 1970
+
+# `a reference to` keeps the search itself: a plain `set w to` keeps the window's name of that moment, and the title
+# changes while a call opens.
 
 _LIVE = """tell application "System Events"
     repeat with proc in (every process whose name starts with "Brave")
         if exists (first window of proc whose name starts with "Citadel") then
-            set w to first window of proc whose name starts with "Citadel"
+            set w to a reference to (first window of proc whose name starts with "Citadel")
             set p to position of w
             set s to size of w
             set f to value of attribute "AXFullScreen" of w
@@ -34,7 +42,7 @@ end tell"""
 _PLACE = """tell application "System Events"
     repeat with proc in (every process whose name starts with "Brave")
         if exists (first window of proc whose name starts with "Citadel") then
-            set w to first window of proc whose name starts with "Citadel"
+            set w to a reference to (first window of proc whose name starts with "Citadel")
             set position of w to {%(x)d, %(y)d}
             set size of w to {%(w)d, %(h)d}
             set value of attribute "AXFullScreen" of w to %(fullscreen)s
@@ -123,6 +131,39 @@ def live_read() -> dict[str, Any] | None:
         return bounds_check({"x": int(parts[0]), "y": int(parts[1]), "w": int(parts[2]), "h": int(parts[3]), "fullscreen": parts[4] == "true"})
     except ValueError:
         return None
+
+
+def profile_pick(url: str, root: Path | None = None, now: float | None = None) -> str | None:
+    """The profile directory to open `url` in: the most recently used one that allows its microphone for good; with none,
+    the most recently used one that will still ask, only when the last used one refuses without asking. None: leave
+    Brave its own choice, also when its files cannot be read (said on stderr). Brave's files are only read."""
+    root = root or BRAVE
+    now = time.time() if now is None else now
+    origin = "{0.scheme}://{0.netloc},*".format(urlsplit(url))
+    try:
+        state = json.loads((root / "Local State").read_text(encoding="utf-8"))["profile"]
+        last, cache = state.get("last_used"), state["info_cache"]
+        recent = sorted(cache, key=lambda name: (name == last, cache[name].get("active_time", 0)), reverse=True)
+        allowed, refusing = [], set()
+        for name in recent:
+            held = json.loads((root / name / "Preferences").read_text(encoding="utf-8"))["profile"]
+            found = held.get("content_settings", {}).get("exceptions", {})
+            usual = held.get("default_content_setting_values", {}).get("media_stream_mic")  # his choice for every site
+            setting = found.get("media_stream_mic", {}).get(origin, {}).get("setting", usual)
+            blocked = found.get("permission_autoblocking_data", {}).get(origin, {}).get("setting", {}).get("AudioCapture", {})
+            since = max(blocked.get("ignore_embargo_days", 0), blocked.get("dismiss_embargo_days", 0))
+            if setting == 1:
+                allowed.append(name)
+            elif setting == 2 or now - (since / 1_000_000 - _CHROME_EPOCH) < EMBARGO_SECONDS:
+                refusing.add(name)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f"Brave's profiles could not be read ({type(error).__name__}: {error}); the window opens in the profile Brave picks", file=sys.stderr)
+        return None
+    if allowed:
+        return allowed[0]
+    if last not in refusing:
+        return None
+    return next((name for name in recent if name not in refusing), None)
 
 
 def browser_args(place: dict[str, Any] | None) -> list[str]:
