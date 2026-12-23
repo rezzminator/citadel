@@ -14,6 +14,7 @@ test('the meter shows what the engine receives, and says what is wrong with it',
     [view({ level: null }), line({ gone: 3.9 }), null],
     [view({ level: null }), line({ gone: 4 }), nobody],
     [view({ level: null }), line({ gone: 60, muted: true }), null],
+    [view({ level: null }), line({ gone: 4, denied: true }), { ...nobody, warning: 'Citadel does not hear you: the browser refused the microphone to this page.' }],
     [view(), line({ live: false }), null], // a recording
     [null, line(), null], // the engine has said nothing yet
   ];

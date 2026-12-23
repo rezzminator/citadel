@@ -146,7 +146,7 @@ export class Deck {
   }
 
   // The cards from the state: one a lane, then the card that adds one. Only what changed is drawn again.
-  // `extra`: {callLane, wake}.
+  // `extra`: {callLane, wake, away: the engine does not answer}.
   render(state, extra) {
     this.state = state;
     this.extra = extra;
@@ -255,8 +255,9 @@ export class Deck {
     const armed = armedFor(this.armed, key, now);
     const on = key === focused;
     const call = this.extra.callLane === key;
-    const words = muted && on ? mutedWords(this.extra.wake) : null;
-    const drawn = JSON.stringify([lane, on, call, words, armed, holds, said, lanes.length > 1, this.live]);
+    const away = Boolean(this.extra.away) && on;
+    const words = muted && on && !away ? mutedWords(this.extra.wake) : null;
+    const drawn = JSON.stringify([lane, on, call, away, words, armed, holds, said, lanes.length > 1, this.live]);
     if (drawn === s.drawn) return;
     s.drawn = drawn;
     s.el.classList.toggle('focused', on);
@@ -273,6 +274,8 @@ export class Deck {
 
     const state_ = words
       ? h('span', { class: 'state muted', title: words.title }, h('i', { class: 'dot' }), words.text)
+      : away
+        ? h('span', { class: 'state' }, h('i', { class: 'dot' }), 'waiting for the engine')
       : call
         ? h('span', { class: 'state live' }, h('i', { class: 'dot' }), 'on the call')
         : on
@@ -458,7 +461,7 @@ export class Deck {
 
   down(ev) {
     if ((ev.pointerType === 'mouse' && ev.button !== 0) || ev.target.closest('input, textarea, pre, .title input')) return;
-    this.press = { id: ev.pointerId, x0: ev.clientX, y0: ev.clientY, start: this.x, moving: false, trail: [[ev.timeStamp, ev.clientX]] };
+    this.press = { id: ev.pointerId, step: this.geo.step * (this.ring.currentCSSZoom ?? 1), x0: ev.clientX, y0: ev.clientY, start: this.x, moving: false, trail: [[ev.timeStamp, ev.clientX]] };
   }
 
   move(ev) {
@@ -483,7 +486,7 @@ export class Deck {
     }
     ev.preventDefault();
     const max = this.n - 1;
-    let x = p.start - (ev.clientX - p.x0) / this.geo.step;
+    let x = p.start - (ev.clientX - p.x0) / p.step; // the pointer moves in screen px, the page is drawn larger on a wide monitor
     if (x < 0) x /= 3; // past either end the ring gives a third as far
     else if (x > max) x = max + (x - max) / 3;
     this.x = x;
@@ -503,7 +506,7 @@ export class Deck {
     const [t0, x0] = p.trail[0];
     const span = (ev.timeStamp - t0) / 1000;
     const px = span > 0.005 && ev.type !== 'pointercancel' ? (ev.clientX - x0) / span : 0;
-    this.v = Math.max(-12, Math.min(12, -px / this.geo.step));
+    this.v = Math.max(-12, Math.min(12, -px / p.step));
     this.target = land(this.x, this.v, this.n);
     if (this.calm) this.jump(this.target, true);
     this.kick();

@@ -81,27 +81,28 @@ In the page:
 
 ## The citadel
 
-One citadel holds the whole fleet: a low star fort seen from above, in black
-stone. `?` on the page (also under More, as What the picture shows) says what
-each part is.
+One citadel holds the whole fleet: a low eight-sided machine in red lacquer,
+gold and gunmetal, seen from above. `?` on the page (also under More, as What
+the picture shows) says what each part is.
 
-- The heart in the middle is the voice: a low faceted block cut by one slit of
-  light that opens and moves with the live sound of the call, teal for the voice
-  and amber for you, while channels in the floor carry the sound out to the
-  fort's points; muted, it is closed and dark. The slit is also the voice's
-  memory in use, with the figure under it.
-- A project is one slab with its name, a chat one line on it with a light at its
-  edge: teal and breathing working, gold waiting on you, slate at work without a
-  word for a while, unlit idle, dimmed dead. A crowded fleet shows some slabs as
-  fields of small lights, naming the chats that wait on you.
-- The ramparts are times, read along the road from the heart outward. A slab
-  stands by its freshest chat's last activity, the freshest nearest; the
-  outermost rampart is the longest any chat has been idle and says it.
-- A message is a line of light run along the floor from the heart to that chat,
-  under any slab in its way, and back when the chat speaks, for about eight
-  seconds.
-- Mute, the call's state and the limit stay in the top bar; voice, sound,
-  memory, past calls and the key are under More.
+- The core in the middle is the voice: it burns teal while the voice speaks and
+  amber while you do, and the light round its foot moves with the live sound;
+  muted, it rests warm and closed; with no call it is pale. The lit segments on
+  its crown are the voice's memory in use, with the figure under it.
+- A project is one panel with its name, a chat one line on it with a light and
+  how long it has been idle: teal working, gold waiting on you, red stopped on
+  an error, slate at work without a word for a while, unlit idle, a small square
+  dead. A crowded fleet on a small screen shows some panels as fields of lights;
+  a click on a project opens its names.
+- The eight-sided lines are times: a panel stands by its freshest chat's last
+  activity, the freshest nearest; the outermost line is the longest any chat has
+  been idle and says it.
+- A message is a beam from the keep to that chat, and back when the chat speaks.
+- The panels at the edges: the fleet by state, who needs you, how long chats
+  have been idle, the limit; a very wide screen adds who is at work, the
+  machines, the latest answers, what you sent and the models in use.
+- Mute and the call's state stay in the top bar; voice, sound, memory, past
+  calls and the key are under More.
 - With no 3D graphics the same names stand on a drawn plan and every control
   still works.
 

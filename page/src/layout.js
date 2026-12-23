@@ -137,17 +137,22 @@ export function rowsOf(place, font) {
 
 // ---- the frame: the middle, the ramparts' axes and the heart ----------------------------------------
 
-export function frameOf(view, shrink = 1) {
+export function frameOf(view, shrink = 1, word = null) {
   const ay = (view.h / 2 - 16) / OUTER;
   // on a very wide screen it stays a fort rather than stretching into a band
   const ax = Math.min((view.w / 2 - 6) / OUTER, ay * WIDEST);
   const frame = { x: view.x + view.w / 2, y: view.y + view.h / 2 - 2, ax, ay };
   const wide = view.w / view.h > 2;
-  return { ...frame, heart: { x: frame.x, y: frame.y, r: clamp(Math.min(view.h * (wide ? 0.27 : 0.19), view.w * (view.h > view.w ? 0.17 : 0.135)) * shrink, 58, 400) } };
+  return { ...frame, heart: { x: frame.x, y: frame.y, r: clamp(Math.min(view.h * (wide ? 0.27 : 0.19), view.w * (view.h > view.w ? 0.17 : 0.135)) * shrink, 58, 400), word } };
 }
 
-/** What the heart covers on screen. */
-export const heartBlocks = ({ heart: c }) => [{ x: c.x - c.r * 1.3, y: c.y - c.r * 0.86, w: c.r * 2.6, h: c.r * 2.34 }];
+export const WORD_AT = 1.25; // how far under the keep's middle its word begins, in keep radii
+
+/** What the heart and the word under it cover on screen. */
+export const heartBlocks = ({ heart: c }) => [
+  { x: c.x - c.r * 1.3, y: c.y - c.r * 0.86, w: c.r * 2.6, h: c.r * 2.34 },
+  ...(c.word ? [{ x: c.x - c.word.w / 2, y: c.y + c.r * WORD_AT, ...c.word }] : []), // its size does not shrink with the keep
+];
 
 /** The road from the heart outward: the ramparts' times are read along it, so it is kept open. */
 export const roadOf = ({ x, y, ay, heart: c }, font) => {
@@ -205,10 +210,11 @@ function place(quarters, sizes, view, frame, scale, previous, gap, road, blocks)
 
 /**
  * The whole fort for this view. Names are given up only when they cannot all stand: the keep draws in first,
- * and only then do the largest projects turn to fields of lights. `focus` is the project he went to, which keeps its names.
+ * and only then do the largest projects turn to fields of lights. `focus` is the project he went to, which keeps its names;
+ * `word` is the size {w, h} of what stands written under the keep.
  */
-export function arrange(quarters, view, { previous = null, focus = null, font = 12.5, measure, blocks = [] }) {
-  const frame = frameOf(view);
+export function arrange(quarters, view, { previous = null, focus = null, font = 12.5, measure, blocks = [], word = null }) {
+  const frame = frameOf(view, 1, word);
   const longest = longestIdle(quarters);
   const scale = timeScale(longest);
   const modes = new Map(quarters.map((q) => [q.key, 'full']));
@@ -227,8 +233,8 @@ export function arrange(quarters, view, { previous = null, focus = null, font = 
   ];
   for (;;) {
     const sizes = new Map(quarters.map((q) => [q.key, { ...sizeOf(q, modes.get(q.key), font, measure), mode: modes.get(q.key) }]));
-    for (const fit of steps === 0 ? fits : fits.slice(0, 1)) {
-      const inner = fit.keep === 1 ? frame : frameOf(view, fit.keep);
+    for (const fit of fits) {
+      const inner = fit.keep === 1 ? frame : frameOf(view, fit.keep, word);
       for (const [gap, road] of fit.passes) {
         const places = place(quarters, sizes, view, inner, scale, previous, gap, road ? roadOf(inner, font) : null, blocks);
         if (places) return { frame: inner, places, longest, walls: wallsOf(places, inner, longest, scale) };

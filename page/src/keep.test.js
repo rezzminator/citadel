@@ -1,6 +1,6 @@
 // The keep's pure half: the mood it takes from the call, and the reading of its baked mesh.
 import { expect, test } from 'bun:test';
-import { decode, MOODS, moodOf } from './keep.js';
+import { decode, MOODS, moodOf, POSED } from './keep.js';
 
 test.each([
   [{ muted: true, awake: true, voice: 0.9 }, 'asleep'],
@@ -44,4 +44,11 @@ test('the baked mesh reads back, and a sliver with no direction is given one', (
   expect([...part.normal.slice(3, 6)]).toEqual([0, 127, 0]);
   expect(part.color[0]).toBe(1);
   expect([...part.index]).toEqual([0, 1, 2]);
+});
+
+test('the shipped mesh holds every piece the keep moves or lights', async () => {
+  const parts = decode(await Bun.file(new URL('./keep.bin', import.meta.url)).arrayBuffer());
+  expect(POSED.filter((name) => !parts.some((part) => part.name === name))).toEqual([]);
+  expect(parts.filter((part) => part.index.some((i) => i >= part.position.length / 3)).map((part) => part.name)).toEqual([]);
+  expect(parts.length).toBeGreaterThan(POSED.length);
 });

@@ -142,10 +142,6 @@ export class Links {
     this.links.push({ ...link, age: 0 });
   }
 
-  get busy() {
-    return this.links.length > 0;
-  }
-
   /** `ends(chat)` gives the screen ends of a chat's line, or null when it stands nowhere. */
   draw(dt, screen, ends) {
     if (!this.links.length && !this.dirty) return;

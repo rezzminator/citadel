@@ -1,6 +1,6 @@
 // The instruments' pure half: what each counts and where each may stand.
 import { expect, test } from 'bun:test';
-import { fleetOf, heardOf, needsOf, sentOf, shortAge, slotsOf, spreadOf, workOf } from './instruments.js';
+import { fleetOf, heardOf, machinesOf, modelsOf, needsOf, sentOf, shortAge, slotsOf, spreadOf, workOf } from './instruments.js';
 
 const NOW = 2_000_000_000;
 const rows = new Map(
@@ -22,10 +22,16 @@ test('the fleet counts each chat once, and a machine counts only its live chats'
   const fleet = fleetOf(rows);
   expect([fleet.working, fleet.waiting, fleet.stalled, fleet.idle, fleet.ended, fleet.total]).toEqual([2, 1, 1, 1, 1, 6]);
   expect([...fleet.machines]).toEqual([['m', 3], ['n', 2]]);
+  expect(machinesOf(rows)).toEqual([
+    { name: 'm', working: 2, waiting: 1, stalled: 0, failed: 0, idle: 0, live: 3 },
+    { name: 'n', working: 0, waiting: 0, stalled: 1, failed: 1, idle: 1, live: 2 },
+  ]);
+  const models = new Map([['a', { state: 'idle', model: 'claude-x-1' }], ['b', { state: 'working', model: 'maker/x-1' }], ['c', { state: 'dead', model: 'y' }], ['d', { state: 'idle' }]]);
+  expect(modelsOf(models)).toEqual([{ name: 'x-1', n: 2 }]);
 });
 
-test('the spread leaves out ended chats and chats whose idle time nobody knows', () => {
-  expect(spreadOf(rows, NOW).reduce((n, b) => n + b.n, 0)).toBe(4);
+test('the spread counts the idle alone: not the ones at work, nor the ended, nor those whose idle time nobody knows', () => {
+  expect(spreadOf(rows, NOW).filter((b) => b.n)).toEqual([{ label: '<5m', n: 1 }, { label: '<6h', n: 1 }]);
 });
 
 test('who needs him: waiting and stopped on an error, the longest first', () => {
@@ -49,7 +55,7 @@ test.each([
   ['a laptop', { x: 378, y: 50, w: 1134, h: 858 }, 1],
   ['a very wide screen', { x: 594, y: 66, w: 4526, h: 1286 }, 1.35],
 ])('on %s every instrument stands inside the free ground and none over another', (_, free, z) => {
-  const slots = Object.values(slotsOf(free, { needs: 6, limit: true, chats: 200, work: 45, heard: 9, sent: 9, z }));
+  const slots = Object.values(slotsOf(free, { needs: 6, limit: true, chats: 200, idle: 90, work: 45, heard: 9, sent: 9, z }));
   expect(slots.length).toBeGreaterThanOrEqual(4);
   for (const [i, a] of slots.entries()) {
     expect([a.x >= free.x, a.y >= free.y, a.x + a.w <= free.x + free.w, a.y + a.h <= free.y + free.h]).toEqual([true, true, true, true]);
@@ -78,4 +84,14 @@ test('on a wide screen every machine stands under the list at work, however long
     const slots = slotsOf({ x: 594, y: 80, w: 4526, h: 1234 }, { chats: 200, work, machines: 2, z: 1.35 });
     expect([work, slots.machines?.rows]).toEqual([work, 2]);
   }
+});
+
+test('a column list grows by its wrapped names and by the line that says how many are left out', () => {
+  const free = { x: 594, y: 80, w: 4526, h: 1234 };
+  const names = ['x'.repeat(60), ...Array(6).fill('short')];
+  const has = { work: 7, workNames: names, widthOf: (name) => name.length * 6.4 };
+  const height = (given) => Object.values(slotsOf(free, given)).map(({ h, rows }) => [Math.round(h), rows]);
+  expect(height(has)).toEqual([[211, 7]]); // 40 + 7 rows of 22 + a second line of 17
+  expect(height({ heard: 7 })).toEqual([[474, 7]]);
+  expect(height({ heard: 8 })).toEqual([[492, 7]]); // and 18 for "and 1 more"
 });

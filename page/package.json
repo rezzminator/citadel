@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "rm -rf dist && bun build ./index.html --outdir dist --minify --sourcemap=linked && cp fixtures/journal.jsonl dist/fixture.jsonl",
+    "build": "rm -rf dist && bun build ./index.html --outdir dist --minify && cp fixtures/journal.jsonl dist/fixture.jsonl && cat node_modules/@fontsource/michroma/LICENSE node_modules/@fontsource/saira-condensed/LICENSE node_modules/@fontsource/saira-semi-condensed/LICENSE > dist/fonts-license.txt",
     "dev": "bun ./index.html",
     "test": "bun test"
   },

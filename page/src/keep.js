@@ -6,7 +6,7 @@ import keepUrl from './keep.bin' with { type: 'file' };
 
 export const MOODS = {
   dark: { color: [0.2, 0.38, 0.55], open: 0, glow: 0.35, windows: 0, breathe: 0.12, fps: 6 },
-  asleep: { color: [1.0, 0.4, 0.1], open: 0, glow: 1.0, windows: 0.08, breathe: 0.22, fps: 20 },
+  asleep: { color: [1.0, 0.4, 0.1], open: 0, glow: 1.0, windows: 0.08, breathe: 0.22, fps: 12 },
   awake: { color: [0.36, 0.86, 1.0], open: 0.3, glow: 1.0, windows: 0.8, breathe: 0.14, fps: 30 },
   citadel: { color: [0.14, 1.0, 0.78], open: 0.78, glow: 1.5, windows: 1, breathe: 0, fps: 60 },
   you: { color: [1.0, 0.66, 0.12], open: 0.55, glow: 1.35, windows: 1, breathe: 0, fps: 60 },
@@ -28,6 +28,7 @@ const LIFT = 0.15; // the height that lands in the canvas' middle
 const FLOOR = -0.17; // the height of the ground the keep stands on
 const RIDE = { out: 0.085, up: 0.078 }; // how far the armour leaves ride when fully open
 const BARS = 96;
+export const POSED = ['slit', 'bastion_lamp', 'petal', 'petal_rise', 'petal_gold', 'petal_steel', 'petal_plate']; // the pieces pose() moves or lights
 const D2R = Math.PI / 180;
 
 const QUAD = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
@@ -167,6 +168,10 @@ function studio(renderer) {
   const pmrem = new THREE.PMREMGenerator(renderer);
   const env = pmrem.fromScene(scene, 0.015, 0.1, 60).texture;
   pmrem.dispose();
+  scene.traverse((o) => {
+    o.geometry?.dispose();
+    o.material?.dispose();
+  });
   return env;
 }
 
@@ -296,6 +301,8 @@ export class Keep {
     const response = await fetch(keepUrl);
     if (!response.ok) throw new Error(`keep.bin answered ${response.status}`);
     const parts = decode(await response.arrayBuffer());
+    const lost = POSED.filter((name) => !parts.some((part) => part.name === name));
+    if (lost.length) throw new Error(`keep.bin lacks ${lost.join(', ')}`);
     const rgb = (r, g, b) => new THREE.Color().setRGB(r, g, b);
     const crimson = metal({ color: rgb(0.36, 0.007, 0.018), metalness: 0.74, roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.045, envMapIntensity: 1.7 });
     const gold = metal({ color: rgb(0.95, 0.6, 0.2), metalness: 1, roughness: 0.2, envMapIntensity: 1.35 }, 0.8);
@@ -314,8 +321,7 @@ export class Keep {
       coil_former: dark, coil_wire: copper, spoke: gun, spoke_gold: gold, seat_out: gun, seat_in: gun, crown: dark,
     };
     this.meshes = {};
-    this.body = new THREE.Group();
-    this.scene.add(this.body);
+    const body = new THREE.Group();
     for (const part of parts) {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(part.position, 3));
@@ -333,7 +339,7 @@ export class Keep {
       mesh.frustumCulled = false;
       if (part.name === 'crown') mesh.rotation.y = Math.PI / 2; // the dial fills clockwise from the top
       this.meshes[part.name] = mesh;
-      this.body.add(mesh);
+      body.add(mesh);
       if (part.name === 'crown') {
         this.crownData = new THREE.InstancedMesh(geo, this.crownLit, part.count);
         this.crownData.instanceMatrix = mesh.instanceMatrix.clone();
@@ -344,6 +350,8 @@ export class Keep {
         this.scene.add(this.crownData);
       }
     }
+    this.scene.add(body);
+    this.body = body; // drawn from here on
     this.opened = -1;
     this.waited = 1;
   }
@@ -374,7 +382,8 @@ export class Keep {
     style.width = `${w}px`;
     style.height = `${h}px`;
     style.transform = `translate(${(x - (w * k) / 2).toFixed(1)}px, ${(y - (h * k) / 2).toFixed(1)}px) scale(${k})`;
-    const ratio = Math.min(2, devicePixelRatio * Math.min(k, 2));
+    // in half steps, so a zoom does not make every buffer anew on every frame
+    const ratio = Math.min(2, devicePixelRatio * Math.ceil(Math.min(k, 2) * 2) / 2);
     const pw = Math.min(2400, Math.round(w * ratio));
     const ph = Math.round((pw * h) / w);
     this.at = { x, y, r, k };
@@ -392,11 +401,11 @@ export class Keep {
     this.waited = 1;
   }
 
-  /** Where a point of the keep stands on the screen (css px): radius and screen angle in keep radii, height. */
-  spot(radius, degrees, height = 0) {
-    const { x, y, r, k } = this.at;
-    const v = new THREE.Vector3(Math.cos(degrees * D2R) * radius, height, Math.sin(degrees * D2R) * radius).project(this.camera);
-    return { x: x + v.x * (r * WIDE * k) / 2, y: y - v.y * (r * TALL * k) / 2 };
+  /** After a lost context came back: three uploads meshes and shaders again, but the reflections lived on the GPU alone. */
+  revive() {
+    this.scene.environment = studio(this.renderer);
+    this.pw = 0;
+    this.waited = 1;
   }
 
   set(input) {
@@ -506,7 +515,7 @@ export class Keep {
     for (let i = 0; i < BARS; i += 1) {
       const a = (i + 0.5) / BARS;
       const from = Math.abs(((a * 360 - 90 + 540) % 360) - 180) / 180; // 0 at the front, 1 at the back
-      const bin = Math.floor((1 - Math.abs(from - 0.0)) * 0 + from * 44);
+      const bin = Math.floor(from * 44);
       const heard = spectrum && (this.input.mood === 'you' || this.input.mood === 'citadel') ? spectrum[bin] / 255 : 0;
       const goal = 0.008 + Math.pow(heard, 1.15) * 0.62; // his voice and Citadel's: a ring of its sound, standing round the keep
       this.bars[i] += (goal - this.bars[i]) * ease(goal > this.bars[i] ? 30 : 9);

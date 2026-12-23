@@ -101,7 +101,7 @@ test('a project gone to keeps every name even among 200 chats, and no plate lies
   // the laptop's free ground with the three corner instruments kept
   const free = { x: 378, y: 50, w: 1134, h: 858 };
   const blocks = [{ x: 392, y: 56, w: 248, h: 134 }, { x: 1250, y: 56, w: 248, h: 134 }, { x: 1250, y: 772, w: 248, h: 128 }];
-  const options = { font: 13, measure, blocks };
+  const options = { font: 13, measure, blocks, word: WORD };
   const whole = arrange(quarters, free, options);
   const previous = new Map(whole.places.map((p) => [p.key, p]));
   for (const { key } of quarters) {
@@ -171,6 +171,7 @@ test('the conversation takes at most 30 % of a 1512 window and up, and its speec
   // the column is clamp(low, 25vw / z, high) px, drawn z times as large: what it takes of the window
   const [, low, share, high] = /^clamp\((\d+)px, calc\((\d+)vw \/ var\(--z\)\), (\d+)px\)$/.exec(value('--col'));
   expect(value('--read')).toBe('var(--u)');
+  expect(parseFloat(/^clamp\((\d+)px,/.exec(value('--u'))[1])).toBeGreaterThanOrEqual(13);
   for (const [width, height] of [[1512, 982], [1920, 1080], [2560, 1440], [5120, 1440]]) {
     const z = scaleOf(width, height);
     const used = Math.min(+high, Math.max(+low, (width * share) / 100 / z)) * z;
@@ -211,6 +212,7 @@ test.each([
 
 // A busy day in shape: [chats, the freshest one's idle seconds, its longest name, its project's name], in letters.
 const BUSY = [[11, 0, 41, 10], [7, 0, 46, 15], [6, 0, 27, 8], [6, 0, 10, 9], [3, 0, 30, 9], [3, 0, 35, 4], [2, 300, 7, 13], [2, 4400, 27, 15], [2, 65000, 7, 7], [1, 14500, 26, 11], [1, 52000, 7, 7], [1, 0, 8, 3], [1, 0, 11, 2]];
+const WORD = { w: 236, h: 60 }; // what stands written under the keep
 const LAPTOP = { x: 378, y: 52, w: 1020, h: 760 }; // a laptop window with its bars
 
 test('a busy day keeps every name on a laptop window: the keep draws in before a name is given up', () => {
@@ -223,7 +225,7 @@ test('a busy day keeps every name on a laptop window: the keep draws in before a
   });
   // the page's names are a condensed face: about 6.4 px a letter at this size
   const narrow = (text, kind) => text.length * (kind === 'quarter' ? 10 : 6.4) + 2;
-  const layout = arrange(quartersOf(rows, NOW), LAPTOP, { font: 13, measure: narrow });
+  const layout = arrange(quartersOf(rows, NOW), LAPTOP, { font: 13, measure: narrow, word: WORD });
   expect(layout.places.map((p) => p.mode)).toEqual(layout.places.map(() => 'full'));
   expect(crowded(layout)).toEqual([]);
 });

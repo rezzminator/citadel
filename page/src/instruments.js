@@ -1,6 +1,7 @@
 // The instruments at the ground's corners. Each shows what the store holds and nothing else: one with nothing
 // to say is not drawn.
 
+import { called } from './dom.js';
 import { idleFor, kindOf } from './layout.js';
 import { tightest } from './store.js';
 
@@ -17,11 +18,12 @@ export function shortAge(s) {
 
 /** The fleet in numbers. */
 export function fleetOf(rows) {
-  const out = { working: 0, waiting: 0, stalled: 0, idle: 0, ended: 0, total: 0, machines: new Map() };
+  const out = { working: 0, waiting: 0, stalled: 0, failed: 0, idle: 0, ended: 0, total: 0, machines: new Map() };
   const names = ['idle', 'working', 'waiting', 'ended', 'stalled'];
   for (const row of rows.values()) {
     const kind = kindOf(row.state);
     out[names[kind]] += 1;
+    if (row.state === 'error') out.failed += 1; // counted in stalled too
     out.total += 1;
     const machine = row.machine ?? 'this machine';
     out.machines.set(machine, (out.machines.get(machine) ?? 0) + (kind === 3 ? 0 : 1));
@@ -31,11 +33,11 @@ export function fleetOf(rows) {
 
 const BINS = [['now', 60], ['<5m', 300], ['<1h', 3600], ['<6h', 21600], ['<1d', 86400], ['<1w', 604800], ['older', Infinity]];
 
-/** How long the live chats have been idle, counted in bins that widen with time. Unknown times are left out. */
+/** How long the live chats that are not at work have been idle, in bins that widen with time. Unknown times are left out. */
 export function spreadOf(rows, now) {
   const bins = BINS.map(([label]) => ({ label, n: 0 }));
   for (const row of rows.values()) {
-    if (kindOf(row.state) === 3) continue;
+    if (kindOf(row.state) === 3 || kindOf(row.state) === 1) continue;
     const age = idleFor(row, now);
     if (age === Infinity) continue;
     bins[BINS.findIndex(([, top]) => age < top || top === Infinity)].n += 1;
@@ -64,11 +66,12 @@ export function machinesOf(rows) {
   const by = new Map();
   for (const row of rows.values()) {
     const name = row.machine ?? 'this machine';
-    const m = by.get(name) ?? { name, working: 0, waiting: 0, stalled: 0, idle: 0, live: 0 };
+    const m = by.get(name) ?? { name, working: 0, waiting: 0, stalled: 0, failed: 0, idle: 0, live: 0 };
     by.set(name, m);
     const kind = kindOf(row.state);
     if (kind === 3) continue;
     m[['idle', 'working', 'waiting', 'ended', 'stalled'][kind]] += 1;
+    if (row.state === 'error') m.failed += 1;
     m.live += 1;
   }
   return [...by.values()].sort((a, b) => b.live - a.live || a.name.localeCompare(b.name));
@@ -85,8 +88,7 @@ export function modelsOf(rows) {
   return [...by].map(([name, n]) => ({ name, n })).sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
 }
 
-// a chat the fleet no longer lists goes by its id without the machine
-const nameOf = (rows, id) => rows.get(id)?.name ?? String(id).slice(String(id).indexOf(':') + 1);
+const nameOf = (rows, id) => rows.get(id)?.name ?? called(id); // a chat the fleet no longer lists
 
 /** What the chats last answered, and what was last sent to them: newest first. */
 export function heardOf(answers, rows, now) {
@@ -112,7 +114,7 @@ const MACHINE = 46; // a machine's name over its bar
  * Where each instrument may stand in the free area: a corner each, and on a very wide one two whole columns.
  * `z` is how much larger the page is drawn there; every size grows with it.
  */
-export function slotsOf(free, { needs = 0, needNames = [], widthOf, limit = false, chats = 0, work = 0, heard = 0, sent = 0, machines = 0, models = 0, z = 1 } = {}) {
+export function slotsOf(free, { needs = 0, needNames = [], workNames = [], widthOf, limit = false, chats = 0, idle = 0, work = 0, heard = 0, sent = 0, machines = 0, models = 0, z = 1 } = {}) {
   if (free.w / z < 620 || free.h / z < 420) return {};
   const wide = free.w / z > 2200;
   const m = 14 * z;
@@ -125,33 +127,35 @@ export function slotsOf(free, { needs = 0, needNames = [], widthOf, limit = fals
   const out = {};
   if (chats) out.fleet = { x: left, y: top, w, h: HEAD_BOX * z };
   if (limit) out.limit = { x: right, y: top, w, h: HEAD_BOX * z };
-  if (chats) out.spread = { x: right, y: bottom - 128 * z, w, h: 128 * z };
+  if (idle) out.spread = { x: right, y: bottom - 128 * z, w, h: 128 * z };
+  // a long name takes a second line rather than being cut
+  const room = w - NEED_BESIDE * z;
+  const wrapped = (names, rows) => (widthOf ? names.slice(0, rows).reduce((sum, name) => sum + Math.max(0, Math.ceil(widthOf(name) / room) - 1), 0) * LINE : 0);
   if (needs) {
     const rows = Math.min(needs, wide ? 10 : 4);
-    // a long name takes a second line rather than being cut
-    const room = w - NEED_BESIDE * z;
-    const wraps = widthOf ? needNames.slice(0, rows).reduce((sum, name) => sum + Math.max(0, Math.ceil(widthOf(name) / room) - 1), 0) : 0;
-    const h = (40 + rows * TALLY + wraps * LINE + (needs > rows ? 18 : 0)) * z;
+    const h = (40 + rows * TALLY + wrapped(needNames, rows) + (needs > rows ? 18 : 0)) * z;
     out.needs = { x: left, y: bottom - h, w, h, rows };
   }
   if (!wide) return out;
   // the columns between the corners, filled only as far as there is something to say
   const under = (slot) => (slot ? slot.y + slot.h + gap : top);
-  const column = (name, x, from, to, n, row) => {
-    const rows = Math.min(n, Math.floor((to - from) / z - 42 - 18) / row) | 0;
+  const column = (name, x, from, to, n, row, most = n, names = []) => {
+    const tall = (rows) => 40 + rows * row + wrapped(names, rows) + (n > rows ? 18 : 0);
+    let rows = Math.min(n, most);
+    while (rows > 0 && tall(rows) + 2 > (to - from) / z) rows -= 1;
     if (rows < 1) return from;
-    const h = (40 + rows * row + (n > rows ? 18 : 0)) * z;
+    const h = tall(rows) * z;
     out[name] = { x, y: from, w, h, rows };
     return from + h + gap;
   };
   const low = (out.needs?.y ?? bottom) - gap;
   const floorRight = (out.spread?.y ?? bottom) - gap;
   // the at-work list leaves room under it for the machines
-  const after = column('work', left, under(out.fleet), low - (machines ? (60 + Math.min(machines, 4) * MACHINE) * z + gap : 0), work, TALLY);
-  column('machines', left, after, low, Math.min(machines, 4), MACHINE);
-  const next = column('heard', right, under(out.limit), floorRight - (models ? (60 + Math.min(models, 6) * TALLY) * z : 0), Math.min(heard, 7), STORY);
-  const last = column('sent', right, next, floorRight - (models ? (60 + Math.min(models, 6) * TALLY) * z : 0), Math.min(sent, 6), STORY);
-  column('models', right, last, floorRight, Math.min(models, 6), TALLY);
+  const after = column('work', left, under(out.fleet), low - (machines ? (60 + Math.min(machines, 4) * MACHINE) * z + gap : 0), work, TALLY, work, workNames);
+  column('machines', left, after, low, machines, MACHINE, 4);
+  const next = column('heard', right, under(out.limit), floorRight - (models ? (60 + Math.min(models, 6) * TALLY) * z : 0), heard, STORY, 7);
+  const last = column('sent', right, next, floorRight - (models ? (60 + Math.min(models, 6) * TALLY) * z : 0), sent, STORY, 6);
+  column('models', right, last, floorRight, models, TALLY, 6);
   return out;
 }
 
@@ -216,7 +220,7 @@ export class Instruments {
       node.hidden = false;
       // the two top instruments are only as tall as what they say; the place kept for them is the most they need
       node.style.cssText = `zoom:${z};left:${slot.x / z}px;top:${slot.y / z}px;width:${slot.w / z}px;${name === 'fleet' || name === 'limit' ? 'max-' : ''}height:${slot.h / z}px`;
-      const inner = { w: slot.w / z, h: slot.h / z };
+      const inner = { w: slot.w / z, h: slot.h / z, rows: slot.rows };
       const said = JSON.stringify([facts[name], inner], (k, v) => (v instanceof Map ? [...v] : k === 'age' ? shortAge(v) : k === 't' ? undefined : v));
       if (this.shown[name] === said) continue;
       this.shown[name] = said;
@@ -231,17 +235,17 @@ export class Instruments {
       return c;
     };
     const row = h('div', 'counts');
-    row.append(cell(f.working, 'working', 'k1'), cell(f.waiting, 'waiting', 'k2'), cell(f.idle, 'idle', 'k0'), cell(f.stalled, 'stalled', 'k4'));
+    row.append(cell(f.working, 'working', 'k1'), cell(f.waiting, 'waiting', 'k2'), cell(f.idle, 'idle', 'k0'), cell(f.stalled, 'stalled', f.failed ? 'k4 failed' : 'k4'));
     const under = h('p', 'sub', `${f.total} chat${f.total === 1 ? '' : 's'}${f.ended ? ` · ${f.ended} ended` : ''} · ${[...f.machines].map(([m, n]) => `${m} ${n}`).join(' · ')}`);
     under.title = under.textContent;
     return [row, under];
   }
 
-  limit(tight, slot) {
+  limit(tight) {
     if (!tight) return [h('p', 'sub', '')];
     const { m, v } = tight;
-    const share = m.line ? Math.min(1, v.used / m.line) : 0;
-    const left = 1 - share;
+    const left = m.line ? v.left / m.line : 0;
+    const share = 1 - left;
     const tone = v.held || left < 0.15 ? 'red' : left < 0.4 ? 'amber' : 'ok';
     const dial = svg('svg', { viewBox: '0 0 100 62', class: `dial ${tone}` });
     const arc = (from, to, cls) => {
@@ -278,18 +282,24 @@ export class Instruments {
     return [row];
   }
 
+  // as many as the slot has rows for, and how many are left out
+  first(list, { rows }, draw) {
+    const out = list.slice(0, rows).map(draw);
+    if (list.length > rows) out.push(h('p', 'sub', `and ${list.length - rows} more`));
+    return out;
+  }
+
   work(list, slot) {
     return this.needs(list, slot);
   }
 
   machines(list, slot) {
-    const rows = slot.rows ?? Math.max(1, Math.floor((slot.h - 40) / MACHINE));
-    return list.slice(0, rows).map((m) => {
+    return this.first(list, slot, (m) => {
       const box = h('div', 'machine');
       const head = h('p', 'head');
       head.append(h('span', '', m.name), h('em', '', `${m.working} working · ${m.live} live`));
       const bar = h('div', 'share');
-      for (const [kind, n] of [['k1', m.working], ['k2', m.waiting], ['k4', m.stalled], ['k0', m.idle]]) {
+      for (const [kind, n] of [['k1', m.working], ['k2', m.waiting], ['k4 failed', m.failed], ['k4', m.stalled - m.failed], ['k0', m.idle]]) {
         if (!n) continue;
         const part = h('i', kind);
         part.style.flexGrow = String(n);
@@ -301,9 +311,8 @@ export class Instruments {
   }
 
   models(list, slot) {
-    const rows = slot.rows ?? Math.max(1, Math.floor((slot.h - 40) / TALLY));
     const max = Math.max(1, ...list.map((m) => m.n));
-    return list.slice(0, rows).map((m) => {
+    return this.first(list, slot, (m) => {
       const row = h('div', 'model');
       const bar = h('i');
       bar.style.width = `${(m.n / max) * 100}%`;
@@ -324,28 +333,22 @@ export class Instruments {
   }
 
   stories(list, slot) {
-    const rows = slot.rows ?? Math.max(1, Math.floor((slot.h - 40) / STORY));
-    const out = list.slice(0, rows).map((c) => {
+    return this.first(list, slot, (c) => {
       const b = h('button', 'story');
       b.dataset.chat = c.id;
-      b.title = c.words;
+      b.title = `${c.name}: ${c.words}`;
       b.append(h('span', '', c.name), h('em', '', shortAge(c.age)), h('p', '', c.words));
       return b;
     });
-    if (list.length > rows) out.push(h('p', 'sub', `and ${list.length - rows} more`));
-    return out;
   }
 
   needs(list, slot) {
-    const rows = slot.rows ?? Math.max(1, Math.floor((slot.h - 40) / TALLY));
-    const out = list.slice(0, rows).map((c) => {
+    return this.first(list, slot, (c) => {
       const b = h('button', `need${c.error ? ' failed' : c.error === undefined ? ' going' : ''}`);
       b.dataset.chat = c.id;
       b.title = `${c.name} · ${c.project}`;
       b.append(h('i'), h('span', '', c.name), h('em', '', shortAge(c.age)));
       return b;
     });
-    if (list.length > rows) out.push(h('p', 'sub', `and ${list.length - rows} more`));
-    return out;
   }
 }

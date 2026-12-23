@@ -258,6 +258,7 @@ addEventListener('keydown', (ev) => {
   const typing = ev.target instanceof HTMLInputElement;
   if (ev.key === 'Escape') {
     if (typing) ev.target.blur();
+    else if ($('menu').classList.contains('open')) hud.unfold(false);
     else if (hud.popped) hud.pop(null);
     else {
       if (held) act.pick(null);
@@ -302,7 +303,7 @@ function keepLine() {
 
 const meter = new Meter($('hearing'));
 function meterPaint() {
-  meter.show(reading(hearing, { live: mode === 'live' && hud.conn.word === 'live', muted: store.state.lanes.muted, gone: line?.open || unheard === null ? 0 : (Date.now() - unheard) / 1000 }));
+  meter.show(reading(hearing, { live: mode === 'live' && hud.conn.word === 'live', muted: store.state.lanes.muted, denied: !!line?.denied, gone: line?.open || unheard === null ? 0 : (Date.now() - unheard) / 1000 }));
 }
 
 async function start() {
@@ -361,10 +362,12 @@ async function start() {
 
 // No card before the engine's state is in: a hand on the blank one's cards would be thrown away when the real
 // ones arrive (or worse, land as a focus nobody chose), and the ring would visibly turn from the wrong card.
+// the engine is known not to answer: what it last said of the call holds no more
+const away = () => mode === 'live' && (outage.since !== null || hud.conn.word === 'refused');
 function paintDeck() {
   if (!store.loaded) return;
   const call = store.state.call;
-  deck.render(store.state, { callLane: call && call.end === null && !store.state.lanes.muted ? call.lane : null, wake: store.state.wake });
+  deck.render(store.state, { callLane: call && call.end === null && !store.state.lanes.muted ? call.lane : null, wake: store.state.wake, away: away() });
 }
 paintDeck();
 
@@ -374,11 +377,11 @@ function frame(at) {
   const dt = Math.min(0.1, (at - before) / 1000);
   before = at;
   player?.tick(dt);
-  scene?.draw(dt, signal.read(dt), now());
+  scene?.draw(dt, signal.read(dt), now(), away());
   signal.hush = mode === 'live' && store.state.lanes.muted;
   if (at - painted > 250) {
     painted = at;
-    hud.render(store.state, now(), signal, sound, player);
+    hud.render(store.state, now(), signal, sound, player, away());
     paintDeck();
   }
   requestAnimationFrame(frame);

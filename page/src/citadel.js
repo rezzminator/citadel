@@ -3,9 +3,9 @@
 // the corners (instruments.js), and takes his hand: drag, wheel, a click on a project or a chat.
 // Without graphics the same plates and lines stand on a drawn plan, and every control still works.
 
-import { arrange, heartBlocks, idleFor, messageOf, metrics, onWall, quartersOf, rowsOf, scaleOf } from './layout.js';
+import { arrange, heartBlocks, idleFor, messageOf, metrics, onWall, quartersOf, rowsOf, scaleOf, WORD_AT } from './layout.js';
 import { Ground, Links } from './ground.js';
-import { Instruments, shortAge, slotsOf, fleetOf, needsOf } from './instruments.js';
+import { Instruments, shortAge, slotsOf, fleetOf, modelsOf, needsOf, spreadOf, workOf } from './instruments.js';
 import { Keep, moodOf } from './keep.js';
 import { FLAT_WIDE, flatKeepSvg } from './flatkeep.js';
 import { context, heeded, tightest } from './store.js';
@@ -56,7 +56,7 @@ export class Citadel {
     Object.assign(this, { keepCanvas, linkCanvas });
     this.links = new Links(linkCanvas, { calm });
     try {
-      this.keep3 = new Keep(keepCanvas, { calm, onFault: (said) => this.onFault(said) });
+      this.keep3 = new Keep(keepCanvas, { calm, onFault: (said) => this.fallback(said) });
     } catch (err) {
       console.warn('the 3D view could not start:', err);
       this.keep3 = null;
@@ -67,9 +67,10 @@ export class Citadel {
       this.fallback('No 3D view: the browser lost its drawing context.');
     });
     keepCanvas.addEventListener('webglcontextrestored', () => {
+      if (!this.lost) return; // it was never drawn: the flat keep stays, and the word on it
       document.body.classList.remove('flat');
       this.keep3 = this.lost;
-      this.keep3.pw = 0;
+      this.keep3.revive();
       this.shown();
       this.dirty = true;
       this.onFault(null);
@@ -143,7 +144,10 @@ export class Citadel {
 
   send(message) {
     const spot = this.spots?.get(message.chat);
-    if (!spot) return;
+    if (!spot) {
+      this.pending = { ...message, at: performance.now() }; // a chat just started: its line runs once it has a place
+      return;
+    }
     this.links.add(message);
     const c = this.layout.frame.heart;
     this.keep3?.flash((Math.atan2(spot.y - c.y, spot.x - c.x) * 180) / Math.PI);
@@ -216,10 +220,19 @@ export class Citadel {
     const asking = needsOf(this.state.rows, now);
     const needs = asking.length;
     const limit = Boolean(tightest(this.state.quota, now));
-    const rows = [...this.state.rows.values()];
-    const has = { needs, limit, chats: fleet.total, work: rows.filter((r) => r.state === 'working').length, heard: this.state.answers.size, sent: this.state.sent.size, machines: new Set(rows.map((r) => r.machine)).size, models: new Set(rows.map((r) => r.model).filter(Boolean)).size, z };
+    const working = workOf(this.state.rows, now);
+    const has = {
+      needs, limit, z,
+      chats: fleet.total,
+      idle: spreadOf(this.state.rows, now).reduce((n, b) => n + b.n, 0),
+      work: working.length,
+      heard: this.state.answers.size,
+      sent: [...this.state.sent.values()].reduce((n, list) => n + list.length, 0),
+      machines: fleet.machines.size,
+      models: modelsOf(this.state.rows).length,
+    };
     const signature = JSON.stringify([
-      this.free, this.font, this.focus, needs, limit, has.work, has.heard, has.sent, has.machines, has.models,
+      this.free, this.font, this.focus, needs, limit, has.idle > 0, has.work, has.heard, has.sent, has.machines, has.models,
       quarters.map((q) => [q.key, q.chats.map((c) => [c.id, c.name, c.kind])]),
       quarters.map((q) => (q.age < 120 ? 0 : Math.round(Math.log(q.age) * 6))),
     ]);
@@ -237,10 +250,10 @@ export class Citadel {
     const previous = kept ?? (this.layout ? new Map(this.layout.places.map((p) => [p.key, p])) : [...this.kept.values()].at(-1));
     // the rows of "Needs you" are 14px whatever the names on the plates are
     const widthOf = (name) => (this.measure(name, 'chat') * 14 * z) / (this.font + 1);
-    this.slots = slotsOf(this.free, { ...has, needNames: asking.map((n) => n.name), widthOf });
+    this.slots = slotsOf(this.free, { ...has, needNames: asking.map((n) => n.name), workNames: working.map((w) => w.name), widthOf });
     const whole = (l) => l.places.filter((p) => p.mode === 'full').length;
     const lay = () => {
-      const options = { previous, focus: this.focus, font: this.font, measure: this.measure };
+      const options = { previous, focus: this.focus, font: this.font, measure: this.measure, word: { w: 236 * z, h: 60 * z } };
       // the instruments keep their corners unless a name would be lost for them
       let layout = arrange(quarters, this.free, { ...options, blocks: Object.values(this.slots) });
       if (whole(layout) < layout.places.length) {
@@ -354,9 +367,10 @@ export class Citadel {
     this.drawPlan(frame);
     this.tick(now);
     this.shown();
-    if (this.pending && performance.now() - this.pending.at < 4000) {
-      this.send(this.pending);
+    if (this.pending && this.spots.has(this.pending.chat)) {
+      const { at, ...message } = this.pending;
       this.pending = null;
+      if (performance.now() - at < 4000) this.send(message);
     }
   }
 
@@ -377,8 +391,6 @@ export class Citadel {
   plaque(wall, frame, places) {
     const w = this.measure(wall.words, 'wall') + 18;
     const blocks = [...heartBlocks(frame), ...Object.entries(this.slots ?? {}).filter(([n]) => !this.hidden?.has(n)).map(([, s]) => s)];
-    const c = frame.heart;
-    blocks.push({ x: c.x - c.r * 0.9, y: c.y + c.r * 1.22, w: c.r * 1.8, h: c.r * 0.5 }); // the keep's word
     const clear = (p) =>
       !places.some((q) => Math.abs(p.x - q.x) < (q.w + w) / 2 + 4 && Math.abs(p.y - q.y) < q.h / 2 + 12) &&
       !blocks.some((b) => p.x + w / 2 > b.x && p.x - w / 2 < b.x + b.w && p.y > b.y - 8 && p.y < b.y + b.h + 8);
@@ -430,7 +442,7 @@ export class Citadel {
     }
     const c = this.layout?.frame.heart;
     if (c) {
-      this.caption.at = { x: c.x, y: c.y + c.r * 1.25 };
+      this.caption.at = { x: c.x, y: c.y + c.r * WORD_AT };
       this.caption.top = true;
       this.caption.middle = true;
       set(this.caption);
@@ -457,7 +469,8 @@ export class Citadel {
     const q = this.layout?.places.find((p) => p.key === key);
     if (!q) return;
     const f = this.free;
-    const k = Math.max(1.25, Math.min(1.9, (f.w * 0.55) / q.w, (f.h * 0.6) / q.h));
+    // never so close that a tall plate runs out of the view
+    const k = Math.max(1, Math.min(Math.max(1.25, Math.min(1.9, (f.w * 0.55) / q.w, (f.h * 0.6) / q.h)), (f.w * 0.98) / q.w, (f.h * 0.98) / q.h));
     this.goal = { k, x: f.x + f.w / 2 - q.x * k, y: f.y + f.h / 2 - q.y * k };
   }
 
@@ -541,7 +554,8 @@ export class Citadel {
     this.keep3?.place(c.x * view.k + view.x, c.y * view.k + view.y, c.r, view.k);
   }
 
-  draw(dt, signal, now) {
+  /** `away`: the engine does not answer, so nothing it said of the call still holds. */
+  draw(dt, signal, now, away = false) {
     this.now = now;
     this.settle(now);
     const { view, goal } = this;
@@ -551,17 +565,17 @@ export class Citadel {
       this.view = { k: view.k + (goal.k - view.k) * a, x: view.x + (goal.x - view.x) * a, y: view.y + (goal.y - view.y) * a };
       this.shown();
     }
-    this.sound(signal);
+    this.sound(signal, away);
     this.links.draw(dt, this.screen, this.ends);
     this.keep3?.draw(dt);
   }
 
   // The keep carries the call: who speaks, how loud, and how much of its memory is in use.
-  sound(signal) {
+  sound(signal, away) {
     const state = this.state;
     if (!state) return;
-    const muted = Boolean(state.lanes?.muted);
-    const awake = Boolean(state.call && state.call.end === null) && !muted;
+    const muted = Boolean(state.lanes?.muted) && !away;
+    const awake = Boolean(state.call && state.call.end === null) && !muted && !away;
     const size = context(state);
     const share = state.usage && size ? Math.min(1, state.usage.window / size) : null;
     const who = signal.userLevel > signal.voiceLevel ? 'user' : 'voice';
@@ -576,7 +590,7 @@ export class Citadel {
     const words = share === null ? '' : `memory ${Math.round(share * 100)}%`;
     this.gauge.classList.toggle('full', share > 0.8);
     if (this.gauge.textContent !== words) this.gauge.textContent = words;
-    const said = { asleep: 'Asleep', dark: 'No call', awake: 'Listening', citadel: 'Citadel', you: 'You' }[held];
+    const said = away ? 'No engine' : { asleep: 'Asleep', dark: 'No call', awake: 'Listening', citadel: 'Citadel', you: 'You' }[held];
     if (this.caption.firstChild.textContent !== said) this.caption.firstChild.textContent = said;
     this.caption.dataset.mood = held;
     this.canvas.dataset.heart = muted ? 'muted' : awake ? 'awake' : 'dark';

@@ -28,6 +28,20 @@ const KEY = [
   ['slab', 'the panels at the edges: the fleet by state, who needs you, how long chats have been idle, and the voice’s rate limit'],
 ];
 
+/** The pill's words for the call: {text, cls, title}. `at`: the moment looked back at, `away`: the engine does not answer. */
+export function callWords({ at = null, player = null, away = false, live = true, muted = false, wake = null, call = null, model = '', line = 'closed', now = 0 }) {
+  if (at !== null) return { text: `looking back at ${clock(at)} · click to return to now`, cls: 'back', title: '' };
+  if (player) return { text: `${player.playing ? '▶ playing' : '❚❚ paused'} · ${clock(player.now)} · space to ${player.playing ? 'pause' : 'play'}`, cls: 'back', title: '' };
+  if (away) return { text: 'waiting for the engine', cls: 'warn', title: 'The engine does not answer, so nothing is known of the call.' };
+  if (muted && live) return { ...mutedWords(wake), cls: 'muted' };
+  if (call && call.end === null) {
+    const ready = call.session === 'ready';
+    return { text: `${ready ? 'live' : call.session} · ${timer(now - call.start)} · ${call.mode === 'text' ? 'typed' : 'voice'} · ${model} · ${call.voice}`, cls: ready ? 'live' : 'warn', title: '' };
+  }
+  if (line === 'opening') return { text: 'opening the call…', cls: 'warn', title: '' };
+  return { text: 'no call', cls: 'idle', title: '' };
+}
+
 export class Hud {
   constructor({ store, api, mode, act }) {
     Object.assign(this, { store, api, mode, act });
@@ -77,7 +91,7 @@ export class Hud {
       e.voice.hidden = true;
     }
     document.addEventListener('pointerdown', (ev) => {
-      if (this.popped && !e.pop.contains(ev.target) && !ev.target.closest('nav')) this.pop(null);
+      if (this.popped && !e.pop.contains(ev.target) && !ev.target.closest('nav, .gadget.limit')) this.pop(null); // the dial is the limit's button too
     });
     const seekAt = (ev) => {
       const box = e.time.getBoundingClientRect();
@@ -102,36 +116,17 @@ export class Hud {
   }
 
   // The top bar and the timeline, from the state as it is now. `now` = the view's clock in seconds.
-  render(state, now, signal, sound, player) {
+  render(state, now, signal, sound, player, away = false) {
     const e = this.el;
     this.now = now;
     e.engine.textContent = this.mode === 'fixture' ? 'an invented call' : this.mode === 'replay' ? 'a recorded call' : this.conn.word === 'live' ? `engine ${state.engine?.version ?? ''}` : this.conn.word === 'connecting' ? 'reaching the engine…' : 'engine not reachable';
     const call = state.call;
     const open = call && call.end === null;
-    let pill = 'no call';
-    let cls = 'idle';
-    let tip = '';
     const muted = state.lanes.muted;
-    if (this.store.at !== null) {
-      pill = `looking back at ${clock(state.t)} · click to return to now`;
-      cls = 'back';
-    } else if (player) {
-      pill = `${player.playing ? '▶ playing' : '❚❚ paused'} · ${clock(player.now)} · space to ${player.playing ? 'pause' : 'play'}`;
-      cls = 'back';
-    } else if (muted && this.mode === 'live') {
-      ({ text: pill, title: tip } = mutedWords(state.wake));
-      cls = 'muted';
-    } else if (open) {
-      const how = call.session === 'ready' ? 'live' : call.session;
-      pill = `${how} · ${timer(now - call.start)} · ${call.mode === 'text' ? 'typed' : 'voice'} · ${this.modelLabel(state, call.model)} · ${call.voice}`;
-      cls = call.session === 'ready' ? 'live' : 'warn';
-    } else if (this.line === 'opening') {
-      pill = 'opening the call…';
-      cls = 'warn';
-    }
-    e.pill.textContent = pill;
-    e.pill.className = cls;
-    e.pill.title = tip;
+    const pill = callWords({ at: this.store.at !== null ? state.t : null, player, away, live: this.mode === 'live', muted, wake: state.wake, call, model: call ? this.modelLabel(state, call.model) : '', line: this.line, now });
+    e.pill.textContent = pill.text;
+    e.pill.className = pill.cls;
+    e.pill.title = pill.title;
     e.pill.onclick = this.store.at !== null ? () => this.act.seek(null) : player ? () => player.toggle() : null;
     e.mute.textContent = muted ? 'Unmute' : 'Mute';
     e.mute.className = muted ? 'hot' : '';
@@ -275,10 +270,9 @@ export class Hud {
       g.fillStyle = '#8fb8c4';
       if (px + 4 + width <= w) g.fillText(said, px + 4, hgt - 3); // a time that would not fit is left out, never shoved
     }
-    for (let px = 0; px < w; px += 8) {
-      g.fillStyle = 'rgba(132, 214, 236, 0.22)';
-      g.fillRect(px, hgt - 15, 1, 2);
-    }
+    // and a small one at each fifth between them
+    g.fillStyle = 'rgba(132, 214, 236, 0.22)';
+    for (let t = Math.ceil((this.t0 - offset) / (every / 5)) * (every / 5) + offset; t <= this.t1; t += every / 5) g.fillRect(Math.round(x(t)), hgt - 15, 1, 2);
     const head = player ? player.now : this.store.at !== null ? state.t : end ? end.t : now;
     g.fillStyle = '#ffffff';
     g.fillRect(x(head) - 1, 0, 2, hgt);
