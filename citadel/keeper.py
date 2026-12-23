@@ -137,6 +137,7 @@ class Held:
         self.verb, self.state, self.repo, self.output = verb, state, repo, output
         self.child: subprocess.Popen | None = None
         self.since: float | None = None  # when the running one started, None while none runs
+        self.wished = 0  # the stamp of the wish the keeper acts on; a fault carries it
         self.forgive()
 
     def forgive(self) -> None:
@@ -167,7 +168,7 @@ class Held:
             self.tries += 1
             self.due = now + min(WAIT_MOST, 2 ** (self.tries - 1))
             said = self.output.read_text(encoding="utf-8", errors="replace") if self.verb == "serve" and self.child else ""
-            self.fault = {"text": f"Citadel cannot stay up: {cause(code, said, self.repo)}", "at": now, "tries": self.tries, "next": self.due}
+            self.fault = {"text": f"Citadel cannot stay up: {cause(code, said, self.repo)}", "at": now, "tries": self.tries, "next": self.due, "wish": self.wished}
         say(f"{self.verb} ended (code {code}); next start in {max(0, round(self.due - now))} s" + (f": {self.fault['text']}" if self.fault else ""))
         self.child = None
 
@@ -236,11 +237,13 @@ def keep(state: Path, repo: Path) -> None:
     dev = Held("dev", state, repo, log_file().with_name("dev.log"))
     answer, asked, written = Answer(), wish(state), None
     say(f"keeping the engine and the hot reload of {repo} on port {port()} (pid {os.getpid()})")
+    engine.wished = asked[1]
     while held:
         now = wish(state)
         running = engine_found(state) is not None
         if now != asked:
             asked = now
+            engine.wished = asked[1]
             if Path(__file__).exists() and Path(__file__).stat().st_mtime_ns != own:
                 say("the keeper's own code changed: leaving, for macOS to start the new one")
                 return

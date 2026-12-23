@@ -53,6 +53,7 @@ RATE = 16000
 ROOM = -66  # dB: the hiss of a quiet room, under everything but the silent microphone
 VOICE = -30  # dB: a voice at its usual distance
 MICROPHONE = "Exam Microphone"
+LIMIT = 30  # seconds one call outside this process may take
 BROWSERS = ("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 SPEAKERS = ("Daniel", "Samantha", "Karen", "Moira", "Rishi")
 INSTRUCTION = "You are Citadel, a voice assistant in a hearing test. Answer every sentence at once, in one short sentence of at most eight words."
@@ -155,7 +156,13 @@ def at(sound: np.ndarray, level: float) -> str:
 def spoken(folder: Path, text: str, speaker: str) -> np.ndarray:
     """The sentence in a macOS voice, cut to its first and last sound."""
     file = folder / "said.wav"
-    subprocess.run(["say", "-v", speaker, "-o", str(file), f"--data-format=LEI16@{RATE}", text], check=True)
+    for tries_left in (1, 0):  # `say` has written its file and then never exited
+        try:
+            subprocess.run(["say", "-v", speaker, "-o", str(file), f"--data-format=LEI16@{RATE}", text], check=True, timeout=LIMIT)
+            break
+        except subprocess.TimeoutExpired:
+            if not tries_left:
+                raise SystemExit(f"`say` did not end within {LIMIT} s, twice, for the sentence {text!r}") from None
     with wave.open(str(file)) as said:
         sound = np.frombuffer(said.readframes(said.getnframes()), "<i2") / 32768
     loud = np.flatnonzero(np.abs(sound) > 0.02 * np.abs(sound).max())
@@ -238,7 +245,7 @@ class Browser:
         """Another tab of the same browser."""
         made = Browser(self.folder, self.devtools)
         request = urllib.request.Request(f"http://127.0.0.1:{self.devtools}/json/new?about:blank", method="PUT")
-        await made._attach(json.load(await asyncio.to_thread(urllib.request.urlopen, request)))
+        await made._attach(json.load(await asyncio.to_thread(urllib.request.urlopen, request, timeout=LIMIT)))
         return made
 
     async def _attach(self, tab: dict) -> None:
@@ -253,14 +260,18 @@ class Browser:
 
     async def _tab(self) -> dict | None:
         with contextlib.suppress(OSError):
-            tabs = json.load(await asyncio.to_thread(urllib.request.urlopen, f"http://127.0.0.1:{self.devtools}/json"))
+            tabs = json.load(await asyncio.to_thread(urllib.request.urlopen, f"http://127.0.0.1:{self.devtools}/json", timeout=LIMIT))
             return next((tab for tab in tabs if tab["type"] == "page"), None)
 
     async def command(self, method: str, **params: object) -> dict:
         self.n += 1
-        await self.socket.send(json.dumps({"id": self.n, "method": method, "params": params}))
-        while (answer := json.loads(await self.socket.recv())).get("id") != self.n:
-            pass
+        try:
+            async with asyncio.timeout(LIMIT):  # over the whole wait: events keep arriving while an answer never does
+                await self.socket.send(json.dumps({"id": self.n, "method": method, "params": params}))
+                while (answer := json.loads(await self.socket.recv())).get("id") != self.n:
+                    pass
+        except TimeoutError:
+            raise RuntimeError(f"{method}: no answer within {LIMIT} s: {str(params)[:200]}") from None
         if "error" in answer:
             raise RuntimeError(f"{method}: {answer['error']}")
         return answer["result"]
@@ -294,7 +305,7 @@ class Exam:
 
     async def _serving(self) -> bool:
         with contextlib.suppress(OSError):
-            return (await asyncio.to_thread(urllib.request.urlopen, f"http://127.0.0.1:{self.port}/")).status == 200
+            return (await asyncio.to_thread(urllib.request.urlopen, f"http://127.0.0.1:{self.port}/", timeout=LIMIT)).status == 200
         return False
 
     def engine_stop(self) -> None:
@@ -504,7 +515,7 @@ class Exam:
         finally:
             for one in load:
                 one.kill()
-                one.wait()
+                one.wait(LIMIT)
 
     async def silence(self) -> None:
         """a sentence after seven minutes without one, in which nothing was wrong"""
