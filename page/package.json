@@ -8,8 +8,9 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@fontsource-variable/geist": "^5.3.1",
-    "@fontsource-variable/geist-mono": "^5.3.1",
+    "@fontsource/michroma": "^5.3.1",
+    "@fontsource/saira-condensed": "^5.3.1",
+    "@fontsource/saira-semi-condensed": "^5.3.1",
     "@pipecat-ai/client-js": "1.20.0",
     "@pipecat-ai/small-webrtc-transport": "1.12.1",
     "three": "0.188.0"

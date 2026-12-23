@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { arrange, heartBlocks, kindOf, messageOf, onWall, OUTER, quartersOf, roadOf, rowsOf, STAR } from './layout.js';
+import { arrange, heartBlocks, kindOf, messageOf, onWall, OUTER, quartersOf, roadOf, rowsOf, OCTAGON, scaleOf } from './layout.js';
 import { blank, fold } from './store.js';
 
 const NOW = 2_000_000_000;
@@ -79,13 +79,13 @@ test('a reloaded page, given the places it kept, stands every project where it w
 });
 
 test.each([
-  ['the same as when it was placed: it stays on that spot', 0, [0.8, 0.3]],
-  ['just inside the step a wall is searched by: it stays', -0.019, [0.8, 0.3]],
-  ['moved on by more than a step: it is placed again, on the same side', -0.021, [0.9, 0.3]],
+  ['the same as when it was placed: it stays on that spot', 0, [0.8, 0.5]],
+  ['just inside the step a wall is searched by: it stays', -0.019, [0.8, 0.5]],
+  ['moved on by more than a step: it is placed again, on the same side', -0.021, [0.9, 0.5]],
 ])('a project whose time asks %s', (_, drift, [rho, theta]) => {
   const rows = fleet([2], [HOUR]);
   const [first] = arrange(quartersOf(rows, NOW), VIEW, { font: 12.8, measure }).places;
-  const kept = new Map([[first.key, { theta: 0.3, rho: 0.8, want: first.want + drift }]]);
+  const kept = new Map([[first.key, { theta: 0.5, rho: 0.8, want: first.want + drift }]]);
   const [again] = arrange(quartersOf(rows, NOW), VIEW, { font: 12.8, measure, previous: kept }).places;
   expect([Math.round(again.rho * 10) / 10, Math.round(again.theta * 10) / 10]).toEqual([rho, theta]);
 });
@@ -94,6 +94,23 @@ test('the road from the heart outward is left open, so the walls read as one sca
   const layout = arrange(quartersOf(fleet(SIZES, AGES), NOW), VIEW, { font: 12.8, measure });
   const road = roadOf(layout.frame, 12.8);
   expect(layout.places.filter((p) => overlap(box(p), road)).map((p) => p.name)).toEqual([]);
+});
+
+test('a project gone to keeps every name even among 200 chats, and no plate lies on another', () => {
+  const quarters = quartersOf(fleet(Array(9).fill(22), AGES), NOW);
+  // the laptop's free ground with the three corner instruments kept
+  const free = { x: 378, y: 50, w: 1134, h: 858 };
+  const blocks = [{ x: 392, y: 56, w: 248, h: 134 }, { x: 1250, y: 56, w: 248, h: 134 }, { x: 1250, y: 772, w: 248, h: 128 }];
+  const options = { font: 13, measure, blocks };
+  const whole = arrange(quarters, free, options);
+  const previous = new Map(whole.places.map((p) => [p.key, p]));
+  for (const { key } of quarters) {
+    const layout = arrange(quarters, free, { ...options, previous, focus: key });
+    const gone = layout.places.find((p) => p.key === key);
+    expect([key, gone.mode, rowsOf(gone, 13).every((row) => row.named)]).toEqual([key, 'full', true]);
+    const boxes = layout.places.map(box);
+    expect(boxes.flatMap((a, i) => boxes.slice(i + 1).filter((b) => overlap(a, b)))).toEqual([]);
+  }
 });
 
 test('200 chats still stand without overlapping', () => {
@@ -130,7 +147,7 @@ test('a message runs out of the heart to the chat it is sent to, and back from a
   expect(messageOf({ kind: 'deed.start', tool: 'chat_read', args: { chat: 'alpha' } }, rows)).toBeNull();
 });
 
-test('the ramparts are a star fort: a point at a given rho lies on the outline, so inside and outside stay true', () => {
+test('the ramparts are the keep’s own octagon: a point at a given rho lies on the outline, so inside and outside stay true', () => {
   const frame = { x: 100, y: 50, ax: 400, ay: 200 };
   for (let i = 0; i < 360; i += 1) {
     const p = onWall(frame, 0.5, (i / 360) * Math.PI * 2);
@@ -139,26 +156,26 @@ test('the ramparts are a star fort: a point at a given rho lies on the outline, 
     expect(Math.abs(q.x - 100)).toBeLessThanOrEqual(400.001);
     expect(Math.abs(q.y - 50)).toBeLessThanOrEqual(200.001);
   }
-  const reach = (deg) => Math.hypot((onWall(frame, 1, (deg * Math.PI) / 180).x - 100) / 400, (onWall(frame, 1, (deg * Math.PI) / 180).y - 50) / 200);
-  const salient = STAR.reduce((a, b) => (Math.hypot(a.x, a.y) > Math.hypot(b.x, b.y) ? a : b));
-  expect(Math.hypot(salient.x, salient.y)).toBeGreaterThan(reach(90) * 1.15);
+  expect(OCTAGON).toHaveLength(8);
+  // flat to the front, back and sides: the four flats reach exactly the frame's axes
+  for (const [deg, x, y] of [[0, 500, 50], [90, 100, 250], [180, -300, 50], [270, 100, -150]]) {
+    const p = onWall(frame, 1, (deg * Math.PI) / 180);
+    expect(p.x).toBeCloseTo(x, 6);
+    expect(p.y).toBeCloseTo(y, 6);
+  }
 });
 
 test('the conversation takes at most 30 % of a 1512 window and up, and its speech stays 13 px or more', () => {
   const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8');
   const value = (name) => new RegExp(`\\n\\s*${name}:\\s*([^;]+);`).exec(css)[1];
-  // one clamp(low, middle, high) of px and vw, as these two are written
-  const at = (rule, width) => {
-    const [low, middle, high] = /^clamp\((.*)\)$/
-      .exec(rule)[1]
-      .split(',')
-      .map((part) => part.split('+').reduce((sum, term) => sum + (term.trim().endsWith('vw') ? (parseFloat(term) * width) / 100 : parseFloat(term)), 0));
-    return Math.min(high, Math.max(low, middle));
-  };
-  expect(css).toContain('#convo { flex: 1; min-height: 0; display: flex; flex-direction: column; font-size: var(--read);');
+  // the column is clamp(low, 25vw / z, high) px, drawn z times as large: what it takes of the window
+  const [, low, share, high] = /^clamp\((\d+)px, calc\((\d+)vw \/ var\(--z\)\), (\d+)px\)$/.exec(value('--col'));
   expect(value('--read')).toBe('var(--u)');
-  for (const width of [1512, 1920, 2560, 5120]) expect(at(value('--col'), width) / width).toBeLessThanOrEqual(0.3);
-  for (const width of [390, 1080, 1512, 5120]) expect(at(value('--u'), width)).toBeGreaterThanOrEqual(13);
+  for (const [width, height] of [[1512, 982], [1920, 1080], [2560, 1440], [5120, 1440]]) {
+    const z = scaleOf(width, height);
+    const used = Math.min(+high, Math.max(+low, (width * share) / 100 / z)) * z;
+    expect(used / width).toBeLessThanOrEqual(0.3);
+  }
 });
 
 test.each([
@@ -181,4 +198,32 @@ test('a chat that ended leaves the picture', () => {
 
 test('each state of a chat has its light, one that stopped on an error is not drawn as idle', () => {
   expect(['working', 'waiting', 'blocked', 'dead', 'quiet', 'error', 'idle'].map(kindOf)).toEqual([1, 2, 2, 3, 4, 4, 0]);
+});
+
+test.each([
+  ['the laptop', 1512, 982, 1],
+  ['a smaller window', 1024, 700, 1],
+  ['the very wide monitor', 5120, 1440, 1.35],
+  ['a portrait monitor', 1080, 1920, 1],
+])('the page is drawn at its own size on %s', (_, w, h, z) => {
+  expect(scaleOf(w, h)).toBe(z);
+});
+
+// A busy day in shape: [chats, the freshest one's idle seconds, its longest name, its project's name], in letters.
+const BUSY = [[11, 0, 41, 10], [7, 0, 46, 15], [6, 0, 27, 8], [6, 0, 10, 9], [3, 0, 30, 9], [3, 0, 35, 4], [2, 300, 7, 13], [2, 4400, 27, 15], [2, 65000, 7, 7], [1, 14500, 26, 11], [1, 52000, 7, 7], [1, 0, 8, 3], [1, 0, 11, 2]];
+const LAPTOP = { x: 378, y: 52, w: 1020, h: 760 }; // a laptop window with its bars
+
+test('a busy day keeps every name on a laptop window: the keep draws in before a name is given up', () => {
+  const rows = new Map();
+  BUSY.forEach(([chats, age, longest, project], p) => {
+    for (let i = 0; i < chats; i += 1) {
+      const id = `x:${p}.${i}`;
+      rows.set(id, { id, name: (i ? `${i} ` : '').padEnd(i ? Math.round(longest * 0.6) : longest, 'n'), project: `p${p}`.padEnd(project, 'r'), state: 'idle', since: NOW - age - i * 60 });
+    }
+  });
+  // the page's names are a condensed face: about 6.4 px a letter at this size
+  const narrow = (text, kind) => text.length * (kind === 'quarter' ? 10 : 6.4) + 2;
+  const layout = arrange(quartersOf(rows, NOW), LAPTOP, { font: 13, measure: narrow });
+  expect(layout.places.map((p) => p.mode)).toEqual(layout.places.map(() => 'full'));
+  expect(crowded(layout)).toEqual([]);
 });

@@ -1,6 +1,6 @@
 // Where everything stands, in screen pixels: the pure half of the view, tested without a browser.
 //
-// The heart is the middle. Around it run star-shaped ramparts, each a time: the outermost is the longest-idle chat
+// The keep is the middle. Around it run octagonal ramparts, the keep's own shape, each a time: the outermost is the longest-idle chat
 // of the fleet, whatever that is. A project is one slab, standing as far out as its freshest chat's last activity;
 // its chats are the lines of type on it, a light at the start of each. Nothing overlaps.
 
@@ -8,6 +8,9 @@ export const kindOf = (state) =>
   state === 'working' ? 1 : state === 'waiting' || state === 'blocked' ? 2 : state === 'quiet' || state === 'error' ? 4 : ['dead', 'lost', 'killed', 'exited', 'stopped', 'ended'].includes(state) ? 3 : 0;
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+/** How much larger than on his laptop the page is drawn: the very wide monitor is read from further off. */
+export const scaleOf = (w, h) => clamp(Math.min(w / 1512, h / 982), 1, 1.35);
 
 /** Seconds since this chat last did anything; a working chat is doing it now. */
 export const idleFor = (row, now) => (row.state === 'working' ? 0 : row.since == null ? Infinity : Math.max(0, now - row.since)); // Infinity: nobody knows since when
@@ -63,41 +66,27 @@ export function timeScale(max) {
   return (age) => clamp(Math.log1p(Math.max(0, age) / tau) / whole, 0, 1);
 }
 
-// ---- the ramparts' shape: a star fort, eight angular bastions on a wide rounded plan --------------------
+// ---- the ramparts' shape: the keep's own octagon, flat to the front, drawn out to the screen ------------------
 
 export const OUTER = 1.04; // the outermost rampart's rho
-const WIDEST = 2.7; // the fort's width to height, at most
+const WIDEST = 2.7; // the rampart's width to height, at most
 const NOW_AT = 0.34;
 const LONGEST_AT = 0.9;
-export const SALIENTS = Array.from({ length: 8 }, (_, i) => 22.5 + i * 45); // screen degrees; 90 is the front, a curtain
 
-/**
- * The plan's corners at rho 1, in the order of their angles, reaching exactly 1 on both axes: eight equal bastions,
- * each two long faces to one point, joined by straight curtains, mirrored on both axes.
- */
-export const STAR = (() => {
-  const points = SALIENTS.flatMap((s) =>
-    [[-13, 0.89], [0, 1.1], [13, 0.89]].map(([d, r]) => {
-      const a = ((s + d) * Math.PI) / 180;
-      return { x: Math.cos(a) * r, y: Math.sin(a) * r };
-    }),
-  );
-  const mx = Math.max(...points.map((p) => Math.abs(p.x)));
-  const my = Math.max(...points.map((p) => Math.abs(p.y)));
-  return points
-    .map((p) => ({ x: p.x / mx, y: p.y / my }))
-    .map((p) => ({ ...p, a: (Math.atan2(p.y, p.x) + Math.PI * 2) % (Math.PI * 2) }))
-    .sort((p, q) => p.a - q.a);
-})();
+/** The octagon's corners at rho 1, in the order of their angles, reaching exactly 1 on both axes. */
+export const OCTAGON = Array.from({ length: 8 }, (_, i) => {
+  const a = ((22.5 + i * 45) * Math.PI) / 180;
+  return { x: Math.cos(a) / Math.cos(Math.PI / 8), y: Math.sin(a) / Math.cos(Math.PI / 8), a };
+});
 
 /** Where the ray at `theta` crosses the rampart of `rho`. */
 export function onWall(frame, rho, theta) {
   const a = ((theta % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
-  let i = STAR.length - 1;
-  while (i > 0 && STAR[i].a > a) i -= 1;
-  if (a < STAR[0].a) i = STAR.length - 1;
-  const p = STAR[i];
-  const q = STAR[(i + 1) % STAR.length];
+  let i = OCTAGON.length - 1;
+  while (i > 0 && OCTAGON[i].a > a) i -= 1;
+  if (a < OCTAGON[0].a) i = OCTAGON.length - 1;
+  const p = OCTAGON[i];
+  const q = OCTAGON[(i + 1) % OCTAGON.length];
   const c = Math.cos(a);
   const s = Math.sin(a);
   const t = (p.x * (q.y - p.y) - p.y * (q.x - p.x)) / (c * (q.y - p.y) - s * (q.x - p.x));
@@ -105,11 +94,11 @@ export function onWall(frame, rho, theta) {
 }
 
 /** The rampart of `rho` as its own corners. */
-export const starOf = (frame, rho) => STAR.map((p) => ({ x: frame.x + frame.ax * rho * p.x, y: frame.y + frame.ay * rho * p.y }));
+export const ringOf = (frame, rho) => OCTAGON.map((p) => ({ x: frame.x + frame.ax * rho * p.x, y: frame.y + frame.ay * rho * p.y }));
 
 // ---- sizes ------------------------------------------------------------------------------------
 
-export const metrics = (font) => ({ font, row: Math.round(font * 1.5), head: Math.round(font * 2.05), icon: Math.round(font * 0.8), pad: Math.round(font * 0.9), cell: Math.round(font * 1.45) });
+export const metrics = (font) => ({ font, row: Math.round(font * 1.55), head: Math.round(font * 2.15), icon: Math.round(font * 1.0), pad: Math.round(font * 0.85), cell: Math.round(font * 1.45), age: Math.round(font * 2.9), count: Math.round(font * 2.2) });
 
 /**
  * A project's slab: `full` names every chat on its own row; `compact` stands them as a field of lights and
@@ -117,10 +106,10 @@ export const metrics = (font) => ({ font, row: Math.round(font * 1.5), head: Mat
  */
 export function sizeOf(q, mode, font, measure) {
   const m = metrics(font);
-  const head = measure(q.name, 'quarter') + m.pad;
+  const head = measure(q.name, 'quarter') + m.count;
   if (mode === 'full') {
     const names = Math.max(0, ...q.chats.map((c) => measure(c.name, 'chat')));
-    return { w: Math.ceil(Math.max(head, names + m.icon) + m.pad * 2), h: m.head + q.chats.length * m.row + m.pad };
+    return { w: Math.ceil(Math.max(head, names + m.icon + m.age) + m.pad * 2), h: m.head + q.chats.length * m.row + Math.round(m.pad * 0.6) };
   }
   const cell = mode === 'compact' ? m.cell : Math.max(6, Math.round(m.cell * 0.55));
   const cols = Math.max(1, Math.ceil(Math.sqrt(q.chats.length * 2.4)));
@@ -148,20 +137,21 @@ export function rowsOf(place, font) {
 
 // ---- the frame: the middle, the ramparts' axes and the heart ----------------------------------------
 
-export function frameOf(view) {
+export function frameOf(view, shrink = 1) {
   const ay = (view.h / 2 - 16) / OUTER;
   // on a very wide screen it stays a fort rather than stretching into a band
   const ax = Math.min((view.w / 2 - 6) / OUTER, ay * WIDEST);
   const frame = { x: view.x + view.w / 2, y: view.y + view.h / 2 - 2, ax, ay };
-  return { ...frame, heart: { x: frame.x, y: frame.y, r: clamp(Math.min(view.h * 0.132, view.w * 0.108), 56, 250) } };
+  const wide = view.w / view.h > 2;
+  return { ...frame, heart: { x: frame.x, y: frame.y, r: clamp(Math.min(view.h * (wide ? 0.27 : 0.19), view.w * (view.h > view.w ? 0.17 : 0.135)) * shrink, 58, 400) } };
 }
 
 /** What the heart covers on screen. */
-export const heartBlocks = ({ heart: c }) => [{ x: c.x - c.r * 1.16, y: c.y - c.r * 1.12, w: c.r * 2.32, h: c.r * 2.02 }];
+export const heartBlocks = ({ heart: c }) => [{ x: c.x - c.r * 1.3, y: c.y - c.r * 0.86, w: c.r * 2.6, h: c.r * 2.34 }];
 
 /** The road from the heart outward: the ramparts' times are read along it, so it is kept open. */
 export const roadOf = ({ x, y, ay, heart: c }, font) => {
-  const top = c.y + c.r * 0.9;
+  const top = c.y + c.r * 1.5;
   return { x: x - font * 3.6, y: top, w: font * 7.2, h: Math.max(0, y + ay * OUTER - top) };
 };
 
@@ -172,8 +162,8 @@ const GOLDEN = Math.PI * (3 - Math.sqrt(5));
 const STEP = 0.02; // how far apart the walls are searched
 
 // One pass: every quarter as far out as its time asks, or the nearest free ground to it; fresher never outside staler.
-function place(quarters, sizes, view, frame, scale, previous, gap, road) {
-  const taken = road ? [...heartBlocks(frame), road] : heartBlocks(frame);
+function place(quarters, sizes, view, frame, scale, previous, gap, road, blocks) {
+  const taken = [...heartBlocks(frame), ...blocks, ...(road ? [road] : [])];
   const out = [];
   const names = quarters.map((q) => q.key).sort(); // a project's side of the heart goes by its name, so it is found where it was
   for (const q of quarters) {
@@ -214,32 +204,55 @@ function place(quarters, sizes, view, frame, scale, previous, gap, road) {
 }
 
 /**
- * The whole fort for this view. Names are given up only when they cannot all stand: the largest projects turn
- * to fields of lights first. `focus` is the project he went to, which keeps its names.
+ * The whole fort for this view. Names are given up only when they cannot all stand: the keep draws in first,
+ * and only then do the largest projects turn to fields of lights. `focus` is the project he went to, which keeps its names.
  */
-export function arrange(quarters, view, { previous = null, focus = null, font = 12.5, measure }) {
+export function arrange(quarters, view, { previous = null, focus = null, font = 12.5, measure, blocks = [] }) {
   const frame = frameOf(view);
   const longest = longestIdle(quarters);
   const scale = timeScale(longest);
   const modes = new Map(quarters.map((q) => [q.key, 'full']));
   const shrink = [...quarters].filter((q) => q.key !== focus).sort((a, b) => b.chats.length - a.chats.length);
   const total = quarters.reduce((n, q) => n + q.chats.length, 0);
-  // past what could ever fit by name, do not search for it
-  if (total > 60) for (const q of shrink) modes.set(q.key, 'compact');
+  // past what could ever fit by name, do not search for it: a wide wall of a screen holds far more names than a laptop
+  if (total > Math.max(60, Math.round((view.w * view.h) / 14000))) for (const q of shrink) modes.set(q.key, 'compact');
   if (total > 420) for (const q of shrink) modes.set(q.key, 'tiny');
   let steps = 0;
+  // A name is worth more than the road and than the keep's full size: each is given up, in that order, before any
+  // name is.
+  const fits = [
+    { keep: 1, passes: [[14, true], [6, true], [6, false]] },
+    { keep: 0.84, passes: [[6, false]] },
+    { keep: 0.7, passes: [[5, false]] },
+  ];
   for (;;) {
     const sizes = new Map(quarters.map((q) => [q.key, { ...sizeOf(q, modes.get(q.key), font, measure), mode: modes.get(q.key) }]));
-    // a name is worth more than the road: it is given up before any name is
-    for (const [gap, road] of [[14, roadOf(frame, font)], [6, roadOf(frame, font)], [6, null]]) {
-      const places = place(quarters, sizes, view, frame, scale, previous, gap, road);
-      if (places) return { frame, places, longest, walls: wallsOf(places, frame, longest, scale) };
+    for (const fit of steps === 0 ? fits : fits.slice(0, 1)) {
+      const inner = fit.keep === 1 ? frame : frameOf(view, fit.keep);
+      for (const [gap, road] of fit.passes) {
+        const places = place(quarters, sizes, view, inner, scale, previous, gap, road ? roadOf(inner, font) : null, blocks);
+        if (places) return { frame: inner, places, longest, walls: wallsOf(places, inner, longest, scale) };
+      }
     }
     const next = shrink.find((q) => modes.get(q.key) === 'full' && q.chats.length > 1) ?? shrink.find((q) => modes.get(q.key) === 'compact');
     if (!next || (steps += 1) > quarters.length * 2 + 4) break;
     modes.set(next.key, modes.get(next.key) === 'full' ? 'compact' : 'tiny');
   }
-  // no ground at all (a sliver of a window): the quarters stand where they must, over each other
+  // No ground for every project and also the names of the one he went to: it takes the middle, over the keep,
+  // and the others stand round it as lights.
+  const wanted = quarters.find((q) => q.key === focus);
+  if (wanted) {
+    const size = sizeOf(wanted, 'full', font, measure);
+    const box = { x: frame.x - size.w / 2, y: Math.max(view.y + 6, Math.min(frame.y - size.h / 2, view.y + view.h - size.h - 6)), ...size };
+    const others = quarters.filter((q) => q !== wanted);
+    const sizes = new Map(others.map((q) => [q.key, { ...sizeOf(q, 'tiny', font, measure), mode: 'tiny' }]));
+    const places = place(others, sizes, view, frame, scale, previous, 6, null, [...blocks, box]);
+    if (places) {
+      const rho = NOW_AT + (LONGEST_AT - NOW_AT) * scale(wanted.age);
+      places.push({ key: wanted.key, name: wanted.name, chats: wanted.chats, age: wanted.age, rho, theta: Math.PI / 2, ...size, mode: 'full', x: frame.x, y: box.y + size.h / 2 });
+      return { frame, places, longest, walls: wallsOf(places, frame, longest, scale) };
+    }
+  }
   const places = quarters.map((q, i) => {
     const size = sizeOf(q, 'tiny', font, measure);
     const rho = NOW_AT + (LONGEST_AT - NOW_AT) * scale(q.age);

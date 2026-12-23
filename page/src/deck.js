@@ -264,7 +264,8 @@ export class Deck {
     fill(s.spine, lane.waiting ? h('em', {}, String(lane.waiting)) : null, h('span', {}, lane.name));
     s.spine.title = said ? `${lane.name} · ${said.who === 'user' ? 'You said' : 'Citadel said'}: ${said.text}` : lane.name;
 
-    const name = h('h2', { title: this.live ? 'Double-click to rename' : lane.name, ondblclick: (ev) => this.live && (ev.stopPropagation(), this.rename(s, name, lane)) }, lane.name);
+    const shown = lanes.length === 1 && lane.name === 'Citadel' ? 'Conversation' : lane.name; // the brand above says Citadel
+    const name = h('h2', { title: this.live ? 'Double-click to rename' : shown, ondblclick: (ev) => this.live && (ev.stopPropagation(), this.rename(s, name, lane)) }, shown);
     fill(s.title,
       name,
       lane.waiting ? h('em', { title: `${lane.waiting} waiting for this conversation` }, String(lane.waiting)) : null,

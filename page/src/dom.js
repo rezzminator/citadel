@@ -34,6 +34,13 @@ export function day(t) {
 }
 
 // 0.7 s · 1 m 35 s · 2 h 5 m
+// The time between two marks on a clock axis `width` px wide: the smallest round step that leaves 96 px for a label,
+// whole days past the last of them, so a long record never draws a solid band of marks.
+export function tickEvery(seconds, width) {
+  const least = (96 / Math.max(1, width)) * seconds;
+  return [10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 43200, 86400].find((step) => step >= least) ?? Math.ceil(least / 86400) * 86400;
+}
+
 export function span(seconds) {
   if (seconds == null) return '';
   if (seconds < 10) return `${seconds.toFixed(1)} s`;

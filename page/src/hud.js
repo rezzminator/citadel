@@ -1,7 +1,7 @@
 // Everything around the view that is not the chronicle: the top bar, the panels it opens
 // (voices, past calls, memory, the key to the picture), one chat's readout, and the timeline.
 
-import { h, clock, day, span, timer, count, parts, called, fill } from './dom.js';
+import { h, clock, day, span, tickEvery, timer, count, parts, called, fill } from './dom.js';
 import { context, meter, tightest, gone, frontierOf, SECTIONS, byLane } from './store.js';
 import { mutedWords } from './deck.js';
 import { kindOf } from './layout.js';
@@ -11,19 +11,21 @@ const ROWS = [4, 18, 32]; // the timeline's rows (you, citadel, deeds), px from 
 const VOICE_QUIET_MS = 600; // a voice pick waits this long for the next click before the engine is asked
 
 const KEY = [
-  ['heart', 'the heart: Citadel’s voice. Its cut opens and lights with the live sound, teal the voice, amber you; muted, it is closed and dark'],
-  ['gauge', 'the light in the cut, up its face and back over its top: how much of the voice’s memory is in use'],
-  ['channel', 'the channels in the floor: the voice’s sound runs out along them, yours runs in'],
-  ['slab', 'a slab with a name: a project. It stands by its freshest chat’s last activity, the freshest nearest the heart'],
-  ['ring', 'a rampart: a round time. Everything inside it was active more recently than that'],
-  ['ring outer', 'the outermost rampart: the longest any chat has been idle'],
-  ['lamp k1', 'a name on a slab is a chat. A teal light, breathing: working'],
+  ['heart', 'the keep in the middle: Citadel. Its core burns teal while the voice speaks and amber while you do; muted, it rests warm and closed'],
+  ['gauge', 'the lit segments on its crown: how much of the voice’s memory is in use'],
+  ['channel', 'the light standing round its foot: the sound of whoever is speaking'],
+  ['slab', 'a panel with a name: a project. It stands by its freshest chat’s last activity, the freshest nearest the keep'],
+  ['ring', 'an eight-sided line: a round time. Everything inside it was active more recently than that'],
+  ['ring outer', 'the outermost line: the longest any chat has been idle'],
+  ['lamp k1', 'a name on a panel is a chat. A teal light: working'],
   ['lamp k2', 'gold: waits on you'],
+  ['lamp failed', 'red: stopped on an error'],
   ['lamp k4', 'slate: at work, without a word for a while'],
   ['lamp k0', 'unlit: idle'],
-  ['lamp k3', 'dimmed: dead, lost or killed'],
-  ['line teal', 'a line of light from the heart: a message to that chat'],
-  ['line ivory', 'a line toward the heart: the chat speaking back'],
+  ['lamp k3', 'a small square: dead, lost or killed'],
+  ['line teal', 'a beam from the keep: a message to that chat'],
+  ['line ivory', 'a beam toward the keep: the chat speaking back'],
+  ['slab', 'the panels at the edges: the fleet by state, who needs you, how long chats have been idle, and the voice’s rate limit'],
 ];
 
 export class Hud {
@@ -212,7 +214,7 @@ export class Hud {
 
   timeline(state, now, player) {
     const cv = this.el.time;
-    const ratio = window.devicePixelRatio || 1;
+    const ratio = (window.devicePixelRatio || 1) * (Number(document.documentElement.style.getPropertyValue('--z')) || 1);
     const w = cv.clientWidth;
     const hgt = cv.clientHeight;
     if (cv.width !== Math.round(w * ratio)) {
@@ -256,6 +258,26 @@ export class Hud {
         g.fillStyle = ev.kind === 'error' ? '#ff6a5e' : ev.kind === 'chat.answered' ? '#ffd386' : '#6e87a6';
         g.fillRect(x(ev.t) - 0.75, 2, 1.5, hgt - 4);
       }
+    }
+    // the clock under the rows: a mark at every round moment, far enough apart to read
+    const every = tickEvery(this.t1 - this.t0, w);
+    const offset = new Date(this.t0 * 1000).getTimezoneOffset() * 60;
+    g.font = "600 13px 'Saira Condensed', 'Saira Semi Condensed', sans-serif";
+    g.textBaseline = 'alphabetic';
+    for (let t = Math.ceil((this.t0 - offset) / every) * every + offset; t <= this.t1; t += every) {
+      const px = Math.round(x(t)) + 0.5;
+      g.fillStyle = 'rgba(132, 214, 236, 0.14)';
+      g.fillRect(px - 0.5, 0, 1, hgt - 15);
+      g.fillStyle = 'rgba(132, 214, 236, 0.6)';
+      g.fillRect(px - 0.5, hgt - 15, 1, 4);
+      const said = every >= 86400 ? day(t).slice(0, -6) : every < 60 ? clock(t) : clock(t).slice(0, 5);
+      const width = g.measureText(said).width;
+      g.fillStyle = '#8fb8c4';
+      if (px + 4 + width <= w) g.fillText(said, px + 4, hgt - 3); // a time that would not fit is left out, never shoved
+    }
+    for (let px = 0; px < w; px += 8) {
+      g.fillStyle = 'rgba(132, 214, 236, 0.22)';
+      g.fillRect(px, hgt - 15, 1, 2);
     }
     const head = player ? player.now : this.store.at !== null ? state.t : end ? end.t : now;
     g.fillStyle = '#ffffff';

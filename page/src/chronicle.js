@@ -209,7 +209,7 @@ export class Chronicle {
     switch (it.kind) {
       case 'user':
       case 'voice': {
-        const el = h('div', { class: `line said ${it.kind}`, title: clock(it.t) }, h('header', {}, h('i', {}, it.kind === 'user' ? (it.typed ? 'You, typed' : 'You') : 'Citadel'), at, h('span', { class: 'lag' })), h('p', {}));
+        const el = h('div', { class: `line said ${it.kind}`, title: clock(it.t) }, h('header', {}, it.kind === 'user' ? h('i', {}, it.typed ? 'You, typed' : 'You') : h('i', { class: 'mark', role: 'img', 'aria-label': 'Citadel', title: 'Citadel' }), at, h('span', { class: 'lag' })), h('p', {}));
         el.text = '';
         this.words(el, it, false);
         return el;

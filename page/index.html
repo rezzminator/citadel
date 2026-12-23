@@ -8,11 +8,14 @@
 <link rel="stylesheet" href="./src/style.css">
 </head>
 <body>
-<canvas id="stage" aria-label="The citadel: a star fort, the voice’s heart in the middle, a slab per project, a line per chat"></canvas>
+<canvas id="stage" aria-label="The citadel: the voice’s keep in the middle, a plate per project, a line per chat"></canvas>
+<div id="keepbox" aria-hidden="true"><canvas id="keep"></canvas></div>
+<canvas id="links" aria-hidden="true"></canvas>
 <div id="tags"></div>
 <header id="top">
   <div class="brand"><h1>Citadel</h1><span id="engine"></span></div>
   <button id="pill" class="idle"></button>
+  <div id="banner" hidden></div>
   <nav>
     <button id="b-mute" title="Mute: the call sleeps and nothing goes to Google; this Mac listens for the wake word alone. M">Mute</button>
     <button id="b-limit" hidden>Limit</button>
@@ -28,7 +31,6 @@
     </div>
   </nav>
 </header>
-<div id="banner" hidden></div>
 <section id="deck" aria-roledescription="carousel" aria-label="Conversations">
   <div class="ring"></div>
   <div class="steer">

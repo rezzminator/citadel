@@ -4,6 +4,7 @@
 //   /?replay={call}#k=…    a recorded call, played back
 //   /?fixture=1            the invented call shipped with the page; needs no engine
 
+import { scaleOf } from './layout.js';
 import './style.css';
 import { Store, seed } from './store.js';
 import { Api, live, leftOver, lineHeard, Outage, Player, lines } from './feed.js';
@@ -237,6 +238,7 @@ function layout() {
   const w = innerWidth;
   const h = innerHeight;
   const tall = w / h < 0.8;
+  document.documentElement.style.setProperty('--z', String(scaleOf(w, h)));
   document.body.classList.toggle('tall', tall);
   const top = $('top').getBoundingClientRect().bottom;
   const chron = $('deck').getBoundingClientRect();
