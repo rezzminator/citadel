@@ -9,6 +9,8 @@
 - work: the transcript size of a chat on this machine, of its newest copy.
 - turn_started: pfm's `turn_started_at` as epoch seconds. unnamed: whether an id is of a chat pfm lists without a name.
 - watching: pfm's watcher over every chat of this machine, line by line; parse_watch reads a line.
+- herd: Herdr's readings of a machine's agents (herdr.py).
+- command, command_there, tethered: a program run to its end, here or on another machine; one that lives until its reader ends.
 - asks: whether a chat at rest finished, waits on him, or was stopped, from its status.
 - dialog: the question on a chat's screen, which its transcript holds only once it is answered.
 
@@ -26,17 +28,18 @@ import json
 import os
 import re
 import signal
-from collections.abc import AsyncIterator
 import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime
 from typing import Any
 
 from loguru import logger
 
-from citadel import signature
+from citadel import herdr, signature
 
 _list = list  # `list` below is the door's own function
-LIST_TIMEOUT = 25
+LIST_TIMEOUT = 45  # pfm gives each linked machine 15 s, then says which one failed: a shorter wait here loses them all
 TIMEOUT = 30
 NEW_TIMEOUT = 120  # pfm chat new waits up to 30 s for the TUI to draw, then a step per rename and prompt
 ROW_PROMPT = 200
@@ -45,6 +48,9 @@ _ERROR_KEYS = ("error", "reason", "message", "why", "detail", "text")
 _here: dict[str, str] = {}  # pfm binary -> this machine's name
 WAY_SECONDS = 600  # how long a way back found, or found missing, is trusted
 _ways: dict[tuple[str, str], tuple[float, signature.WayBack]] = {}  # (pfm binary, machine) -> (when, the way)
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+# A connection of its own, not one shared with his other ssh calls; a line gone silent ends it within a minute.
+SSH_ALONE = ["ssh", "-S", "none", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "BatchMode=yes"]
 SENDER = "Citadel"  # the sender's session Citadel states on every call, as pfm's ledger keeps it
 REPLY = "citadel tell"  # pfm ends a message with `to reply: call "{this}" <message>`: the command that reaches him
 # pfm's words for a prompt typed or handed over with its submission unknown (its typed_unconfirmed results),
@@ -195,11 +201,13 @@ def _pfm() -> str:
     return os.environ.get("CITADEL_PFM", "pfm")
 
 
-async def _run(*args: str, timeout: float = TIMEOUT, group: str = "chat", env: dict[str, str] | None = None) -> str:
-    return await _command([_pfm(), group, *args], f"pfm {group} {args[0]}", timeout, env)
+async def _run(*args: str, timeout: float = TIMEOUT, group: str = "chat", env: dict[str, str] | None = None, answers: Callable[[str], bool] | None = None) -> str:
+    return await command([_pfm(), group, *args], f"pfm {group} {args[0]}", timeout, env, answers)
 
 
-async def _command(command: _list[str], said: str, timeout: float, env: dict[str, str] | None = None) -> str:
+async def command(command: _list[str], said: str, timeout: float, env: dict[str, str] | None = None, answers: Callable[[str], bool] | None = None, reads: bool = False) -> str:
+    """What it printed; ChatError when it fails, unless `answers` finds its answer in what it printed. One that only
+    `reads` is ended with its caller; any other is left to finish what it does."""
     try:
         proc = await asyncio.create_subprocess_exec(
             *command,
@@ -216,14 +224,30 @@ async def _command(command: _list[str], said: str, timeout: float, env: dict[str
         proc.kill()
         await proc.wait()
         raise ChatError(f"{said} timed out after {timeout:g} s") from None
+    except asyncio.CancelledError:
+        if reads and proc.returncode is None:
+            proc.kill()  # not waited for: what it started may hold its pipes
+        raise
     text, errors = out.decode(errors="replace"), err.decode(errors="replace")
-    if proc.returncode:
+    if proc.returncode and not (answers and answers(text)):
         raise ChatError(_reworded((errors or text).strip()) or f"{said} failed with exit {proc.returncode}")
     return text
 
 
-async def _json(*args: str, timeout: float = TIMEOUT) -> Any:
-    out = await _run(*args, timeout=timeout)
+def _answers(shape: Callable[[Any], bool]) -> Callable[[str], bool]:
+    """Whether a command that exited non-zero printed its answer all the same, as pfm does for a machine that failed or a dead chat."""
+
+    def answers(printed: str) -> bool:
+        try:
+            return shape(json.loads(printed))
+        except ValueError:
+            return False
+
+    return answers
+
+
+async def _json(*args: str, timeout: float = TIMEOUT, shape: Callable[[Any], bool] = lambda _: False) -> Any:
+    out = await _run(*args, timeout=timeout, answers=_answers(shape))
     try:
         return json.loads(out)
     except ValueError as error:
@@ -231,8 +255,6 @@ async def _json(*args: str, timeout: float = TIMEOUT) -> Any:
 
 
 def _failure(entry: Any) -> dict[str, str]:
-    # shortcut: the shape of a `failures` entry was never observed (the list was empty): an object with
-    # a machine and an error text, or "machine: why"; upgrade when a real entry is recorded.
     if isinstance(entry, dict) and isinstance(entry.get("machine"), str):
         for key in _ERROR_KEYS:
             if isinstance(entry.get(key), str):
@@ -245,7 +267,7 @@ def _failure(entry: Any) -> dict[str, str]:
 
 async def list() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:  # noqa: A001 - the spec's name
     """(rows, failures): every chat of every machine; a machine that could not be listed is a failure."""
-    data = await _json("ls", "--all", "--json", timeout=LIST_TIMEOUT)
+    data = await _json("ls", "--all", "--json", timeout=LIST_TIMEOUT, shape=lambda data: isinstance(data, dict) and "chats" in data)
     if not isinstance(data, dict) or not isinstance(data.get("chats"), _list):
         raise ChatError(f"the chat listing has an unknown shape: {json.dumps(data)[:200]}")
     rows: _list[dict[str, Any]] = []
@@ -308,7 +330,9 @@ async def address(chat_id: str) -> str:
 
 
 async def status(chat_id: str) -> dict[str, Any]:
-    return await _json("status", await address(chat_id), "--json")
+    """ChatError for a chat pfm does not find; a dead one has a status."""
+    found = lambda data: isinstance(data, dict) and data.get("state") not in (None, "not-found")  # noqa: E731
+    return await _json("status", await address(chat_id), "--json", shape=found)
 
 
 async def last(chat_id: str) -> str:
@@ -343,13 +367,23 @@ def _links(listed: str) -> dict[str, str]:
     return {cells[0]: cells[1] for cells in (line.split() for line in listed.splitlines()) if len(cells) > 1}
 
 
+async def _host(machine: str) -> str | None:
+    """The ssh host of a machine pfm links; None for one it does not."""
+    # it exits non-zero when any machine it links does not answer, those that do listed all the same
+    return _links(await _run("ls", group="link", answers=lambda printed: machine in _links(printed))).get(machine)
+
+
+async def command_there(host: str, line: str) -> str:
+    """What `line`, which only reads, prints on the machine."""
+    return await command([*SSH, host, line], f"ssh {host}", TIMEOUT, reads=True)
+
+
 async def _way_over(machine: str) -> signature.WayBack:
-    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
     try:
-        there = _links(await _run("ls", group="link")).get(machine)
-        back = _links(await _command([*ssh, there, "pfm link ls"], f"ssh {there}", TIMEOUT)).get(await here()) if there else None
+        there = await _host(machine)
+        back = _links(await command_there(there, "pfm link ls")).get(await here()) if there else None
         if back and re.fullmatch(r"[\w.@-]+", back):
-            await _command([*ssh, there, f"{' '.join(ssh)} {back} test -x .local/bin/citadel"], f"ssh {there}", TIMEOUT)
+            await command_there(there, f"{' '.join(SSH)} {back} test -x .local/bin/citadel")
             return signature.WayBack(back)
     except ChatError as error:
         logger.warning(f"no way back from {machine} to this machine, its chats answer in their final message: {error}")
@@ -380,7 +414,28 @@ async def rename(chat_id: str, name: str) -> str:
 
 async def watching(quiet_seconds: int) -> AsyncIterator[str]:
     """The lines of one `pfm chat watch` over every chat of this machine; raises ChatError when it ends by itself."""
-    command = [_pfm(), "chat", "watch", "*", "--transitions", "--quiet-after", str(quiet_seconds)]
+    async with tethered([_pfm(), "chat", "watch", "*", "--transitions", "--quiet-after", str(quiet_seconds)]) as (proc, errors):
+        while line := await proc.stdout.readline():
+            if line.strip():
+                yield line.decode(errors="replace").rstrip("\n")
+    raise ChatError(f"pfm chat watch ended: {errors.result() or 'it said nothing'}")
+
+
+async def herd(machine: str) -> AsyncIterator[_list[dict[str, Any]]]:
+    """Herdr's readings of the agents on `machine` (herdr.agents); raises ChatError when it is lost."""
+    host = None
+    if machine != await here():
+        host = await _host(machine)
+        if host is None:
+            raise ChatError(f"pfm links no machine called {machine}")
+    async with aclosing(herdr.agents(host)) as readings:
+        async for reading in readings:
+            yield reading
+
+
+@asynccontextmanager
+async def tethered(command: _list[str]) -> AsyncIterator[tuple[asyncio.subprocess.Process, asyncio.Task]]:
+    """A long-lived program and the end of what it says on stderr, whole once it ended; gone when this ends or the engine does."""
     pipe = asyncio.subprocess.PIPE
     try:
         proc = await asyncio.create_subprocess_exec("/bin/sh", "-c", _TETHER, "sh", *command, stdin=pipe, stdout=pipe, stderr=pipe, start_new_session=True)
@@ -388,17 +443,14 @@ async def watching(quiet_seconds: int) -> AsyncIterator[str]:
         raise ChatError(f"the chat layer could not be started: {error}") from error
     errors = asyncio.ensure_future(_tail(proc.stderr))
     try:
-        while line := await proc.stdout.readline():
-            if line.strip():
-                yield line.decode(errors="replace").rstrip("\n")
+        yield proc, errors
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass  # already gone
         await proc.wait()
-        said = await errors
-    raise ChatError(f"pfm chat watch ended: {said or 'it said nothing'}")
+        await errors
 
 
 async def _tail(stream: asyncio.StreamReader) -> str:

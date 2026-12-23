@@ -32,6 +32,9 @@ class FakeChats:
         self.answers = {}  # id -> text or ChatError
         self.dialogs = {}  # id -> the question on its screen or ChatError
         self.lines = []  # what pfm's watcher prints
+        self.herds = {}  # machine -> Herdr's readings there, or the ChatError it is lost with
+        self.herded = []  # the machine of each reader of Herdr started
+        self.ended = []  # the same of each that ended
         self.read = []  # ("status"|"last", id), in order
 
     async def list(self):
@@ -62,6 +65,19 @@ class FakeChats:
             yield line
         await asyncio.Event().wait()
         yield ""
+
+    async def herd(self, machine):
+        readings = self.herds.get(machine, ChatError("no Herdr runs there"))
+        if isinstance(readings, ChatError):
+            raise readings
+        self.herded.append(machine)
+        try:
+            for reading in readings:
+                yield reading
+                await asyncio.sleep(0.01)
+            await asyncio.Event().wait()
+        finally:
+            self.ended.append(machine)
 
     asks = staticmethod(chat_door.asks)
 
@@ -412,6 +428,140 @@ def test_the_running_fleet_hears_its_watcher(watcher, chats, journal):
     assert told(journal)[-1] == ("answered", "alpha", None)
 
 
+def agent(status, name="alpha", session=None, completion=None):
+    """One agent as citadel/herdr.py reads it."""
+    return {"session": session, "name": name, "status": status, "completion": completion}
+
+
+HERDED = [  # (the state in the first listing, status, what comes then: Herdr's readings, watcher lines, None for Herdr out of reach; the journal)
+    ("working", {}, [agent("working"), agent("done", completion=4), agent("idle", completion=4)], [("seen", "working", True), ("state seen", "idle", False), ("answered", ""), ("seen", "idle", True)]),
+    ("idle", {}, [agent("done", completion=4)], [("seen", "idle", False)]),  # finished before the engine: a mark, no news
+    ("idle", {}, [agent("idle", completion=4), agent("done", completion=6)], [("seen", "idle", True), ("seen", "idle", False), ("answered", "")]),  # a turn between two readings
+    ("idle", {}, [agent("idle", completion=6), agent("idle", completion=2)], [("seen", "idle", True)]),  # Herdr started anew and counts anew
+    ("working", {}, [agent("working"), agent("blocked")], [("seen", "working", True), ("state", "blocked", True), ("waits", "")]),
+    ("blocked", {}, [agent("blocked")], [("seen", "blocked", True)]),
+    ("idle", {}, [agent("blocked")], [("state seen", "blocked", True)]),  # it stood so when the engine started
+    ("idle", {}, [agent("unknown")], []),
+    ("dead", {}, [agent("idle")], []),
+    ("working", {}, [agent("working"), "IDLE alpha", "BLOCKED alpha"], [("seen", "working", True)]),  # Herdr's word stands
+    ("working", {}, [agent("working"), "SEEN alpha idle", "QUIET alpha", agent("working"), "WORKING alpha"], [("seen", "working", True), ("state", "quiet", True), ("quiet", ""), ("state", "working", True)]),
+    ("working", {}, [agent("working"), "SEEN alpha idle", "QUIET alpha", agent("done")], [("seen", "working", True), ("state", "quiet", True), ("quiet", ""), ("state seen", "idle", False), ("answered", "")]),
+    ("working", {}, [agent("working"), "EXIT alpha", agent("working")], [("seen", "working", True), ("state", "dead", True), ("died", ""), ("seen", "dead", None)]),
+    (
+        "working",
+        {"state": "error", "error": "api_error"},
+        [agent("working"), agent("done", completion=4), "IDLE alpha error=api_error", agent("done", completion=4)],
+        [("seen", "working", True), ("state seen", "idle", False), ("state", "error", False), ("error", "api_error")],
+    ),
+    ("working", {"last": ASKING}, [agent("working"), agent("done", completion=4)], [("seen", "working", True), ("state seen", "idle", False), ("waits", 'By "month" or by week? And the ti')]),
+    ("working", {}, [agent("working"), [agent("done", completion=4), agent("working")]], [("seen", "working", True), ("state seen", "idle", False), ("state seen", "working", True)]),  # it went on at once
+    ("working", {}, [agent("working"), None], [("seen", "working", True), ("seen", "working", None)]),
+    ("working", {}, [agent("working"), None, agent("idle", completion=4)], [("seen", "working", True), ("seen", "working", None), ("state seen", "idle", True), ("answered", "")]),
+    (  # it finished, Herdr is lost, the listing calls it working: its end was told
+        "working",
+        {},
+        [agent("working"), agent("done", completion=4), None, "WORKING alpha", agent("done", completion=4)],
+        [("seen", "working", True), ("state seen", "idle", False), ("answered", ""), ("seen", "idle", None), ("state", "working", None), ("state seen", "idle", False)],
+    ),
+    ("idle", {}, [agent("idle"), None, agent("blocked")], [("seen", "idle", True), ("seen", "idle", None), ("state seen", "blocked", True), ("waits", "")]),  # it asked while Herdr was lost
+    ("working", {}, [agent("working"), [agent("done", completion=4), agent("done", completion=5)]], [("seen", "working", True), ("state seen", "idle", False), ("answered", "")]),  # one answer read for two ends
+]
+
+
+@pytest.mark.parametrize(("state", "read", "then", "tells"), HERDED)
+def test_herdr_decides_a_chats_state_and_whether_he_has_seen_it(watcher, chats, journal, quick, state, read, then, tells):
+    chats.statuses, chats.answers = {ALPHA: status(last="A before")}, {ALPHA: "done"}
+    listing = ([chat("machine-one", "alpha", state), chat("machine-two", "alpha", state)], [])
+    read_last = chats.last
+
+    async def last(chat):
+        await asyncio.sleep(0)  # others go on while pfm is asked
+        return await read_last(chat)
+
+    chats.last = last
+
+    async def scene():
+        await step(watcher, listing)
+        watcher.listen("machine-one")
+        chats.statuses = {ALPHA: status(**{"last": "A done", **read})}
+        seen = journal.last_seq
+        for item in then:
+            if isinstance(item, str):
+                say(watcher, item)
+            elif item is None:
+                watcher.unherded("machine-one")
+            else:
+                for reading in item if isinstance(item, list) else [item]:
+                    watcher.herded("machine-one", [reading])
+            await watcher.settle()
+            if item is not None and ALPHA in watcher._herd:  # whatever is listed now, Herdr holds this chat
+                await step(watcher, ([chat("machine-one", "alpha", "working" if watcher.rows()[ALPHA]["state"] == "idle" else "idle"), listing[0][1]], []))
+        return events(journal, seen)
+
+    told = []
+    for event in asyncio.run(scene()):
+        if event["kind"] == "fleet.change" and event["changed"] in (["seen"], ["state"], ["state", "seen"]):
+            told.append((" ".join(event["changed"]), event["row"]["state"], event["row"].get("seen")))
+        elif event["kind"] != "fleet.change":
+            told.append((event.get("how", "answered"), event.get("text", "")))
+        assert event["chat"] == ALPHA
+    assert told == tells
+
+
+ALPHA = "machine-one:alpha"
+MATCHED = [  # (the conversation's id of each chat, Herdr's agents, the chats held)
+    ({"alpha": "s-1", "beta": "s-2"}, [agent("done", "beta", "s-1")], {"alpha": False}),  # the id before the name
+    ({"alpha": "s-1"}, [agent("done", "alpha", "s-9")], {"alpha": False}),  # its conversation is a new one
+    ({}, [agent("done"), agent("idle", "beta")], {"alpha": False, "beta": True}),
+    ({}, [agent("done"), agent("idle")], {}),  # two of one name cannot be told apart
+    ({"alpha": "s-1"}, [agent("done", "alpha", "s-1"), agent("idle", "alpha", "s-9")], {"alpha": False}),
+    ({}, [agent("done", "gamma", "s-3")], {}),
+]
+
+
+@pytest.mark.parametrize(("sessions", "agents", "held"), MATCHED)
+def test_an_agent_is_the_chat_of_its_conversation_else_of_its_name(watcher, chats, sessions, agents, held):
+    chats.statuses = {f"machine-one:{name}": status(session_id=sessions.get(name)) for name in ("alpha", "beta")}
+    watcher.herded("machine-one", agents)  # Herdr answers long before the first listing
+    asyncio.run(step(watcher, ([chat("machine-one", "alpha"), chat("machine-one", "beta"), chat("machine-two", "alpha")], [])))
+    assert {row["name"]: row["seen"] for row in watcher.rows().values() if "seen" in row} == held
+
+
+def test_each_machine_has_its_own_reader_of_herdr_and_one_failing_leaves_the_others(watcher, chats, journal, monkeypatch):
+    monkeypatch.setenv("CITADEL_FLEET_SECONDS", "0.01")
+    one, two, three = (chat(f"machine-{n}", "alpha", "working") for n in ("one", "two", "three"))
+    chats.answers = {"machine-two:alpha": "done", "machine-three:alpha": "done"}
+    chats.listings, chats.lines = [([one, two, three], [])], ["SEEN alpha working"]
+    chats.herds = {"machine-one": [[agent("working")]], "machine-two": [[agent("working")], [agent("done", completion=1)]], "machine-three": ChatError("no route")}
+
+    async def until(condition):
+        for _ in range(500):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"not within 5 seconds: read {chats.herded}, rows {watcher.rows()}")
+
+    async def scene():
+        run = asyncio.ensure_future(watcher.run())
+        states = lambda: [(row["state"], row.get("seen")) for row in watcher.rows().values()]  # noqa: E731
+        try:
+            await until(lambda: states() == [("working", True), ("idle", False), ("working", None)])
+            chats.listings = [([one, two, {**three, "state": "idle"}], [])]  # the listing holds the machine Herdr is not read on
+            await until(lambda: states()[2] == ("idle", None))
+            chats.listings = [([one, three], [{"machine": "machine-two", "error": "timed out"}])]  # it cannot be listed: its Herdr is read on
+            await until(lambda: watcher.failures() != [])
+            assert (states()[1], chats.ended) == (("idle", False), [])
+            chats.listings = [([one, three], [])]  # linked no more
+            await until(lambda: chats.ended == ["machine-two"])
+        finally:
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    asyncio.run(scene())
+    assert (sorted(chats.ended), chats.herded.count("machine-one"), chats.herded.count("machine-two")) == (["machine-one", "machine-two"], 1, 1)
+    assert [e for e in events(journal) if e["kind"] == "error"] == []
+
+
 HANDLE = "machine-one:seat:cc-1"
 
 
@@ -670,6 +820,7 @@ STARTED_AT = 1766296800.0
         ("idle", status(idle=7200), T0 - 7200, "alpha · machine-one · idle since "),
         ("idle", status(), None, "alpha · machine-one · idle, since when unknown"),
         ("dead", status(idle=4_590_000), T0 - 4_590_000, "1 dead: alpha"),
+        ("dead", status(idle=0), None, "1 dead: alpha"),  # pfm's 0 for one it knows no time of
         ("working", status(turn_started_at=STARTED, idle=5), STARTED_AT, "alpha · machine-one · working since "),
         ("working", status(idle=5), None, "alpha · machine-one · working"),
     ],

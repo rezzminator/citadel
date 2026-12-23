@@ -192,10 +192,13 @@ The choice holds until you change it; "tell me everything" lifts it.
 
 ## What it says by itself
 
-The engine watches every chat through `pfm chat watch`. The voice takes in every
-change silently and says aloud only that a chat finished, waits on you, went
-quiet mid-work, stopped on an error or died, several in one line. News that
-finds no call you can hear is summed up when you return.
+The engine follows every chat through Herdr, on each linked machine: working,
+waiting on you, finished, and whether you have looked at it, as your terminal
+shows it. `pfm chat watch` tells what Herdr has no word for on this machine, and
+the chat listing holds the rest. The voice takes in every change silently and
+says aloud only that a chat finished, waits on you, went quiet mid-work, stopped
+on an error or died, several in one line. News that finds no call you can hear
+is summed up when you return.
 
 ## A chat speaking to you
 
@@ -313,6 +316,11 @@ signal that something changed.
 
 pfm may link other machines; their chats then appear in the fleet through the
 same calls.
+
+Where Herdr runs, Citadel reads it too, and only reads: `herdr session list
+--json`, then `agent.list` and `events.subscribe` on each session's socket.
+Another machine's sockets come over one `ssh -N`, which starts nothing there. A
+chat turns seen when you look at it in the terminal; Citadel never marks one.
 
 ## Writing a voice adapter
 

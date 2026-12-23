@@ -7,8 +7,9 @@
 - key.py      the API key: loaded once, redacted everywhere
 - faults.py   a failure as the page shows it: one plain sentence, the raw error in the log
 - chats.py    the chat door: the only code that runs the chat layer
-- fleet.py    the fleet: pfm's watcher and the listing become fleet events, a finished answer becomes chat.answered
-- watcher.py  pfm's chat watcher kept alive, its lines handed to the fleet
+- herdr.py    Herdr's word on every agent of a machine: working, blocked, finished, looked at
+- fleet.py    the fleet: Herdr, pfm's watcher and the listing become fleet events, a finished answer becomes chat.answered
+- watcher.py  pfm's chat watcher and the reading of each machine's Herdr kept alive, what they say handed to the fleet
 - news.py     what the voice is told of the fleet: silent changes, what is due aloud, the level he chose
 - keyboard.py which chat he is typing in himself
 - ledger.py   memory: standing orders, storylines, watches, and the wake a call starts from

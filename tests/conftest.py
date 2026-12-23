@@ -1,3 +1,4 @@
+import os
 from importlib.metadata import EntryPoint
 from types import SimpleNamespace
 
@@ -16,6 +17,16 @@ def wake_word_off(monkeypatch):
 def no_real_ledger(monkeypatch, tmp_path):
     """No engine a test starts reads the messages of this machine's own chats."""
     monkeypatch.setenv("CITADEL_PFM_DB", str(tmp_path / "no-pfm.db"))
+
+
+@pytest.fixture(autouse=True)
+def no_real_herdr(monkeypatch, tmp_path_factory):
+    """No engine a test starts reads the Herdr of this machine: the one it finds runs no session."""
+    folder = tmp_path_factory.mktemp("herdr")
+    script = folder / "herdr"
+    script.write_text("""#!/bin/sh\necho '{"sessions": []}'\n""")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
 
 
 @pytest.fixture(autouse=True)

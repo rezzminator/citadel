@@ -177,7 +177,9 @@ def test_a_folder_belongs_to_the_project_of_its_repository(folder, root, name):
     assert (chats.project_root(folder), chats.project(folder)) == ((home if root == "HOME" else root), name)
 
 
+TIMED_OUT = {"machine": "machine-two", "error": "machine-two: timed out (no answer before the deadline)"}  # as pfm prints it, exit 1
 FAILURES = [
+    (TIMED_OUT, TIMED_OUT),
     ({"machine": "machine-two", "error": "timed out"}, {"machine": "machine-two", "error": "timed out"}),
     ({"machine": "machine-two", "reason": "unreachable"}, {"machine": "machine-two", "error": "unreachable"}),
     ("machine-two: link down", {"machine": "machine-two", "error": "link down"}),
@@ -188,14 +190,19 @@ FAILURES = [
 
 @pytest.mark.parametrize(("entry", "failure"), FAILURES)
 def test_list_reports_a_machine_it_could_not_list_as_a_failure(pfm, entry, failure):
-    pfm(ls={"out": json.dumps({"chats": [], "failures": [entry]})})
-    assert run(chats.list()) == ([], [failure])
+    alpha = {"machine": "machine-one", "name": "alpha", "session": "alpha", "state": "working", "presence": "native", "dir": "~/projects/x", "lastPrompt": "go"}
+    read = {"id": "machine-one:alpha", "machine": "machine-one", "name": "alpha", "state": "working", "dir": "~/projects/x", "project": "x", "last_prompt": "go"}
+    for code in (0, 1):  # pfm exits non-zero for the machine that failed, its listing whole
+        pfm(ls={"out": json.dumps({"chats": [alpha], "failures": [entry]}), "err": "pfm chat ls: machine-two: timed out\n", "code": code})
+        assert run(chats.list()) == ([read], [failure])
 
 
 FAILED_LISTINGS = [
     ({"code": 1, "err": "pfm: no fleet\n"}, "pfm: no fleet"),
     ({"code": 1, "out": "only stdout words"}, "only stdout words"),
     ({"code": 3}, "pfm chat ls failed with exit 3"),
+    ({"code": 1, "out": '{"chats": [', "err": "cut off\n"}, "cut off"),
+    ({"code": 1, "out": '{"error": "no fleet"}'}, '{"error": "no fleet"}'),
     ({"out": "not json"}, "pfm chat ls did not answer in JSON: 'not json'"),
     ({"out": "[]"}, "the chat listing has an unknown shape: []"),
     ({"out": '{"chats": [{"machine": "machine-one", "state": "idle"}]}'}, 'the chat listing holds a row without machine, name or state: {"machine": "machine-one", "state": "idle"}'),
@@ -251,6 +258,25 @@ def test_commands_address_a_chat_here_by_its_name_and_one_elsewhere_by_machine_a
         ["chat", "name", "alpha", "month export"],
         ["chat", "name", "machine-two:alpha", "beta"],
     ]
+
+
+STATUSES = [  # (pfm's exit, what it prints, its words on stderr, what a reader gets)
+    (3, {"name": "alpha", "state": "dead", "idle_seconds": 0, "engine": "cc", "last": "A done", "lost_note": "retired"}, "", None),
+    (4, {"name": "alpha", "state": "not-found", "idle_seconds": 0, "engine": ""}, 'pfm chat: no chat named "alpha"\n', 'pfm chat: no chat named "alpha"'),
+    (1, {"machine": "machine-two"}, "unreachable\n", "unreachable"),
+    (1, [], "unreachable\n", "unreachable"),
+]
+
+
+@pytest.mark.parametrize(("code", "printed", "err", "words"), STATUSES)
+def test_a_dead_chats_status_is_a_status_and_a_missing_chats_is_none(pfm, code, printed, err, words):
+    pfm(status={"code": code, "out": json.dumps(printed), "err": err})
+    if words is None:
+        assert run(chats.status("machine-two:alpha")) == printed
+        return
+    with pytest.raises(chats.ChatError) as failed:
+        run(chats.status("machine-two:alpha"))
+    assert str(failed.value) == words
 
 
 def test_a_new_chat_runs_on_its_own_deadline_longer_than_a_commands(pfm, monkeypatch):

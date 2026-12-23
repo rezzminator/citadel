@@ -7,7 +7,7 @@ from loguru import logger
 
 from citadel import chats, watcher
 from citadel.journal import Journal
-from citadel.watcher import Watcher
+from citadel.watcher import Herdsman, Watcher
 
 PFM = """#!/usr/bin/env python3
 import os, sys, time
@@ -132,7 +132,7 @@ def test_the_waits_between_watchers_double_to_their_limit(monkeypatch, tmp_path)
         async def here(self):
             raise chats.ChatError("no pfm")
 
-    monkeypatch.setattr(watcher, "REST_MAX", 5.0)
+    monkeypatch.setattr(Watcher, "rest_max", 5.0)
     rests = []
 
     async def sleep(seconds):
@@ -173,3 +173,47 @@ def test_no_watcher_outlives_a_killed_engine(pfm):
         await until(lambda: not alive(pid), "the watcher's end")
 
     asyncio.run(scene())
+
+
+def test_a_reading_of_herdr_lost_is_tried_again_before_its_chats_are_let_go(monkeypatch):
+    lost, reading = chats.ChatError("Herdr's events ended: it closed them"), [{"session": "s-1"}]
+    attempts = [[reading, lost], [reading], [reading, ValueError("odd")], *[[lost]] * 5]
+    heard, logged = [], []
+
+    class Chats:
+        async def herd(self, machine):
+            for item in attempts.pop(0):
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+
+    class Told:
+        def herded(self, machine, agents):
+            heard.append((machine, agents))
+
+        def unherded(self, machine):
+            heard.append(machine)
+
+    async def sleep(seconds):
+        heard.append(seconds)
+        if not attempts:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(watcher.asyncio, "sleep", sleep)
+    sink = logger.add(lambda line: logged.append(line.record["message"]), level="WARNING")
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(Herdsman(Chats(), Told(), "machine-two").run())
+    logger.remove(sink)
+    read = ("machine-two", reading)
+    # the first loss lets nothing go; one after another does, and the rests end at a minute
+    assert heard == [read, 1.0, read, "machine-two", 2.0, read, "machine-two", 4.0, "machine-two", 8.0, "machine-two", 16.0, "machine-two", 32.0, "machine-two", 60.0, "machine-two", 60.0]
+    said = "the reading of Herdr on machine-two"
+    assert [line for line in logged if "stopped" in line] == [
+        f"{said} stopped: Herdr's events ended: it closed them; it starts again in 1 s",
+        f"{said} stopped: other sessions run; it starts again in 2 s",
+        f"{said} stopped: ValueError: odd; it starts again in 4 s",
+        f"{said} stopped: Herdr's events ended: it closed them; it starts again in 8 s",
+        f"{said} stopped: Herdr's events ended: it closed them; it starts again in 16 s",
+        f"{said} stopped: Herdr's events ended: it closed them; it starts again in 32 s",
+        *[f"{said} stopped: Herdr's events ended: it closed them; it starts again in 60 s"] * 2,
+    ]

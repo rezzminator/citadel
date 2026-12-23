@@ -1,12 +1,16 @@
-"""The fleet: pfm's watcher and the chat listing become fleet events, one event a change; a finished answer becomes
+"""The fleet: Herdr's word, pfm's watcher and the chat listing become fleet events, one event a change; a finished answer becomes
 chat.answered, a turn without one chat.halted.
 
-A chat has one source of its state at a time: the watcher once it has seen the chat (named chats of this machine), else the
-listing (other machines, dead chats, every chat while the watcher is down). The listing always gives the rest of the row.
+A chat has one source of its state at a time: Herdr while it holds the chat, on any machine, so that Citadel and his
+terminal show the same; else the watcher once it has seen the chat (named chats of this machine), else the listing (dead
+chats, every chat while neither is reached). Of a chat Herdr holds, the watcher still tells what Herdr has no word for: gone
+quiet, stopped on an error, ended. The listing always gives the rest of the row.
+
+A row's `seen` is Herdr's too: false for a finished turn he has not looked at, absent when Herdr does not hold the chat.
 
 - Fleet.run: forever; one listing, then CITADEL_FLEET_SECONDS of rest (cut short when crosschat's database changes).
 - Fleet.refresh: one listing now. Fleet.rows, Fleet.failures: what is held. Fleet.snapshot: the whole fleet as one event.
-- Fleet.listen, heard, unheard, disputed: the watcher's side (watcher.py).
+- Fleet.listen, heard, unheard, disputed: the watcher's side (watcher.py). Fleet.herded, unherded: Herdr's.
 - Fleet.settle: waits for the reads a listing started (status of a new chat, the last answer of one that finished).
 """
 
@@ -18,13 +22,14 @@ import os
 import re
 import sqlite3
 import time
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from citadel import faults
 from citadel.chats import ChatError, Unanswered, called, turn_started, unnamed
-from citadel.watcher import Watcher
+from citadel.watcher import Herdsman, Watcher
 
 log = logging.getLogger("citadel.fleet")
 
@@ -35,6 +40,8 @@ DB_POLL = 0.2
 RESTED = ("idle", "waiting")
 AT_WORK = ("working", "blocked", "quiet")
 ENDED = ("dead", "lost")
+HERD_STATES = {"working": "working", "blocked": "blocked", "done": "idle", "idle": "idle"}  # Herdr's word -> ours; its `unknown` holds nothing
+BESIDE_HERDR = {("working", "quiet"), ("quiet", "working"), ("working", "working"), ("idle", "error")}  # (held, the watcher's) it may still say
 _ID_ENDING = re.compile(r" id=(\S+)$")  # how a chat's own name may end, read off a line as pfm's id
 SEEN_STATES = ("working", "blocked", "error", *RESTED)  # a listed chat in one of these is one the watcher sees
 ASK_AGAIN = 5  # seconds before a turn whose end is not written yet is read again
@@ -78,6 +85,11 @@ class Fleet:
         self._unseen: set[str] = set()  # chats of the first listing the watcher has not named: standing as they were, no news
         self._disputes: dict[str, tuple[tuple, float]] = {}  # chat -> ((chat, watcher's state, listing's), since)
         self._watcher = Watcher(chats, self, journal)
+        self._herds: dict[str, list[dict[str, Any]]] = {}  # machine -> Herdr's last reading
+        self._herd: dict[str, str] = {}  # chat -> its state as Herdr last gave it, of the chats Herdr holds
+        self._ends: dict[str, asyncio.Task] = {}  # chat -> what tells the end of its last turn
+        self._completed: dict[str, int] = {}  # chat -> Herdr's count at its last finished turn
+        self._herdsmen: dict[str, asyncio.Task] = {}  # machine -> what reads its Herdr
         journal.subscribe(self._on_event)
         self._reads = asyncio.Semaphore(6)  # slow status and last reads of other machines, a few at a time
 
@@ -147,7 +159,7 @@ class Fleet:
                 continue
             row.update({field: chat[field] for field in ("key", "session") if field in chat})
             before = self._heard[chat["id"]]
-            owned = chat["id"] in self._watch or self._said.get(chat["id"], begun) > begun  # a listing begun before the watcher spoke is older
+            owned = chat["id"] in self._herd or self._watch.get(chat["id"]) == before or self._said.get(chat["id"], begun) > begun  # a listing begun before the watcher spoke is older
             state = before if owned or (before, chat["state"]) == ("quiet", "working") else chat["state"]  # only the watcher tells quiet from working
             now_row = {**chat, "state": state}
             changed = [field for field in WATCHED if (before if field == "state" else row.get(field)) != now_row.get(field)]
@@ -171,6 +183,7 @@ class Fleet:
             row.update({field: now_row.get(field) for field in changed})
             if "state" in changed:
                 self._heard[chat["id"]] = state
+                self._unseen.discard(chat["id"])  # it moved under the engine's eyes
                 # a working chat's time is its turn's, an ended one's its last answer's: both are pfm's to say
                 self._seen[chat["id"]] = now
                 row["since"] = None if state == "working" or state in ENDED else now
@@ -187,6 +200,9 @@ class Fleet:
                 self._seen.pop(chat, None)
                 self._watch.pop(chat, None)
                 self._held_as.pop(chat, None)
+                self._herd.pop(chat, None)
+                self._completed.pop(chat, None)
+                self._ends.pop(chat, None)
                 self._unseen.discard(chat)
                 moved.append((chat, self._heard.pop(chat), "dead", 0.0, None))
                 events.append(("fleet.change", dict(chat=chat, row=None, changed=[])))
@@ -202,6 +218,8 @@ class Fleet:
             self._spawn(self._answer(chat, seconds, guessed=True))
         for move in moved:
             self._moved(*move)
+        for machine in list(self._herds):
+            self._gather(machine)
         self._compare(listed)
         for chat in renamed:
             self._refill(chat)
@@ -224,7 +242,7 @@ class Fleet:
             old, now = keys.get(chat.get("key")) or reseated.get(chat["id"]), chat["id"]
             if not old or old == now or old in present or now in self._rows or not (self._rows[old].get("nameless") or chat.get("nameless")):
                 continue
-            for held in (self._rows, self._heard, self._sessions, self._seen, self._unread, self._prompted, self._last, self._watch, self._said, self._held_as):
+            for held in (self._rows, self._heard, self._sessions, self._seen, self._unread, self._prompted, self._last, self._watch, self._said, self._held_as, self._herd, self._completed, self._ends):
                 if old in held:
                     held[now] = held.pop(old)
             if old in self._unseen:
@@ -269,7 +287,7 @@ class Fleet:
     def _moved(self, chat: str, before: str | None, state: str, seconds: float | None, why: str | None) -> None:
         """What a change of state means to him, once its event is journaled."""
         if state in RESTED and before in AT_WORK:
-            self._spawn(self._answer(chat, seconds))
+            self._ends[chat] = self._spawn(self._answer(chat, seconds))
         elif state == "blocked":
             self._spawn(self._blocked(chat))
         elif state in ("quiet", "error"):
@@ -326,6 +344,8 @@ class Fleet:
         self._held_as[chat] = name
         standing = chat in self._unseen and state in ("quiet", "error", "blocked")
         self._unseen.discard(chat)
+        if chat in self._herd and state not in ENDED and (self._heard[chat], state) not in BESIDE_HERDR:
+            return
         self._prompted.pop(chat, None)
         before, rested = self._heard[chat], word == "IDLE" and state == "idle"
         started = turn_started(fields.get("turn_started_at"))
@@ -351,6 +371,79 @@ class Fleet:
             self._spawn(self._answer(chat, seconds))
         elif not standing:
             self._moved(chat, before, state, seconds, fields.get("error"))
+
+    # -- Herdr's side ------------------------------------------------------------------------------
+
+    def herded(self, machine: str, agents: list[dict[str, Any]]) -> None:
+        """A full reading of the machine's Herdr (herdr.py)."""
+        self._herds[machine] = agents
+        self._gather(machine)
+
+    def unherded(self, machine: str) -> None:
+        """Herdr is out of reach: the watcher and the listing hold the machine's chats."""
+        self._herds.pop(machine, None)
+        self._gather(machine)
+
+    def _gather(self, machine: str) -> None:
+        """Every chat of the machine under its agent, or let go by Herdr."""
+        held = self._matched(machine)
+        for chat in [chat for chat in self._herd if chat not in held and chat.partition(":")[0] == machine]:
+            del self._herd[chat]
+            self._unseen.discard(chat)
+            self._said[chat] = time.monotonic()  # a listing begun before this is older
+            if self._rows[chat].pop("seen", None) is not None:
+                self.journal.append("fleet.change", chat=chat, row=dict(self._rows[chat]), changed=["seen"])
+        for chat, agent in held.items():
+            self._herded(chat, agent)
+
+    def _matched(self, machine: str) -> dict[str, dict[str, Any]]:
+        """chat -> its agent: by the conversation's id, else by a name only one chat and one agent there carry. One the
+        watcher or the listing says has ended is the listing's until it lists it live again."""
+        rows = {chat: row for chat, row in self._rows.items() if row["machine"] == machine and self._heard[chat] not in ENDED}
+        by_id = {session: chat for chat in rows if (session := self._sessions.get(chat) or (rows[chat].get("key") or "").partition(":")[2])}
+        agents = [agent for agent in self._herds.get(machine, ()) if agent["status"] in HERD_STATES]
+        held: dict[str, dict[str, Any]] = {}
+        for agent in agents:
+            if agent["session"] in by_id:
+                held.setdefault(by_id[agent["session"]], agent)
+        rest = [agent for agent in agents if agent["session"] not in by_id]
+        for name, count in Counter(agent["name"] for agent in rest).items():
+            named = [chat for chat, row in rows.items() if chat not in held and row["name"] == name and not row.get("nameless") and not unnamed(chat)]
+            if count == 1 and len(named) == 1:
+                held[named[0]] = next(agent for agent in rest if agent["name"] == name)
+        return held
+
+    def _herded(self, chat: str, agent: dict[str, Any]) -> None:
+        row, state, seen = self._rows[chat], HERD_STATES[agent["status"]], agent["status"] != "done"
+        last, before, counted = self._herd.get(chat), self._heard[chat], self._completed.get(chat)
+        self._herd[chat] = state
+        if agent["completion"] is not None:
+            self._completed[chat] = agent["completion"]
+        changed = ["seen"] if row.get("seen") != seen else []
+        row["seen"] = seen
+        # What the watcher said beside Herdr stands until Herdr's own word changes.
+        moved = state != before and last != state and not (last is None and (before, state) in {("quiet", "working"), ("error", "idle")})
+        now, began = self._clock(), row["since"] if row["since"] is not None else self._seen.get(chat)
+        lasted = None if began is None else max(0.0, now - began)
+        if moved:
+            self._said[chat] = time.monotonic()
+            self._prompted.pop(chat, None)
+            self._seen[chat], self._heard[chat] = now, state
+            if row["state"] != state:
+                changed.insert(0, "state")
+            # a change seen happen is its own time; a chat merely found so is pfm's to date
+            row.update(state=state, since=None if last is None else now)
+            if state == "working" or last is None:
+                self._refill(chat)
+        if changed:
+            self.journal.append("fleet.change", chat=chat, row=dict(row), changed=changed)
+        if moved:
+            stood = chat in self._unseen and state == "blocked"  # so before the engine
+            told = state == "idle" and counted is not None and self._completed[chat] == counted  # the end told before Herdr was lost
+            if last is not None or not (stood or told):
+                self._moved(chat, before, state, lasted, None)
+        elif state == before == "idle" and counted is not None and self._completed[chat] > counted:
+            self._ends[chat] = self._spawn(self._answer(chat, lasted, guessed=True, after=self._ends.get(chat)))  # a turn begun and ended between two readings
 
     def _show(self, chat: str, state: str, since: float | None) -> None:
         row = self._rows[chat]
@@ -396,10 +489,11 @@ class Fleet:
             chat = self._new_id[chat]
         return chat
 
-    def _spawn(self, coroutine: Any) -> None:
+    def _spawn(self, coroutine: Any) -> asyncio.Task:
         task = asyncio.ensure_future(coroutine)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
     def _refill(self, chat: str) -> None:
         self._unread.pop(chat, None)
@@ -437,6 +531,7 @@ class Fleet:
             self._sessions[chat] = status["session_id"]
         if isinstance(status.get("last"), str):
             self._last[chat] = status["last"]
+        self._gather(row["machine"])  # its conversation's id is known now
         try:
             local = row["machine"] == await self.chats.here()
         except ChatError as error:
@@ -448,18 +543,21 @@ class Fleet:
             started = turn_started(status.get("turn_started_at"))
             if started is not None:
                 fields["since"] = started
-        elif row["state"] != "blocked" and isinstance(idle, (int, float)):
+        elif row["state"] != "blocked" and isinstance(idle, (int, float)) and (idle or row["state"] not in ENDED):  # of a dead chat, pfm's 0 means it does not know
             fields["since"] = self._clock() - idle
         changed = [field for field, value in fields.items() if row[field] != value]
         if changed:
             row.update(fields)
             self.journal.append("fleet.change", chat=chat, row=dict(row), changed=changed)
 
-    async def _answer(self, chat: str, seconds: float | None, guessed: bool = False) -> None:
+    async def _answer(self, chat: str, seconds: float | None, guessed: bool = False, after: asyncio.Task | None = None) -> None:
         """A turn ended: its answer, or the question it left standing; nothing when he stopped it himself, nor when a
-        turn `guessed` from its prompt left the transcript's end as it was."""
+        turn `guessed` from its prompt or Herdr's count left the transcript's end as it was. It waits for the telling of the
+        turn before (`after`), so that one answer is not told twice."""
         if unnamed(chat):  # pfm has no handle to read it by
             return
+        if after:
+            await asyncio.wait({after})
         for again in range(ASKS):
             chat = self.current(chat)
             if again:
@@ -468,6 +566,15 @@ class Fleet:
                 if self._heard.get(chat) not in RESTED:
                     return  # it went on: the end of that turn is told
             status = await self._status(chat)
+            if chat in self._herd and status.get("state") == "error":  # Herdr knows an errored turn only as an ended one
+                if self._heard[chat] in RESTED:
+                    self._heard[chat] = "error"
+                    self._show(chat, "error", self._rows[chat]["since"])
+                    self._halted(chat, "error", str(status.get("error") or ""))
+                how, text = "error", ""  # told
+                break
+            if chat in self._herd and self._heard[chat] in AT_WORK:  # it went on at once, a rest too short for the watcher's samples: its next end is told
+                return
             how, text = self.chats.asks(status)
             if guessed and status and status.get("last") == self._last.get(chat):
                 return
@@ -494,7 +601,8 @@ class Fleet:
         elif how in ("waits", "open"):
             if self._heard.get(chat) in RESTED:
                 # shortcut: a dialog he dismisses leaves the row blocked until the chat's next turn; upgrade when pfm reports dialogs
-                self._show(chat, "blocked", self._clock())
+                if chat not in self._herd:  # there the row says what his terminal says; the voice tells him of the question all the same
+                    self._show(chat, "blocked", self._clock())
                 self._halted(chat, "waits", text)
         elif how == "finished":
             self.journal.append(
@@ -555,14 +663,31 @@ class Fleet:
                 except Exception as error:  # the watcher outlives any one listing's surprise
                     log.exception("fleet listing failed")
                     faults.say(self.journal, "fleet", "Watching your chats hit a problem. I keep trying.", f"The fleet watcher failed: {error}")
+                await self._herdsmen_kept()
                 try:
                     await asyncio.wait_for(self._poke.wait(), seconds)
                 except asyncio.TimeoutError:
                     pass
         finally:
+            beside += self._herdsmen.values()
             for task in beside:
                 task.cancel()
             await asyncio.gather(*beside, return_exceptions=True)  # pfm's watcher is gone when this returns
+
+    async def _herdsmen_kept(self) -> None:
+        """One reader of Herdr for each machine with chats, which one that cannot be listed keeps; ended when they are gone."""
+        try:
+            await self.chats.here()  # which machine is this one decides how each is reached
+        except ChatError:
+            return  # told by the watcher, which needs the name too
+        machines = {row["machine"] for row in self._rows.values()}
+        for machine in machines - set(self._herdsmen):
+            self._herdsmen[machine] = asyncio.ensure_future(Herdsman(self.chats, self, machine).run())
+        for machine in set(self._herdsmen) - machines:
+            task = self._herdsmen.pop(machine)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.unherded(machine)
 
     async def _watch_db(self) -> None:
         """A change of crosschat's database (its data_version, never a table) means a chat moved: list at once."""

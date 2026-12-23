@@ -124,8 +124,9 @@ ROW: dict[str, tuple[type, ...]] = {
     "work": _IN,
 }
 # a row pfm gave an id has `key` (the machine and that id, kept through a new name) and `session` (its terminal's, kept
-# through a new id); one without a name is `nameless`
-ROW_OPTIONAL: dict[str, tuple[type, ...]] = {"key": _S, "session": _S, "nameless": _B}
+# through a new id); one without a name is `nameless`; `seen` is false for a finished turn he has not looked at in his
+# terminal, absent when Herdr does not hold the chat
+ROW_OPTIONAL: dict[str, tuple[type, ...]] = {"key": _S, "session": _S, "nameless": _B, "seen": _B}
 
 _ROW = {
     "id": "machine-two:alpha",
