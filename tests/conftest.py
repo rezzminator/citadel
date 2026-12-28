@@ -1,10 +1,27 @@
 import os
+import subprocess
+import sys
+import uuid
 from importlib.metadata import EntryPoint
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from citadel import adapter as adapters
+
+
+@pytest.fixture(autouse=True, scope="session")
+def nothing_outlives_the_run():
+    """No engine, keeper, reload loop or chat a test starts lives on after this process, even one killed."""
+    name, value = "TEST_RUN", uuid.uuid4().hex
+    command = [sys.executable, "-I", "-B", str(Path(__file__).with_name("reaper.py")), f"{name}={value}"]
+    reaper = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(name, value)
+        yield
+    reaper.communicate()
+    assert reaper.returncode == 0, "the reaper failed: processes of this run may live on"
 
 
 @pytest.fixture(autouse=True)
