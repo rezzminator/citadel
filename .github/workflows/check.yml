@@ -1,0 +1,51 @@
+name: check
+
+# ci.yml's `check` job on demand, on any branch, between releases: `make check`
+# on Linux and macOS in parallel, started by hand with
+# `gh workflow run check.yml --ref {branch}`. It gates nothing; ci.yml on the
+# pull request into main stays the one release check. Keep its `check` job
+# equal to ci.yml's.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The pinned tools, one place both check legs read: uv, which runs the engine's
+  # ruff and pytest (and fetches its Python), bun for the page, the Claude Code
+  # that validates and tests the plugin, and the Node that installs it.
+  UV_VERSION: "0.13.1"
+  BUN_VERSION: "1.4.3"
+  CLAUDE_CODE_VERSION: "2.1.355"
+  NODE_VERSION: "22"
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # The tests carry no time limit of their own: this is what ends a hung run.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: install Claude Code
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - name: ruff, pytest, the page's tests and build, validate and test the plugin
+        run: make check
