@@ -16,6 +16,7 @@ import json
 import os
 import re
 import signal
+import socketserver
 import subprocess
 import sys
 import threading
@@ -183,12 +184,19 @@ class Held:
             self.start()
 
 
+class _Server(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        """Without HTTPServer's reverse name lookup between bind and listen: on macOS it can take over half a minute."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class Answer:
     """Answers on the engine's port while no engine can: every request gets 503 and the reason, which the page shows."""
 
     def __init__(self) -> None:
         self.text = ""
-        self.server: ThreadingHTTPServer | None = None
+        self.server: _Server | None = None
 
     def open(self, text: str) -> None:
         self.text = text
@@ -213,7 +221,7 @@ class Answer:
                 pass
 
         try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", port()), Handler)
+            self.server = _Server(("127.0.0.1", port()), Handler)
         except OSError:  # the engine still leaving, or the very program that took the port: tried again at the next look
             return
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()

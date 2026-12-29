@@ -126,6 +126,30 @@ def test_a_stopped_engine_stays_stopped_until_up_and_a_new_keeper_takes_over_the
     assert (answering(state) is not None, journal(state).count("engine.start")) == (True, 3)
 
 
+def test_the_page_is_told_however_long_the_name_lookup_takes(state, monkeypatch):  # noqa: F811
+    """A reverse lookup of 127.0.0.1 can take over half a minute on macOS: nothing may wait for one before listening."""
+    over = threading.Event()
+    monkeypatch.setattr(socket, "getfqdn", lambda *_: (over.wait(), "localhost")[1])
+    answer = cli.keeper.Answer()
+    opening = threading.Thread(target=answer.open, args=(cli.keeper.STOPPED,), daemon=True)
+
+    def told():
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{cli.keeper.port()}/api/state", timeout=2)
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read())["detail"]
+        except urllib.error.URLError:
+            return None
+
+    opening.start()
+    try:
+        assert until("the page is told", told) == (503, cli.keeper.STOPPED)
+    finally:
+        over.set()
+        opening.join(BACK)
+        answer.close()
+
+
 @pytest.mark.parametrize("ended", ["on the wish before", "on the new wish"])
 def test_up_reports_only_an_end_the_keeper_saw_on_the_wish_up_wrote(state, monkeypatch, ended):  # noqa: F811
     """A restart: the keeper has read the old wish and is still looking when the engine ends and `up` writes the new one.
