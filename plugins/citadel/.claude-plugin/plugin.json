@@ -1,6 +1,6 @@
 {
   "name": "citadel",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Your voice in the chat: a message you speak through Citadel draws as a card, the model can speak back to you, and /citadel opens, stops and checks the command center.",
   "author": {
     "name": "rezzminator · Professor",
