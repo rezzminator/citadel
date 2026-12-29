@@ -29,7 +29,6 @@ Where this file and the code disagree on a path, command or convention, follow t
 - Engine: `uv run ruff check citadel tests && uv run pytest -q`; one file: `uv run pytest -q tests/test_{x}.py`.
 - Page, in `page/`: `bun test`; one file: `bun test src/{x}.test.js`.
 - Whole check, as CI runs it: `make check` (both sides, the page's build, and the plugin's validate and tests; needs `claude`); release check: `git fetch origin main`, then `make release`.
-- Done: the full line of each side changed passes, and every exam § Exams names for the change.
 
 # Rules
 
@@ -45,5 +44,5 @@ Where this file and the code disagree on a path, command or convention, follow t
 
 ## Exams
 
-- After a change to `citadel/voice.md`, `citadel/voice_tools.md`, a tool or the model adapter: `uv run python tests/exam.py --respect ~/.local/state/citadel/journal`.
-- After a change to hearing, the page's microphone, the call's opening or the model adapter: `uv run python tests/hearing_exam.py --runs 3 --respect ~/.local/state/citadel/journal` on a built page (`bun run build` in `page/`), until all three runs in a row pass.
+- `citadel/voice.md`, `citadel/voice_tools.md`, the tools and the model adapter: `uv run python tests/exam.py --respect ~/.local/state/citadel/journal`.
+- Hearing, the page's microphone, the call's opening and the model adapter: `uv run python tests/hearing_exam.py --runs 3 --respect ~/.local/state/citadel/journal` on a built page (`bun run build` in `page/`); a pass is all three runs in a row.
