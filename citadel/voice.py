@@ -78,7 +78,7 @@ def env_int(name: str, default: int | None) -> int | None:
 
 
 VOCABULARY_MAX = 100
-ROLES = ("gitter", "foreman", "lander", "speccer", "pcm", "documenter", "tracer", "reviewer")
+ROLES = ("gitter", "foreman", "lander", "speccer", "documenter", "tracer", "reviewer")
 COMPACT_SHARE = 0.7  # CITADEL_COMPACT_AT's default: this share of the model's context
 ECHO_WORDS = 5  # a shorter line that repeats the voice may well be his
 COMPACT_RUNS = 3  # usage reports in a row at or past the line: one turn's figure spikes after a tool read and falls back

@@ -360,7 +360,7 @@ FLEET = {
     "m1:c": {"name": "alpha", "machine": "mac-one"},
     "m1:d": {"name": "", "machine": "mac-one"},
 }
-ROLE_NAMES = ["gitter", "foreman", "lander", "speccer", "pcm", "documenter", "tracer", "reviewer"]
+ROLE_NAMES = ["gitter", "foreman", "lander", "speccer", "documenter", "tracer", "reviewer"]
 
 
 def test_the_vocabulary_a_call_hands_the_adapter_is_chats_then_machines_then_roles(adapter_fake, monkeypatch, tmp_path):
