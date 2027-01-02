@@ -2,6 +2,12 @@
 
 Every release of citadel. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release carrying the section below.
 
+## [Unreleased]
+
+### Changed
+
+- The voice vocabulary no longer lists `gitter` among the known agent roles.
+
 ## [0.1.1] — 2026-12-29
 
 ### Added
